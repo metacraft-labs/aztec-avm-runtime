@@ -276,13 +276,50 @@ EOF
   esac
 }
 
+# tc_cargo_path <prefix> — <prefix> with Reprobuild's cargo shim in front of it where that applies,
+# otherwise <prefix> unchanged. It never fails: without the shim, cargo runs exactly as before.
+#
+# The shim (`repro-cargo-shim`, installed as libexec/repro-cargo-shim/cargo beside the `repro` that
+# ships it) runs the next `cargo` on PATH after its own directory, with the caller's argv, stdin and
+# environment, and returns its exit status unchanged. On the way it records which units of the
+# target directory the build kept live, so `repro cargo gc` can free the rest later; a target
+# directory with no recorded live set is never collected. See reprobuild's docs/cargo-gc.md.
+#
+# IT IS HERE, NOT IN THE DEV SHELL. Neither dev shell carries cargo: every cargo in this repository
+# runs under the prefix tc_rust_ensure prints, and the callers PREPEND that prefix to PATH. A shim
+# the dev shell put on PATH would sit behind rustup's proxies and never be reached.
+#
+# The shim goes DIRECTLY in front of <prefix>, so the next `cargo` after it is rustup's proxy and
+# the chain ends there. (A cargo wrapper that takes the first `cargo` on PATH other than itself must
+# never sit between them: it would pick the shim, and the shim would pick it again.)
+#
+# Only where the shim exists (an older `repro` leaves the prefix as it is), and only on Linux until
+# the shim is verified byte-identical on macOS. REPRO_CARGO_SHIM_DIR names the directory explicitly
+# and opts in on any host; one without an executable `cargo` turns the shim off. REPRO_CARGO_RECORD=0
+# switches recording off at run time, inside the shim.
+tc_cargo_path() {
+  local prefix="$1" dir="${REPRO_CARGO_SHIM_DIR:-}" repro
+  if [ -z "$dir" ] && [ "$(uname -s 2>/dev/null)" = Linux ]; then
+    if repro="$(command -v repro 2>/dev/null)" && repro="$(readlink -f "$repro" 2>/dev/null)"; then
+      dir="$(dirname "$(dirname "$repro")")/libexec/repro-cargo-shim"
+    fi
+  fi
+  if [ -n "$dir" ] && [ -x "$dir/cargo" ]; then
+    printf '%s\n' "$dir${prefix:+:$prefix}"
+  else
+    printf '%s\n' "$prefix"
+  fi
+  return 0
+}
+
 # tc_rust_ensure <ver> [<crate-dir>] — install exactly <ver> into $RUSTUP_HOME with the ROOTED
 # rustup, with the wasm32 target; repair a toolchain whose store references are gone by removing
 # and reinstalling it; root what it loads from; and REFUSE unless `rustc --version` says <ver>.
 # With <crate-dir>, the crate's rust-toolchain file must name <ver> as well, and its components
 # are installed too (rustup installs the file's toolchain when asked with no argument).
 #
-# Prints the PATH prefix to run cargo under (rustup's proxies and capnp).
+# Prints the PATH prefix to run cargo under: rustup's proxies and capnp, with Reprobuild's cargo
+# shim in front of them where it applies (tc_cargo_path).
 tc_rust_ensure() {
   local ver="$1" crate="${2:-}" tcpath dir ch
   [ -n "${RUSTUP_HOME:-}" ] || { _tc_err "RUSTUP_HOME is not set"; return 1; }
@@ -336,5 +373,5 @@ tc_rust_ensure() {
     "rustc $ver "*) : ;;
     *) _tc_err "RUSTUP_TOOLCHAIN=$ver rustc --version says [$got]"; return 1 ;;
   esac
-  printf '%s\n' "$tcpath"
+  tc_cargo_path "$tcpath"
 }
