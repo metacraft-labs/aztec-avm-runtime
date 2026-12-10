@@ -73,6 +73,11 @@ PAGE_CT="$L2_WORK/probes/l4-page.ct"
 NODE_CT="$L2_WORK/probes/l4-page-node.ct"
 REPORT="$L2_WORK/probes/l4-page.json"
 DECODE="$L2_WORK/probes/l4-page.decode.json"
+# THE HEADER-ONLY CONTROL for §3's "a real container rather than two stubs": the same writer, the
+# same configuration, closed with nothing recorded. §3 says why the claim is made against it rather
+# than against a byte constant (`DRIFT.md` D37).
+HEADER_CT="$L2_WORK/probes/l4-page-header-only.ct"
+HEADER_DECODE="$L2_WORK/probes/l4-page-header-only.decode.json"
 
 assert_file "the page entry is committed" "$PAGE_ENTRY"
 assert_true "…and COMMITTED in the executed runtime" hist_committed "replay/browser-demo/replay_in_page.ts"
@@ -170,10 +175,20 @@ const rec = buildSettledRecording(
 writeFileSync(process.env.NODE_CT, rec.container);
 line('node.bytes', rec.bytes);
 line('node.steps', rec.steps);
+
+// THE HEADER-ONLY CONTROL: the same writer, opened with the same configuration, closed without a
+// single recorder event. `start` still writes its entry step, so this is the smallest container the
+// writer produces for this transaction — what "two stubs" that are byte-identical would look like.
+const header = (await l3Writer(settled)).close();
+writeFileSync(process.env.HEADER_CT, header.container);
+line('header.bytes', header.container.length);
+line('header.events', header.events);
 line('l2.done', 1);
 EOS
 )"
-export NODE_CT
+export NODE_CT HEADER_CT
+# The control must be the one THIS run closes; one an earlier run left behind must not answer for it.
+rm -f "$HEADER_CT" "$HEADER_DECODE"
 OUT="$L2_WORK/probes/l4page.out"
 L0_PROBE_TIMEOUT="${L0_PROBE_TIMEOUT:-900}" l0_run_probe l4page "$PROBE" "$OUT" l2.done
 f() { l0_field "$OUT" "$1"; }
@@ -182,20 +197,53 @@ assert_file "the Node path produced its container too" "$NODE_CT"
 assert_eq "…of the same size" "$(f node.bytes)" "$(wc -c <"$PAGE_CT" | tr -d ' ')"
 assert_eq "THE TWO CONTAINERS ARE BYTE-IDENTICAL" \
   "$(shasum -a 256 <"$NODE_CT" | cut -c1-64)" "$(shasum -a 256 <"$PAGE_CT" | cut -c1-64)"
-# NON-DEGENERACY: two empty files are also identical.
-assert_ge "…over a real container rather than two stubs" 150000 "$(wc -c <"$PAGE_CT" | tr -d ' ')"
+# NON-DEGENERACY: two empty files are also identical, and so are two header-only containers.
+#
+# MEASURED AGAINST A HEADER, NOT A CONSTANT. This was `>= 150000` bytes, set over the legacy
+# container. The split container the pinned writer emits is ALLOCATED IN 4096-BYTE BLOCKS: this
+# 345-step pair is 77,824 bytes each, and so is L5's 64-step control, so no constant near that size
+# separates a recording from a header, and lowering this one to fit would keep a number that
+# separates nothing (`DRIFT.md` D37). The claim is made against what it is about instead: the same
+# writer, with the same configuration, closed with nothing recorded, in the same run. The identical
+# pair must be strictly larger than that, and — the half bytes alone never established — §4 reads
+# the recorder's 345 steps back out of the page's container where the header-only one decodes the
+# writer's entry step alone. The control's size is taken only from a file that exists, so a missing
+# control leaves the minimum empty and this assertion red rather than comparing against 1.
+assert_file "the header-only control container was written" "$HEADER_CT"
+assert_eq "…by a writer that accepted no recorder event" "0" "$(f header.events)"
+HEADER_BYTES="$([ -f "$HEADER_CT" ] && wc -c <"$HEADER_CT" | tr -d ' ')"
+assert_eq "…and it is the size the writer reported" "$(f header.bytes)" "$HEADER_BYTES"
+assert_ge "…over a real container rather than two stubs: strictly larger than the header-only
+     container the same writer closes" \
+  "${HEADER_BYTES:+$(( HEADER_BYTES + 1 ))}" "$(wc -c <"$PAGE_CT" | tr -d ' ')"
 assert_eq "…carrying 345 steps" "345" "$(f node.steps)"
 
 # ---------------------------------------------------------------------------
 echo "== 4. and the REFERENCE READER parses what the page produced"
 # ---------------------------------------------------------------------------
 l3_read_container "$PAGE_CT" "$DECODE"
+# THE SPLIT DECODE, read through the one reader L3 and L5 assert through. The pinned `ct-print`
+# emits a step as `kind: "step"` where the legacy combined decode said `type: "Step"`, and it carries
+# the writer's entry step first; read with the old key this filter matched nothing and the count
+# came back empty (`DRIFT.md` D37). `l3_decode` refuses any other shape with no output, and the
+# entry step is excluded from the count only after `l3_assert_entry_step` has found it and counted
+# the total as the recorder's 345 plus that one.
+l3_assert_entry_step "$DECODE" 345
 assert_eq "the reader finds 345 Step events in the PAGE's container" "345" \
-  "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for e in d["events"] if e["type"]=="Step"))' "$DECODE")"
-assert_true "…and the chain provenance record is in it" \
-  grep -q 'ct.chain-provenance' "$DECODE"
-assert_true "…and the root divergence, which a page must not drop" \
-  grep -q 'ct.merkle-root-divergence' "$DECODE"
+  "$(l3_decode check "$DECODE" | sed -n 's/^RECORDER_STEPS\t//p')"
+# The two records a page must not drop, read as the trace-log records they are rather than as a
+# substring anywhere in the decode: each is written once.
+assert_eq "…and the chain provenance record is in it" "1" \
+  "$(l3_decode log-count "$DECODE" ct.chain-provenance)"
+assert_eq "…and the root divergence, which a page must not drop" "1" \
+  "$(l3_decode log-count "$DECODE" ct.merkle-root-divergence)"
+# WHERE THE HEADER-ONLY CONTROL DECODES THE ENTRY STEP ALONE — §3's other half, read by the same
+# reader rather than assumed. Not through `l3_read_container`, whose ">= 1000 lines" stub guard a
+# header-only decode rightly fails.
+timeout "${L3_READER_TIMEOUT:-300}" "$L3_READER" --full "$HEADER_CT" >"$HEADER_DECODE" 2>&1
+assert_eq "the reference reader reads the header-only control too" "0" "$?"
+assert_false "…and printed no refusal over it" grep -qE '^Error:' "$HEADER_DECODE"
+l3_assert_entry_step "$HEADER_DECODE" 0
 
 # ---------------------------------------------------------------------------
 echo "== 5. DD-11 IS CLOSED — the page fetches NO barretenberg, pinned as an exact set"

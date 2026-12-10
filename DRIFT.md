@@ -1975,10 +1975,23 @@ were absorbed silently.
   - Assertion counts, measured at `db45a82` without and with this change: steppable 128 → 144,
     provenance 156 → 169, source level 183 → 192, with 11, 55 and 14 red before and none after.
     No assertion was removed without a replacement asserting at least as much.
+  - **A fourth reader, missed by `0953398` and by this entry, conformed the same way (2026-12-10).**
+    `smoke_browser_replays_settled_transaction` (L4, `verify-l4`) counted the page's steps with the
+    same legacy `type == "Step"` filter, and held "a real container rather than two stubs" to a
+    `>= 150000`-byte constant, so it was red on a well-formed, byte-identical 77,824-byte pair: 2
+    of 116 assertions at `59c8d4a`. Its §4 now counts the page's steps through `l3_decode` after
+    `l3_assert_entry_step` has found the entry step (346 = 345 + 1), and reads the provenance and
+    root-divergence records as one trace-log record each through `l3_decode log-count` rather than
+    as substrings. Its §3 probe also closes a header-only container from the same writer and
+    configuration in the same run (69,632 bytes; a stale one is removed first, so an earlier run's
+    cannot answer for it); the identical pair must be strictly larger, and §4 reads that control
+    back through `ct-print` as the entry step alone. 116 → 125 assertions, none red after, and no
+    assertion was removed without a replacement asserting at least as much.
 - evidence: `aztec-avm-runtime/verification/_l3_decode.py`; `verification/lib_l2_replay.sh`
   (`l3_decode`, `l3_assert_entry_step`); the three checks' §1 and the comments at each conformed
-  assertion; `verification/test_ct_container_roundtrip_ct_print.sh` (the entry step, the clamp and
-  the `line - 1` index, measured over the same writer).
+  assertion; `verification/smoke_browser_replays_settled_transaction.sh` §3 and §4;
+  `verification/test_ct_container_roundtrip_ct_print.sh` (the entry step, the clamp and the
+  `line - 1` index, measured over the same writer).
 
 <!-- END:drift -->
 
