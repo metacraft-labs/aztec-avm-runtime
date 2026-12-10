@@ -147,16 +147,139 @@ _repoint_tmpdir_off_ram
 # from reaching the native AVM, and `verify_differential_containment` asserts our sources never
 # import bb.js at all. Its reach here is upstream's, through @aztec/foundation's crypto.
 #
-# IT RESPECTS AN EXPLICIT CHOICE, like the $TMPDIR guard above: a caller who has set
-# $BB_BINARY_PATH to a `bb` that does work on their host keeps it. And it refuses to guess — if the
-# sentinel somehow exists, the variable is left alone rather than silently pointing bb.js at a real
-# file nobody meant it to spawn.
-_force_bbjs_wasm_backend() {
-  [ -n "${BB_BINARY_PATH:-}" ] && return 0
-  local sentinel="/nonexistent/aztec-avm-runtime-forces-bb-js-onto-its-wasm-backend"
-  [ -e "$sentinel" ] && return 0
-  export BB_BINARY_PATH="$sentinel"
+# THE ONE NATIVE `bb` A CHECK HANDS bb.js IS THE LOCKED WRAPPER, AND ITS RECEIPT SAYS WHICH RAN.
+#
+# On Linux the dev shell does have a `bb` that runs: nix/bb-native-runtime.nix wraps the locked
+# bb.js archive's own executable in the pinned loader, and the shell exports it as BB_BINARY_PATH's
+# default — keeping a value the caller already had, because that precedence is for developers. A
+# check must not inherit it. This guard used to keep any non-empty value, so a check run with an
+# override ran on that `bb`, however protocol-compatible, its result read as a result of the locked
+# one, and nothing recorded which executable ran. So, before anything else:
+#
+#   * The dev shell also exports the wrapper as AZTEC_LOCKED_BB, a name the caller cannot override.
+#     An inherited BB_BINARY_PATH must resolve to it; anything else stops the check with
+#     BB_NOT_LOCKED_WRAPPER, and so does any inherited `bb` where there is no locked wrapper at
+#     all. The sentinel is the one other value accepted, because it names no `bb`: a parent check
+#     exports it to the checks it runs.
+#   * AZTEC_LOCKED_BB is checked, not trusted: a store path with the wrapper's exact shape, whose
+#     loader and payload exist, or the check stops with LOCKED_BB_UNVERIFIED.
+#   * The entry point then sets BB_BINARY_PATH itself and keeps no inherited value: the locked
+#     wrapper wherever the environment has one (an unset variable included: that is the package
+#     default), else the sentinel. If the sentinel somehow exists it forces nothing, and an unset
+#     variable would let bb.js spawn the `bb` its package ships, so that stops the check too
+#     (BB_WASM_SENTINEL_EXISTS).
+#   * The check's transcript carries the receipt, as `  --   bb receipt: …` lines: the value set and
+#     what was inherited, and for the wrapper the sha256 of the executable, of the loader it execs
+#     and of the payload it runs.
+#
+# A refusal prints a failing summary line as well, so a sweep counts the check as red rather than
+# missing. `test_checks_run_only_the_locked_bb` holds all of this to the real dev shell and wrapper.
+_BB_WASM_SENTINEL="/nonexistent/aztec-avm-runtime-forces-bb-js-onto-its-wasm-backend"
+_BB_LOCKED=""
+_BB_INHERITED=""
+
+_bb_refuse() { # <error-name> <message>
+  printf '%s: 0 assertion(s), 1 failure(s)\n' "${TEST_NAME:-lib.sh}"
+  printf '%s: cannot run: %s: %s\n' "${TEST_NAME:-lib.sh}" "$1" "$2" >&2
+  exit 1
 }
+
+_bb_sha256() { # <file> -> its sha256
+  local d
+  d="$(sha256sum <"$1" 2>/dev/null)" || return 1
+  d="${d%% *}"
+  [ "${#d}" -eq 64 ] || return 1
+  printf '%s\n' "$d"
+}
+
+# _bb_wrapper_parts <wrapper>: set _BB_LOADER and _BB_PAYLOAD from the one line a locked wrapper
+# runs — `exec <loader> --library-path <the loader's directory> <…/libexec/bb-original> "$@"`, the
+# shape nix/bb-native-runtime.nix writes — or return 1 if <wrapper> is anything else.
+_bb_wrapper_parts() {
+  local w="$1" text size line bsnl=$'\\\n'
+  local -a words
+  _BB_LOADER="" _BB_PAYLOAD=""
+  [ -f "$w" ] && [ -r "$w" ] && [ -x "$w" ] || return 1
+  # A few hundred bytes of shell; anything larger is not the wrapper, and is not read into memory.
+  size="$(wc -c <"$w" 2>/dev/null)" || return 1
+  size="${size//[!0-9]/}"
+  [ -n "$size" ] && [ "$size" -le 4096 ] || return 1
+  text="$(<"$w")" || return 1
+  case "$text" in '#!/nix/store/'*) ;; *) return 1 ;; esac
+  text="${text//"$bsnl"/ }"
+  while IFS= read -r line; do
+    IFS=$' \t' read -r -a words <<<"$line"
+    [ "${words[0]:-}" = exec ] || continue
+    [ "${#words[@]}" -eq 6 ] && [ "${words[2]}" = --library-path ] && [ "${words[5]}" = '"$@"' ] \
+      || return 1
+    case "${words[1]}" in /nix/store/*/lib/ld-linux*) ;; *) return 1 ;; esac
+    case "${words[4]}" in /nix/store/*/libexec/bb-original) ;; *) return 1 ;; esac
+    [ "${words[1]%/*}" = "${words[3]}" ] || return 1
+    [ -f "${words[1]}" ] && [ -x "${words[1]}" ] && [ -f "${words[4]}" ] && [ -x "${words[4]}" ] \
+      || return 1
+    _BB_LOADER="${words[1]}" _BB_PAYLOAD="${words[4]}"
+    return 0
+  done <<<"$text"
+  return 1
+}
+
+_use_only_the_locked_bb() {
+  local inherited="${BB_BINARY_PATH-}" locked="${AZTEC_LOCKED_BB-}" verified=0 got want
+  local w_sha l_sha p_sha
+  if [ "${BB_BINARY_PATH+set}" = set ]; then
+    _BB_INHERITED="BB_BINARY_PATH=$inherited"
+  else
+    _BB_INHERITED="BB_BINARY_PATH unset"
+  fi
+  if [ -n "$locked" ]; then
+    case "$locked" in /nix/store/*) _bb_wrapper_parts "$locked" && verified=1 ;; esac
+    [ "$verified" = 1 ] || _bb_refuse LOCKED_BB_UNVERIFIED "AZTEC_LOCKED_BB=$locked is not a locked bb wrapper this check can verify and record.
+     The dev shell sets it to the /nix/store wrapper nix/bb-native-runtime.nix builds, whose one line is
+     \`exec <loader> --library-path <the loader's directory> <…/libexec/bb-original> \"\$@\"\`, with that
+     loader and payload present. It is not set by hand: enter the dev shell."
+  fi
+  if [ -n "$inherited" ] && [ "$inherited" != "$_BB_WASM_SENTINEL" ]; then
+    [ -n "$locked" ] || _bb_refuse BB_NOT_LOCKED_WRAPPER "the inherited BB_BINARY_PATH=$inherited is not a locked bb wrapper.
+     This environment names none (AZTEC_LOCKED_BB is unset: it is not the Linux dev shell), so no
+     inherited bb can be vouched for, and a run on it would be recorded as a run on the locked one.
+     Unset BB_BINARY_PATH for the check; it then forces bb.js onto its WASM backend."
+    got="$(readlink -f -- "$inherited" 2>/dev/null)" || got=""
+    want="$(readlink -f -- "$locked" 2>/dev/null)" || want=""
+    if [ -z "$got" ] || [ "$got" != "$want" ]; then
+      _bb_refuse BB_NOT_LOCKED_WRAPPER "the inherited BB_BINARY_PATH=$inherited is not the locked bb wrapper.
+     It resolves to ${got:-nothing}; the locked wrapper is AZTEC_LOCKED_BB=$locked.
+     A check runs bb.js on the locked wrapper or on its WASM backend, never on a bb it inherits: a
+     run on any other bb, however compatible, would be recorded as a run on the locked one. The dev
+     shell keeps your override outside the checks; for a check, unset BB_BINARY_PATH (the locked
+     wrapper is then used) or set it to \$AZTEC_LOCKED_BB."
+    fi
+  fi
+  [ -n "$locked" ] || return 0
+  w_sha="$(_bb_sha256 "$locked")" && l_sha="$(_bb_sha256 "$_BB_LOADER")" \
+    && p_sha="$(_bb_sha256 "$_BB_PAYLOAD")" \
+    || _bb_refuse LOCKED_BB_UNVERIFIED "could not compute the sha256 of the locked wrapper $locked, its loader or its payload"
+  _BB_LOCKED="$locked"
+  export BB_BINARY_PATH="$locked"
+  printf '  --   bb receipt: BB_BINARY_PATH=%s set by this entry point: the locked wrapper (AZTEC_LOCKED_BB); inherited: %s\n' \
+    "$locked" "$_BB_INHERITED"
+  printf '  --   bb receipt: executable sha256=%s %s\n' "$w_sha" "$locked"
+  printf '  --   bb receipt: loader sha256=%s %s\n' "$l_sha" "$_BB_LOADER"
+  printf '  --   bb receipt: payload sha256=%s %s\n' "$p_sha" "$_BB_PAYLOAD"
+  return 0
+}
+
+_force_bbjs_wasm_backend() {
+  local sentinel="$_BB_WASM_SENTINEL"
+  # The locked wrapper is in effect, put there by this entry point, not inherited.
+  [ -z "$_BB_LOCKED" ] || return 0
+  [ ! -e "$sentinel" ] || _bb_refuse BB_WASM_SENTINEL_EXISTS "$sentinel exists, so it cannot force bb.js onto its WASM
+     backend, and leaving BB_BINARY_PATH unset would let bb.js spawn the bb its package ships. Remove it."
+  export BB_BINARY_PATH="$sentinel"
+  printf '  --   bb receipt: BB_BINARY_PATH=%s set by this entry point: the WASM-forcing sentinel, as this environment names no locked wrapper (AZTEC_LOCKED_BB unset), so bb.js runs on its WASM backend; inherited: %s\n' \
+    "$sentinel" "$_BB_INHERITED"
+  return 0
+}
+_use_only_the_locked_bb
 _force_bbjs_wasm_backend
 
 if [ -z "${TEST_NAME:-}" ]; then
