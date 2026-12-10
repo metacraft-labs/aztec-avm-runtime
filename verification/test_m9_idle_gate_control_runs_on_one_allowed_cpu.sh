@@ -25,7 +25,7 @@
 #      with more cores too.
 #
 # Nothing is mocked. The check, its gate and the kernel's accounting are the real ones; only the
-# affinity is chosen. Needs taskset and timeout, and takes about as long as the check (~1.5 min).
+# affinity is chosen. Needs taskset and timeout, and takes as long as the check (about a minute).
 
 set -uo pipefail
 TEST_NAME=test_m9_idle_gate_control_runs_on_one_allowed_cpu
@@ -42,7 +42,7 @@ ONE="$(printf '%s\n' "$ALLOWED" | tr ',' '\n' | awk -F- '$1 != "" {print $1; exi
 [ -n "$ONE" ] || die "found no allowed CPU to narrow the check to (taskset -pc printed '$ALLOWED')"
 note "this process may run on CPU list $ALLOWED; running $INNER with CPU $ONE alone allowed"
 
-LOG="$(mktemp "${TMPDIR:-/tmp}/m9-idle-gate-one-cpu.XXXXXX")"
+LOG="$(mktemp "${TMPDIR:-/tmp}/$TEST_NAME.XXXXXX")"
 trap 'rm -f "$LOG"' EXIT
 timeout 900 taskset -c "$ONE" bash "$CHECK" >"$LOG" 2>&1
 rc=$?
