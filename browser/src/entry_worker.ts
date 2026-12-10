@@ -61,12 +61,13 @@
 
 import * as Comlink from 'comlink';
 
-import { jsonStringify } from '@aztec/foundation/json-rpc';
+import { jsonParseWithSchema, jsonStringify } from '@aztec/foundation/json-rpc';
 import { getSchemaParameters, parseWithOptionals, schemaHasMethod } from '@aztec/foundation/schemas';
 import type { ApiSchema } from '@aztec/foundation/schemas';
 import { AztecAddress } from '@aztec/stdlib/aztec-address';
 import { Fr } from '@aztec/foundation/curves/bn254';
 import { Tx } from '@aztec/stdlib/tx';
+import { ContractClassPublicSchema, ContractInstanceWithAddressSchema } from '@aztec/stdlib/contract';
 
 import { openAvmRuntime, type OpenedRuntime } from './runtime.ts';
 // DateProvider comes through the orchestration barrel, which is where `entry_browser.ts` gets it:
@@ -374,6 +375,12 @@ const operations: Record<string, (...args: never[]) => Promise<unknown>> = {
       async (bytes: Buffer) => Tx.fromBuffer(bytes),
       async (s: string) => AztecAddress.fromString(s),
       (s: string) => Fr.fromString(s),
+      // A registration is carried in upstream's JSON-RPC encoding, so it comes back through the
+      // same two schemas `registerContract` declares its arguments with in `worker_protocol.ts`.
+      {
+        contractClass: (s: string) => jsonParseWithSchema(s, ContractClassPublicSchema),
+        instance: (s: string) => jsonParseWithSchema(s, ContractInstanceWithAddressSchema),
+      },
     );
     return nodeState();
   },

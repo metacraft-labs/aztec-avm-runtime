@@ -111,7 +111,7 @@ export const NodeStateSchema = z.object({
   archive: ArchiveSchema,
   /**
    * `StateReference.toBuffer()` as hex — upstream's own serialisation of the four-tree reference,
-   * and the exact encoding `chain_e2e_driver.ts:486` uses for the snapshot round-trip M23 already
+   * and the exact encoding `chain_e2e_driver.ts:494` uses for the snapshot round-trip M23 already
    * asserts on. Decomposing it into four roots here would be a second spelling of a state a
    * `toBuffer` already spells.
    */
@@ -152,10 +152,34 @@ export const TxReceiptSchema = z.object({
   proving: z.literal('none'),
 });
 
-/** M23's replay-log snapshot, exactly as `ChainSnapshot` declares it. */
+/** One facade-side input of a snapshot, exactly as `ChainSnapshotInput` declares it. */
+export const ChainSnapshotInputSchema = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('fund'),
+    beforeBlock: schemas.Integer,
+    feePayer: z.string(),
+    amount: z.string(),
+  }),
+  z.object({
+    kind: z.literal('register'),
+    beforeBlock: schemas.Integer,
+    // Upstream's own JSON-RPC encoding of what the call was given, carried as the string it is:
+    // the worker decodes it with the same schemas `registerContract` declares below.
+    contractClass: z.string().nullable(),
+    instance: z.string().nullable(),
+  }),
+]);
+
+/**
+ * M23's replay-log snapshot, exactly as `ChainSnapshot` declares it.
+ *
+ * EVERY FIELD IS DECLARED, because `z.object` strips the keys it does not know: a field left out
+ * here would be dropped on the way to the worker without a word, which is the defect version 2
+ * exists to fix.
+ */
 export const ChainSnapshotSchema = z.object({
   format: z.literal('avm-runtime-replay-log'),
-  version: z.literal(1),
+  version: z.literal(2),
   protocolVersion: z.string(),
   config: z.object({
     intervalMs: schemas.Integer,
@@ -174,7 +198,9 @@ export const ChainSnapshotSchema = z.object({
       archiveAfter: ArchiveSchema,
     }),
   ),
-  funding: z.array(z.object({ feePayer: z.string(), amount: z.string() })),
+  inputs: z.array(ChainSnapshotInputSchema),
+  queued: z.array(z.string()),
+  pendingL1ToL2Messages: z.array(z.string()),
 });
 
 /** What `open` needs. `moduleUrl` is resolved by the WORKER, which is what makes it lazy there. */

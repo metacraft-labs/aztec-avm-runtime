@@ -33,6 +33,7 @@
 
 import type { AztecAddress } from '@aztec/stdlib/aztec-address';
 import type { Fr } from '@aztec/foundation/curves/bn254';
+import { jsonStringify } from '@aztec/foundation/json-rpc';
 import type { StateReference, Tx } from '@aztec/stdlib/tx';
 import type { AppendOnlyTreeSnapshot } from '@aztec/stdlib/trees';
 import type { ContractClassPublic, ContractInstanceWithAddress } from '@aztec/stdlib/contract';
@@ -111,10 +112,20 @@ export interface SimulationResult {
  * replaying: the transactions in their blocks, the L1-to-L2 messages at their boundaries, in
  * order. `e2e_chain_snapshot_export_import_roundtrip` asserts that a fresh runtime reloaded from
  * one reaches an identical state reference, block number and archive root.
+ *
+ * IT CARRIES EVERYTHING NEEDED TO RESUME EXACTLY, NOT ONLY THE SEALED BLOCKS. Version 1 wrote the
+ * blocks and a funding list and nothing else, so a live chain lost its queued transactions (one a
+ * block returned `unprocessed` among them), the L1-to-L2 messages injected since its last block
+ * and every contract registered through the facade — and the import funded every payer before
+ * block 1, whatever boundary the funding had actually preceded, so a chain funded after its first
+ * block came back with a different block 1. Version 2 records the facade-side inputs in call order,
+ * each tagged with the block it preceded, and the unsealed tail: the queue in queue order and the
+ * pending messages in injection order. The import refuses version 1 rather than restore a chain
+ * without its tail. Each part has its own arm in `e2e_chain_snapshot_export_import_roundtrip`.
  */
 export interface ChainSnapshot {
   readonly format: 'avm-runtime-replay-log';
-  readonly version: 1;
+  readonly version: 2;
   readonly protocolVersion: string;
   readonly config: BlockProductionConfig;
   /** One entry per produced block, in order. */
@@ -127,8 +138,49 @@ export interface ChainSnapshot {
     readonly l1ToL2Messages: readonly string[];
     readonly archiveAfter: { readonly root: string; readonly nextAvailableLeafIndex: number };
   }[];
-  /** Fee-juice funding applied before the first block, so a replay funds the same payers. */
-  readonly funding: readonly { readonly feePayer: string; readonly amount: string }[];
+  /** Every `fundFeeJuice` and `registerContract`, in call order, each tagged with its boundary. */
+  readonly inputs: readonly ChainSnapshotInput[];
+  /** The queued transactions, in queue order, as upstream's own `Tx.toBuffer()` hex. */
+  readonly queued: readonly string[];
+  /** The L1-to-L2 messages injected since the last block, in injection order. */
+  readonly pendingL1ToL2Messages: readonly string[];
+}
+
+/**
+ * One facade-side input, as a snapshot records it.
+ *
+ * `beforeBlock` is the number of the block the call PRECEDED: the chain's next block number when
+ * the call was made. A replay applies it after block `beforeBlock - 1` is sealed and before block
+ * `beforeBlock` is built, which is where it happened. An input that followed the last block is
+ * tagged with the block after it, and the replay applies it once every block is back.
+ */
+export type ChainSnapshotInput =
+  | {
+      readonly kind: 'fund';
+      readonly beforeBlock: number;
+      readonly feePayer: string;
+      readonly amount: string;
+    }
+  | {
+      readonly kind: 'register';
+      readonly beforeBlock: number;
+      /**
+       * What the call was given, in upstream's own JSON-RPC encoding (`jsonStringify`, the one the
+       * worker protocol carries `registerContract` in), or `null` where it was given none.
+       */
+      readonly contractClass: string | null;
+      readonly instance: string | null;
+    };
+
+/**
+ * Upstream's decoders for a registration, handed in like the others.
+ *
+ * `jsonParseWithSchema` with `ContractClassPublicSchema` and `ContractInstanceWithAddressSchema` —
+ * the schemas the worker protocol declares `registerContract`'s arguments with.
+ */
+export interface ChainSnapshotContractDecoders {
+  contractClass(json: string): ContractClassPublic;
+  instance(json: string): ContractInstanceWithAddress;
 }
 
 export interface AvmRuntimeOptions {
@@ -161,7 +213,8 @@ export class AvmRuntime {
   readonly disclosure: Disclosure;
 
   private readonly deps: AvmRuntimeDeps;
-  private readonly funding: { feePayer: string; amount: string }[] = [];
+  /** Every facade-side input, in call order. See `ChainSnapshotInput`. */
+  private readonly inputs: ChainSnapshotInput[] = [];
   private readonly receiptBlock = new Map<string, number>();
   private readonly provenanceOf = new Map<string, string>();
 
@@ -296,7 +349,14 @@ export class AvmRuntime {
 
   // -- world -----------------------------------------------------------------------------------
 
-  /** Register a contract class and instance in the module's own resident store. */
+  /**
+   * Register a contract class and instance in the module's own resident store.
+   *
+   * RECORDED, LIKE `fundFeeJuice`. The registration lives in the module's contract DB and nowhere
+   * else, so a snapshot that did not carry the call would restore a runtime unable to call a
+   * contract the exporter could. What is recorded is what the call was given, in upstream's own
+   * encoding, with the block boundary it preceded.
+   */
   async registerContract(
     contractClass: ContractClassPublic | null,
     instance: ContractInstanceWithAddress | null,
@@ -309,13 +369,29 @@ export class AvmRuntime {
     if (instance && this.deps.contractsDb.registerInstance(instance)) {
       instances += 1;
     }
+    this.inputs.push({
+      kind: 'register',
+      beforeBlock: this.chain.nextBlockNumber,
+      contractClass: contractClass ? jsonStringify(contractClass) : null,
+      instance: instance ? jsonStringify(instance) : null,
+    });
     return { classes, instances };
   }
 
-  /** Credit a fee payer's fee-juice balance. Upstream's own leaf-slot derivation, M20's. */
+  /**
+   * Credit a fee payer's fee-juice balance. Upstream's own leaf-slot derivation, M20's.
+   *
+   * Recorded with the block boundary it preceded, because WHEN a payer was funded is part of the
+   * chain: the write lands in the public-data tree, and the next block's header commits to it.
+   */
   async fundFeeJuice(feePayer: AztecAddress, amount: Fr): Promise<Fr> {
     const slot = await fundFeeJuice(this.deps.publicDataTree, feePayer, amount);
-    this.funding.push({ feePayer: feePayer.toString(), amount: amount.toString() });
+    this.inputs.push({
+      kind: 'fund',
+      beforeBlock: this.chain.nextBlockNumber,
+      feePayer: feePayer.toString(),
+      amount: amount.toString(),
+    });
     return slot;
   }
 
@@ -402,7 +478,7 @@ export class AvmRuntime {
   exportSnapshot(): ChainSnapshot {
     return {
       format: 'avm-runtime-replay-log',
-      version: 1,
+      version: 2,
       protocolVersion: this.disclosure.protocolVersion,
       config: this.chain.config,
       blocks: this.chain.blocks.map(b => ({
@@ -416,44 +492,114 @@ export class AvmRuntime {
           nextAvailableLeafIndex: Number(b.archiveAfter.nextAvailableLeafIndex),
         },
       })),
-      funding: this.funding.map(f => ({ ...f })),
+      inputs: this.inputs.map(i => ({ ...i })),
+      queued: this.chain.pending.map(t => Buffer.from(t.toBuffer()).toString('hex')),
+      pendingL1ToL2Messages: this.chain.pendingL1ToL2Messages.map(m => m.toString()),
     };
   }
 
   /**
    * Replay a snapshot into THIS runtime.
    *
-   * The runtime must be fresh — block number 0 — because a replay onto a chain that already has
-   * blocks would produce a state neither the snapshot nor the target describes. That is checked
-   * rather than documented.
+   * The runtime must be fresh — block number 0, nothing queued, no message pending and no input
+   * recorded — because a replay onto a runtime that already holds any of those would produce a
+   * state neither the snapshot nor the target describes. That is checked rather than documented,
+   * and so is the snapshot's own shape, before anything is applied: a refusal leaves the runtime
+   * as it was.
+   *
+   * THE ORDER IS THE SOURCE'S. Before each block, the facade-side inputs that preceded it; then the
+   * block, at its recorded timestamp. After the last block, the inputs that followed it; then the
+   * queued transactions, re-queued in queue order WITHOUT being executed — each will run once, in
+   * the block that takes it, as it would have on the source — and the pending messages, in
+   * injection order. Their receipts read `queued`: no block of this runtime has seen them yet.
    */
   async importSnapshot(
     snapshot: ChainSnapshot,
     decodeTx: (bytes: Buffer) => Promise<Tx>,
     decodeAddress: (s: string) => Promise<AztecAddress>,
     decodeField: (s: string) => Fr,
+    decodeContract?: ChainSnapshotContractDecoders,
   ): Promise<void> {
-    if (snapshot.format !== 'avm-runtime-replay-log' || snapshot.version !== 1) {
-      throw new Error(`unrecognised chain snapshot: ${snapshot.format} v${snapshot.version}`);
+    if (snapshot.format !== 'avm-runtime-replay-log' || snapshot.version !== 2) {
+      const why = (snapshot.version as number) === 1
+        ? ' — version 1 carried neither the queued transactions, the pending L1-to-L2 messages nor the '
+          + 'registered contracts, and did not record when its funding happened; export it again from '
+          + 'the source runtime'
+        : '';
+      throw new Error(`unrecognised chain snapshot: ${snapshot.format} v${snapshot.version}${why}`);
+    }
+    for (const part of ['blocks', 'inputs', 'queued', 'pendingL1ToL2Messages'] as const) {
+      if (!Array.isArray(snapshot[part])) {
+        throw new Error(`chain snapshot v2 has no ${part} list`);
+      }
     }
     if (this.chain.blockNumber !== 0) {
       throw new Error(
         `importSnapshot needs a fresh chain; this one is at block ${this.chain.blockNumber}`,
       );
     }
-    for (const f of snapshot.funding) {
-      await this.fundFeeJuice(await decodeAddress(f.feePayer), decodeField(f.amount));
+    if (this.chain.pending.length > 0 || this.chain.pendingL1ToL2Messages.length > 0 || this.inputs.length > 0) {
+      throw new Error(
+        `importSnapshot needs a fresh runtime; this one has ${this.chain.pending.length} queued `
+          + `transaction(s), ${this.chain.pendingL1ToL2Messages.length} pending message(s) and `
+          + `${this.inputs.length} facade-side input(s)`,
+      );
     }
+    const last = snapshot.blocks.length;
+    snapshot.blocks.forEach((b, i) => {
+      if (b.number !== i + 1) {
+        throw new Error(`chain snapshot block ${i} is numbered ${b.number}; a replay produces block ${i + 1} there`);
+      }
+    });
+    let previous = 1;
+    snapshot.inputs.forEach((input, i) => {
+      if (!Number.isInteger(input.beforeBlock) || input.beforeBlock < previous || input.beforeBlock > last + 1) {
+        throw new Error(
+          `chain snapshot input ${i} (${input.kind}) is tagged before block ${input.beforeBlock}; inputs are `
+            + `in call order, so their tags run from ${previous} up to ${last + 1}, the block after the last`,
+        );
+      }
+      if (input.kind === 'register' && decodeContract === undefined) {
+        throw new Error(`chain snapshot input ${i} registers a contract, and no contract decoders were given`);
+      }
+      previous = input.beforeBlock;
+    });
+
+    let applied = 0;
+    const applyInputsBefore = async (blockNumber: number): Promise<void> => {
+      for (; applied < snapshot.inputs.length && snapshot.inputs[applied].beforeBlock <= blockNumber; applied++) {
+        const input = snapshot.inputs[applied];
+        if (input.kind === 'fund') {
+          await this.fundFeeJuice(await decodeAddress(input.feePayer), decodeField(input.amount));
+        } else {
+          await this.registerContract(
+            input.contractClass === null ? null : decodeContract!.contractClass(input.contractClass),
+            input.instance === null ? null : decodeContract!.instance(input.instance),
+          );
+        }
+      }
+    };
+
     for (const b of snapshot.blocks) {
+      await applyInputsBefore(b.number);
       for (const m of b.l1ToL2Messages) {
         this.chain.injectL1ToL2Message(decodeField(m));
       }
+      // EXECUTED ONCE, IN ITS BLOCK, as `submitExternal` executes a submission. Running it here
+      // first as well applied its effects outside the block, and the block's own run then failed
+      // on the nullifiers that first run had inserted: the trees and the archive came out right,
+      // and the restored block held a failed transaction where the source's held a processed one.
       for (const hex of b.txs) {
-        const tx = await decodeTx(Buffer.from(hex, 'hex'));
-        await executeExternallySettledTx(externalTx(tx), this.deps.simulator);
-        await this.chain.submit(tx);
+        await this.chain.submit(await decodeTx(Buffer.from(hex, 'hex')));
       }
       await this.chain.produceBlock({ timestamp: BigInt(b.timestamp) });
+    }
+    await applyInputsBefore(last + 1);
+    for (const hex of snapshot.queued) {
+      await this.chain.submit(await decodeTx(Buffer.from(hex, 'hex')));
+    }
+    for (const m of snapshot.pendingL1ToL2Messages) {
+      this.chain.injectL1ToL2Message(decodeField(m));
     }
   }
 
