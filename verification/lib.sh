@@ -161,8 +161,10 @@ _repoint_tmpdir_off_ram
 #     BB_NOT_LOCKED_WRAPPER, and so does any inherited `bb` where there is no locked wrapper at
 #     all. The sentinel is the one other value accepted, because it names no `bb`: a parent check
 #     exports it to the checks it runs.
-#   * AZTEC_LOCKED_BB is checked, not trusted: a store path with the wrapper's exact shape, whose
-#     loader and payload exist, or the check stops with LOCKED_BB_UNVERIFIED.
+#   * AZTEC_LOCKED_BB is checked, not trusted: a canonical `/nix/store/…/bin/bb` (no symlink and no
+#     `..` on the way, so not a spelling that only starts with the store) holding the wrapper's exact
+#     shape — its shebang and the one exec line, nothing else — whose loader and payload are
+#     canonical store files too, or the check stops with LOCKED_BB_UNVERIFIED.
 #   * The entry point then sets BB_BINARY_PATH itself and keeps no inherited value: the locked
 #     wrapper wherever the environment has one (an unset variable included: that is the package
 #     default), else the sentinel. If the sentinel somehow exists it forces nothing, and an unset
@@ -170,7 +172,10 @@ _repoint_tmpdir_off_ram
 #     (BB_WASM_SENTINEL_EXISTS).
 #   * The check's transcript carries the receipt, as `  --   bb receipt: …` lines: the value set and
 #     what was inherited, and for the wrapper the sha256 of the executable, of the loader it execs
-#     and of the payload it runs.
+#     and of the payload it runs. They go to STDERR, with `fail` and `die`, never to stdout: lib.sh
+#     is also sourced for its helpers by scripts whose stdout is data, and sourcing it must add
+#     nothing there (`test_prepared_tree_rejects_stale_inputs` counts the lines of one such
+#     subshell). A transcript kept as `2>&1 | tee`, the way CI keeps one, carries both streams.
 #
 # A refusal prints a failing summary line as well, so a sweep counts the check as red rather than
 # missing. `test_checks_run_only_the_locked_bb` holds all of this to the real dev shell and wrapper.
@@ -192,11 +197,20 @@ _bb_sha256() { # <file> -> its sha256
   printf '%s\n' "$d"
 }
 
-# _bb_wrapper_parts <wrapper>: set _BB_LOADER and _BB_PAYLOAD from the one line a locked wrapper
-# runs — `exec <loader> --library-path <the loader's directory> <…/libexec/bb-original> "$@"`, the
-# shape nix/bb-native-runtime.nix writes — or return 1 if <wrapper> is anything else.
+# _bb_canonical <path>: true if <path> is already its own `readlink -f`: no symlink, no `.` or `..`
+# and no doubled slash anywhere in it.
+_bb_canonical() {
+  [ "$(readlink -f -- "$1" 2>/dev/null)" = "$1" ]
+}
+
+# _bb_wrapper_parts <wrapper>: set _BB_LOADER and _BB_PAYLOAD from a locked wrapper, or return 1 if
+# <wrapper> is anything else. The shape is what nix/bb-native-runtime.nix writes, and nothing more:
+# a `#!/nix/store/…` shebang, then one line,
+#   exec <loader> --library-path <the loader's directory> <…/libexec/bb-original> "$@"
+# continued over backslash-newlines. Any other line, a comment included, refuses it: a line that
+# ran before the exec would run something the receipt does not name.
 _bb_wrapper_parts() {
-  local w="$1" text size line bsnl=$'\\\n'
+  local w="$1" text size line bsnl=$'\\\n' first=1 found=0 loader="" payload=""
   local -a words
   _BB_LOADER="" _BB_PAYLOAD=""
   [ -f "$w" ] && [ -r "$w" ] && [ -x "$w" ] || return 1
@@ -205,11 +219,15 @@ _bb_wrapper_parts() {
   size="${size//[!0-9]/}"
   [ -n "$size" ] && [ "$size" -le 4096 ] || return 1
   text="$(<"$w")" || return 1
-  case "$text" in '#!/nix/store/'*) ;; *) return 1 ;; esac
   text="${text//"$bsnl"/ }"
   while IFS= read -r line; do
+    if [ "$first" = 1 ]; then
+      first=0
+      case "$line" in '#!/nix/store/'*) continue ;; *) return 1 ;; esac
+    fi
     IFS=$' \t' read -r -a words <<<"$line"
-    [ "${words[0]:-}" = exec ] || continue
+    [ "${#words[@]}" -gt 0 ] || continue
+    [ "$found" = 0 ] && [ "${words[0]}" = exec ] || return 1
     [ "${#words[@]}" -eq 6 ] && [ "${words[2]}" = --library-path ] && [ "${words[5]}" = '"$@"' ] \
       || return 1
     case "${words[1]}" in /nix/store/*/lib/ld-linux*) ;; *) return 1 ;; esac
@@ -217,10 +235,12 @@ _bb_wrapper_parts() {
     [ "${words[1]%/*}" = "${words[3]}" ] || return 1
     [ -f "${words[1]}" ] && [ -x "${words[1]}" ] && [ -f "${words[4]}" ] && [ -x "${words[4]}" ] \
       || return 1
-    _BB_LOADER="${words[1]}" _BB_PAYLOAD="${words[4]}"
-    return 0
+    _bb_canonical "${words[1]}" && _bb_canonical "${words[4]}" || return 1
+    loader="${words[1]}" payload="${words[4]}" found=1
   done <<<"$text"
-  return 1
+  [ "$found" = 1 ] || return 1
+  _BB_LOADER="$loader" _BB_PAYLOAD="$payload"
+  return 0
 }
 
 _use_only_the_locked_bb() {
@@ -232,17 +252,21 @@ _use_only_the_locked_bb() {
     _BB_INHERITED="BB_BINARY_PATH unset"
   fi
   if [ -n "$locked" ]; then
-    case "$locked" in /nix/store/*) _bb_wrapper_parts "$locked" && verified=1 ;; esac
+    case "$locked" in
+      /nix/store/*/bin/bb) _bb_canonical "$locked" && _bb_wrapper_parts "$locked" && verified=1 ;;
+    esac
     [ "$verified" = 1 ] || _bb_refuse LOCKED_BB_UNVERIFIED "AZTEC_LOCKED_BB=$locked is not a locked bb wrapper this check can verify and record.
-     The dev shell sets it to the /nix/store wrapper nix/bb-native-runtime.nix builds, whose one line is
-     \`exec <loader> --library-path <the loader's directory> <…/libexec/bb-original> \"\$@\"\`, with that
-     loader and payload present. It is not set by hand: enter the dev shell."
+     The dev shell sets it to the wrapper nix/bb-native-runtime.nix builds: a canonical
+     /nix/store/…/bin/bb holding a shebang and one line, \`exec <loader> --library-path <the loader's
+     directory> <…/libexec/bb-original> \"\$@\"\`, with that loader and payload present in the store.
+     It is not set by hand: enter the dev shell."
   fi
   if [ -n "$inherited" ] && [ "$inherited" != "$_BB_WASM_SENTINEL" ]; then
     [ -n "$locked" ] || _bb_refuse BB_NOT_LOCKED_WRAPPER "the inherited BB_BINARY_PATH=$inherited is not a locked bb wrapper.
-     This environment names none (AZTEC_LOCKED_BB is unset: it is not the Linux dev shell), so no
-     inherited bb can be vouched for, and a run on it would be recorded as a run on the locked one.
-     Unset BB_BINARY_PATH for the check; it then forces bb.js onto its WASM backend."
+     This environment names none: AZTEC_LOCKED_BB is unset, so it is not the Linux dev shell, or it
+     is one entered before the dev shell named its wrapper (re-enter it). No inherited bb can be
+     vouched for, and a run on it would be recorded as a run on the locked one. Outside the dev
+     shell, unset BB_BINARY_PATH for the check; it then forces bb.js onto its WASM backend."
     got="$(readlink -f -- "$inherited" 2>/dev/null)" || got=""
     want="$(readlink -f -- "$locked" 2>/dev/null)" || want=""
     if [ -z "$got" ] || [ "$got" != "$want" ]; then
@@ -260,11 +284,13 @@ _use_only_the_locked_bb() {
     || _bb_refuse LOCKED_BB_UNVERIFIED "could not compute the sha256 of the locked wrapper $locked, its loader or its payload"
   _BB_LOCKED="$locked"
   export BB_BINARY_PATH="$locked"
-  printf '  --   bb receipt: BB_BINARY_PATH=%s set by this entry point: the locked wrapper (AZTEC_LOCKED_BB); inherited: %s\n' \
-    "$locked" "$_BB_INHERITED"
-  printf '  --   bb receipt: executable sha256=%s %s\n' "$w_sha" "$locked"
-  printf '  --   bb receipt: loader sha256=%s %s\n' "$l_sha" "$_BB_LOADER"
-  printf '  --   bb receipt: payload sha256=%s %s\n' "$p_sha" "$_BB_PAYLOAD"
+  {
+    printf '  --   bb receipt: BB_BINARY_PATH=%s set by this entry point: the locked wrapper (AZTEC_LOCKED_BB); inherited: %s\n' \
+      "$locked" "$_BB_INHERITED"
+    printf '  --   bb receipt: executable sha256=%s %s\n' "$w_sha" "$locked"
+    printf '  --   bb receipt: loader sha256=%s %s\n' "$l_sha" "$_BB_LOADER"
+    printf '  --   bb receipt: payload sha256=%s %s\n' "$p_sha" "$_BB_PAYLOAD"
+  } >&2
   return 0
 }
 
@@ -276,7 +302,7 @@ _force_bbjs_wasm_backend() {
      backend, and leaving BB_BINARY_PATH unset would let bb.js spawn the bb its package ships. Remove it."
   export BB_BINARY_PATH="$sentinel"
   printf '  --   bb receipt: BB_BINARY_PATH=%s set by this entry point: the WASM-forcing sentinel, as this environment names no locked wrapper (AZTEC_LOCKED_BB unset), so bb.js runs on its WASM backend; inherited: %s\n' \
-    "$sentinel" "$_BB_INHERITED"
+    "$sentinel" "$_BB_INHERITED" >&2
   return 0
 }
 _use_only_the_locked_bb
