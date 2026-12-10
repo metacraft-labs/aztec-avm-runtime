@@ -304,7 +304,11 @@ the blocks in order at their recorded timestamps into a fresh world state — ea
 transaction executed once, by its own block, as a submission is — applying before each block the
 inputs that preceded it; then it applies the inputs that followed the last block,
 re-queues the queued transactions without executing them, and restores the pending messages. So
-the next block the restored runtime produces is the one the exporter would have produced. Version 1
+the next block the restored runtime produces is the one the exporter would have produced. Every
+entry is decoded before the first is applied, so a snapshot that does not decode is refused with the
+runtime still fresh; a registered class is recorded with its bytecode as base64 whether the caller
+handed it a Buffer or a plain `Uint8Array`, which upstream's encoder would otherwise write as an
+object the class schema refuses. Version 1
 of the format carried the blocks and a funding list only, and applied all of the funding before
 block 1; import refuses it. Defining a state format instead would mean inventing a serialisation for
 somebody else's merkle trees, which is the parallel-type mistake one level up from the one the

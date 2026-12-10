@@ -29,7 +29,9 @@
 # registered contract, two queued transactions one of which a block returned unprocessed, two
 # unsealed messages — and requires the restored runtime to hold what the source holds (queue order,
 # pending messages, registry, receipts, each block's processed and failed transactions) and then to
-# produce the same NEXT block. PART 6 runs the import's refusals.
+# produce the same NEXT block. PART 6 runs the import's refusals, shows that a snapshot that does not
+# decode is refused before anything is applied, and reads back what a registration recorded for each
+# shape of bytecode a caller hands it.
 #
 # Run: just verify-chain-snapshot
 
@@ -277,10 +279,13 @@ A=snapshotRegisteredContract
 live_arm "$A" 1
 CLASS_ID="$(m23_arm "$A" contract.classId)"
 ADDRESS="$(m23_arm "$A" contract.address)"
-assert_eq "$A: the registration is an input tagged before block 2, after the funding before block 1" \
-  '["fund@1","register@2"]' "$(m23_arm "$A" snapshot.inputTags)"
-assert_eq "$A: …and it carries the contract's class and instance" \
-  "register@2 class=$CLASS_ID instance=$ADDRESS" "$(m23_arm "$A" snapshot.inputs.1)"
+assert_eq "$A: the two registrations are inputs tagged before block 2, after the funding before block 1" \
+  '["fund@1","register@2","register@2"]' "$(m23_arm "$A" snapshot.inputTags)"
+# The class goes in with its bytecode as a plain Uint8Array, a raw artifact's shape (see the arm).
+assert_eq "$A: …the first carries the contract's class, and no instance" \
+  "register@2 class=$CLASS_ID instance=null" "$(m23_arm "$A" snapshot.inputs.1)"
+assert_eq "$A: …the second its instance, and no class" \
+  "register@2 class=null instance=$ADDRESS" "$(m23_arm "$A" snapshot.inputs.2)"
 assert_eq "$A: the source's registry holds the contract's class" "[\"$CLASS_ID\"]" \
   "$(m23_arm "$A" afterImport.source.registry.classes)"
 assert_eq "$A: …and its instance" "[\"$ADDRESS\"]" "$(m23_arm "$A" afterImport.source.registry.instances)"
@@ -367,5 +372,84 @@ assert_prefix "an input tagged after the block after the last is refused before 
 assert_prefix "a registration with no contract decoders to read it is refused the same way" \
   "UNDECODABLE REFUSED: chain snapshot input 0 registers a contract, and no contract decoders were given" \
   "$(printf '%s\n' "$REFUSALS" | sed -n 4p)"
+
+echo "== every entry is decoded before the first is applied, and a recorded class decodes"
+
+# The same stub runtime, now with upstream's own decoders. Each snapshot below has a block AHEAD of
+# its bad entry, and a replay that reached that block would rebuild it over the stubs and fail on
+# them with a message of its own. So a refusal in the entry's own words, from a runtime still at
+# block 0 with no input recorded, was made before anything was applied.
+#
+# NOTHING HERE MAY HASH, even on an import that applies too early. This harness puts bb.js on its
+# WASM backend, which hashes in a worker thread; the worker inherits this script's --input-type flag
+# and takes the process down. Funding derives a slot by hashing, so the input ahead of the bad block
+# is a registration. Lines are picked by label, so a case that did crash leaves the others readable.
+DECODES="$(cd "$ORCH_DIR" && node --input-type=module -e '
+import { AvmRuntime } from "./src/avm_runtime.ts";
+import { Fr } from "@aztec/foundation/curves/bn254";
+import { jsonParseWithSchema, jsonStringify } from "@aztec/foundation/json-rpc";
+import { AztecAddress } from "@aztec/stdlib/aztec-address";
+import { ContractClassPublicSchema, ContractInstanceWithAddressSchema } from "@aztec/stdlib/contract";
+import { Tx } from "@aztec/stdlib/tx";
+const stubs = { merkleDb: {}, contractsDb: {}, makeProcessor: () => ({}), simulator: {}, publicDataTree: {} };
+const decoders = [
+  async b => Tx.fromBuffer(b),
+  async s => AztecAddress.fromString(s),
+  s => Fr.fromString(s),
+  { contractClass: s => jsonParseWithSchema(s, ContractClassPublicSchema),
+    instance: s => jsonParseWithSchema(s, ContractInstanceWithAddressSchema) },
+];
+const v2 = extra => ({
+  format: "avm-runtime-replay-log", version: 2, protocolVersion: "p", config: {},
+  blocks: [], inputs: [], queued: [], pendingL1ToL2Messages: [], ...extra,
+});
+const block = (number, txs) => ({
+  number, timestamp: String(number), empty: txs.length === 0, txs, l1ToL2Messages: [],
+  archiveAfter: { root: new Fr(0n).toString(), nextAvailableLeafIndex: number + 1 },
+});
+const outcome = async (label, snapshot) => {
+  const runtime = AvmRuntime.create(stubs, { disclosureSink: () => {} });
+  let result = "ACCEPTED";
+  try { await runtime.importSnapshot(snapshot, ...decoders); }
+  catch (e) { result = "REFUSED: " + String(e.message).split("\n")[0]; }
+  return label + " at block " + runtime.blockNumber + ", " + runtime.exportSnapshot().inputs.length
+    + " input(s): " + result;
+};
+const cls = bytecode => ({
+  id: new Fr(1n), privateFunctionsRoot: new Fr(2n), version: 1, artifactHash: new Fr(3n), packedBytecode: bytecode,
+});
+const register = (beforeBlock, bytecode) =>
+  ({ kind: "register", beforeBlock, contractClass: jsonStringify(cls(bytecode)), instance: null });
+console.log(await outcome("KIND", v2({ blocks: [block(1, [])], inputs: [{ kind: "mint", beforeBlock: 2 }] })));
+// The class payload as upstream encodes a plain Uint8Array bytecode: an object keyed by index.
+console.log(await outcome("CLASS", v2({ blocks: [block(1, [])], inputs: [register(2, new Uint8Array([1, 2, 3]))] })));
+console.log(await outcome("TX", v2({ blocks: [block(1, ["00"])], inputs: [register(1, Buffer.from([1, 2, 3]))] })));
+// WHAT IS RECORDED: a registration given each shape of bytecode, read back by the decoder.
+const recorded = async bytecode => {
+  const runtime = AvmRuntime.create(
+    { ...stubs, contractsDb: { registerClass: async () => true, registerInstance: () => true } },
+    { disclosureSink: () => {} },
+  );
+  await runtime.registerContract(cls(bytecode), null);
+  try {
+    const back = jsonParseWithSchema(runtime.exportSnapshot().inputs[0].contractClass, ContractClassPublicSchema);
+    return Buffer.from(back.packedBytecode).toString("hex");
+  } catch (e) { return "UNDECODABLE: " + String(e.message).split("\n")[0]; }
+};
+console.log("RECORD Buffer " + await recorded(Buffer.from([1, 2, 3])));
+console.log("RECORD Uint8Array " + await recorded(new Uint8Array([1, 2, 3])));
+' 2>&1)"
+decoded() { printf '%s\n' "$DECODES" | sed -n "/^$1 /p" | head -1; }
+assert_prefix "an input of a kind no snapshot records is refused, before the block ahead of it" \
+  "KIND at block 0, 0 input(s): REFUSED: chain snapshot input 0 is of kind \"mint\";" "$(decoded KIND)"
+assert_prefix "a registration whose class does not decode is refused, before the block ahead of it" \
+  "CLASS at block 0, 0 input(s): REFUSED: chain snapshot input 0 (register) does not decode:" "$(decoded CLASS)"
+assert_prefix "a block whose transaction does not decode is refused, before the registration ahead of it" \
+  "TX at block 0, 0 input(s): REFUSED: chain snapshot block 1 does not decode:" "$(decoded TX)"
+# THE CONTROL: a Buffer bytecode always encoded as base64, so this line passes either way.
+assert_eq "a registration given a Buffer bytecode records a class the decoder reads back" \
+  "RECORD Buffer 010203" "$(decoded 'RECORD Buffer')"
+assert_eq "…and so does one given a plain Uint8Array, a raw artifact's bytecode" \
+  "RECORD Uint8Array 010203" "$(decoded 'RECORD Uint8Array')"
 
 m23_finish

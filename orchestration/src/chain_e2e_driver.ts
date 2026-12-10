@@ -598,7 +598,8 @@ function inputRow(input: unknown): string {
   if (i?.kind === 'register') {
     const field = (s: unknown, key: string) =>
       typeof s === 'string' ? String((JSON.parse(s) as Record<string, unknown>)[key]) : String(s);
-    return `register@${String(i.beforeBlock)} class=${field(i.contractClass, 'id')} instance=${field(i.instance, 'address')}`;
+    return `register@${String(i.beforeBlock)} class=${field(i.contractClass, 'id')} `
+      + `instance=${field(i.instance, 'address')}`;
   }
   return `UNRECOGNISED ${JSON.stringify(input)}`;
 }
@@ -914,6 +915,11 @@ async function armSnapshotPendingMessages(reactor: ReactorLike) {
  * its own and so hide whether the facade's registration was replayed. A sealed block therefore
  * depends on the registration having been applied BEFORE it: a replay that drops it meets a
  * deployed address with no instance behind it, and the restored registry is read off both sides.
+ *
+ * The class and the instance are registered in two calls, as the wallet registers them, and the
+ * class's bytecode is a plain `Uint8Array` — a raw artifact's, as the page decodes it from base64 —
+ * rather than the Buffer a loaded artifact carries. Upstream's JSON-RPC encoding writes the two
+ * differently, and a recording that kept the plain array's encoding could not be decoded.
  */
 async function armSnapshotRegisteredContract(reactor: ReactorLike) {
   const seed = 3600;
@@ -922,6 +928,7 @@ async function armSnapshotRegisteredContract(reactor: ReactorLike) {
     throw new Error(`${AuthRegistryArtifact.name} has no public_dispatch`);
   }
   const contractClass = await makeContractClassPublic(seed, dispatch.bytecode);
+  const rawBytecode = new Uint8Array(contractClass.packedBytecode);
   const instance = await makeContractInstanceFromClassId(contractClass.id, seed, {
     deployer: await AztecAddress.fromNumber(seed + 1),
     // `AuthRegistry` has no initializer, so there is no initialisation nullifier to emit either.
@@ -961,7 +968,8 @@ async function armSnapshotRegisteredContract(reactor: ReactorLike) {
       clock.advanceTime(1);
       await runtime.produceBlock();
 
-      await runtime.registerContract(contractClass, instance);
+      await runtime.registerContract({ ...contractClass, packedBytecode: rawBytecode } as never, null);
+      await runtime.registerContract(null, instance);
       const deployAndCall = await call(0x777n, [new Fr(4_200_001n), deployment]);
       await runtime.submitExternal(deployAndCall);
       clock.advanceTime(1);
