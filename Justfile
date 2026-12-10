@@ -1478,6 +1478,8 @@ verify-m16:
 #   just verify-node-reuse         verify_wasi_shim_reuse_decision_recorded
 #   just verify-node-steps         test_node_step_stream_batching
 #   just verify-exported-name-guard  test_large_assignment_survives_an_exported_name
+#   just verify-node-wasi-fast-call-gc  test_wasi_fast_call_gc_is_not_a_sigsegv  (on node 22)
+#   just verify-node-script-checks-gated  verify_node_script_checks_are_gated
 #   just verify-m17                all of them, in order
 #
 # `verify-node-gate` is the one that BUILDS: M12's nine-patch tree inside M17's own work
@@ -1487,6 +1489,19 @@ verify-m16:
 # `verify-exported-name-guard` is carried from M11 rather than being M17's own: an ambient
 # exported `out` put 738 KB into the environment and made every later exec fail E2BIG. It builds
 # nothing and takes no work directory.
+#
+# `verify-node-wasi-fast-call-gc` MEASURES ON A SECOND ENGINE. Its subject is the loader's
+# `--no-turbo-fast-api-calls` (aztec-avm-runtime#24), and its loader arm means something only when
+# its control arm dies by SIGSEGV. That happens on node 22.23.2 and not on the shell's node 24,
+# where the test exits 77, NOT MEASURABLE. The dev shell exports nixpkgs' nodejs_22 at this
+# flake.lock as AZTEC_NODE_22, off PATH, and the recipe passes it as NODE_UNDER_TEST. A 77 FAILS
+# the gate: a gate that accepted "could not measure" would pass without measuring. It is a Node
+# script, not a `verification/*.sh`, so the gate runs it through its recipe.
+#
+# `verify-node-script-checks-gated` holds that wiring in place: every Node-script check in
+# verification/ is run by something, the three regression tests are run by their recipes and their
+# gates (this one and `verify-l2`), and the fast-call one is measured. It is in this gate because
+# this is the one CI runs. No build: nix develop, a ~2 s probe on each engine, `just --show`.
 # ---------------------------------------------------------------------------
 
 # The pinned V8 compiles avm.wasm's try_table, and the guard is shown to be able to fail. BUILDS.
@@ -1521,6 +1536,26 @@ verify-node-steps:
 verify-exported-name-guard:
     @verification/test_large_assignment_survives_an_exported_name.sh
 
+# A GC inside node:wasi's fd_write fast call does not kill the process, MEASURED on the dev shell's node 22.
+verify-node-wasi-fast-call-gc:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -x "${AZTEC_NODE_22:-}" ]; then
+      echo "verify-node-wasi-fast-call-gc: no pinned node 22 (AZTEC_NODE_22='${AZTEC_NODE_22:-}')." >&2
+      echo "  Remedy: run it in this repository's dev shell (nix develop, or direnv), which exports it." >&2
+      exit 2
+    fi
+    NODE_UNDER_TEST="$AZTEC_NODE_22" node verification/test_wasi_fast_call_gc_is_not_a_sigsegv.mjs
+    st=$?
+    if [ "$st" -eq 77 ]; then
+      echo "verify-node-wasi-fast-call-gc: NOT MEASURED on $AZTEC_NODE_22, and a gate does not pass unmeasured." >&2
+    fi
+    exit "$st"
+
+# Every Node-script check is run by something, the regression tests by their gates, the fast-call one measured.
+verify-node-script-checks-gated:
+    @verification/verify_node_script_checks_are_gated.sh
+
 # Run the whole M17 verification set; every check runs even if an earlier one fails.
 verify-m17:
     #!/usr/bin/env bash
@@ -1534,11 +1569,15 @@ verify-m17:
       test_node_loader_instance_reuse \
       test_node_step_stream_batching \
       verify_node_peak_memory_budget \
-      test_large_assignment_survives_an_exported_name
+      test_large_assignment_survives_an_exported_name \
+      verify_node_script_checks_are_gated
     do
       echo "=== $check"
       verification/"$check".sh || rc=1
     done
+    # The Node-script check, through its own recipe, which passes it the pinned node 22.
+    echo "=== verify-node-wasi-fast-call-gc"
+    "{{just_executable()}}" --justfile "{{justfile()}}" verify-node-wasi-fast-call-gc || rc=1
     if [ "$rc" -ne 0 ]; then
       echo "verify-m17: FAILED" >&2
     else
@@ -3048,12 +3087,23 @@ avm_wasm_default := env_var_or_default('AVM_WASM_PATH', env_var('HOME') + '/.cac
 #   just verify-l2-effects    e2e_replay_matches_published_effects
 #   just verify-l2-roots      verify_hydrated_roots_match_state_reference
 #   just verify-l2-routes     verify_state_route_decided_on_measurement
-#   just verify-l2            all three, in order
+#   just verify-l2-l1-to-l2-refusal  test_l1_to_l2_message_read_refuses_by_name  (working tree)
+#   just verify-l2-signal-death      test_replay_driver_names_a_signal_death     (working tree)
+#   just verify-l2            all five, in order
 #
 # UNLIKE verify-l0 AND verify-l1, THESE NEED A BUILT MODULE, because L2 executes. A missing module
 # is a `die` with a remedy and NEVER a skip — see lib_l2_replay.sh: a check that skips reads as a
 # smaller milestone rather than a red one, which is this campaign's most-repeated defect wearing a
 # friendlier word. Nothing here touches a network.
+#
+# THE LAST TWO EXECUTE THE WORKING TREE'S replay/, NOT THE PINNED HISTORICAL RUNTIME, and that is
+# why they are here: the follower ships the working tree's runtime, and what they guard (the refusal
+# of a replay that read the L1->L2 message tree, and the crash guard the driver imports first) is
+# newer than that pin, so none of the three checks above can reach it. They need no module: a fake
+# host plays the AVM's hints back, and a tiny entry script takes the signal. The first imports
+# replay/src, so it needs replay/'s own install, `(cd replay && npm ci)` (AGENTS.md). They are Node
+# scripts, not `verification/*.sh`, so the gate runs them through their recipes;
+# `verify_node_script_checks_are_gated` (in verify-m17) holds that wiring in place.
 
 verify-l2-effects: materialize-historical-replay
     @verification/e2e_replay_matches_published_effects.sh
@@ -3063,6 +3113,21 @@ verify-l2-roots: materialize-historical-replay
 
 verify-l2-routes: materialize-historical-replay
     @verification/verify_state_route_decided_on_measurement.sh
+
+# A converged replay that READ the L1->L2 message tree is refused by name, not reported. Working tree.
+verify-l2-l1-to-l2-refusal:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-l1-to-l2-refusal: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_message_read_refuses_by_name.mjs
+
+# A replay driver killed by a signal still names the death: RuntimeCrashed, exit 128 + signo. Working tree.
+verify-l2-signal-death:
+    @node verification/test_replay_driver_names_a_signal_death.mjs
 
 verify-l2: materialize-historical-replay
     #!/usr/bin/env bash
@@ -3075,6 +3140,14 @@ verify-l2: materialize-historical-replay
     do
       echo "=== $check"
       verification/"$check".sh || rc=1
+    done
+    # The working tree's two, through their own recipes, which hold their preconditions.
+    for recipe in \
+      verify-l2-l1-to-l2-refusal \
+      verify-l2-signal-death
+    do
+      echo "=== $recipe"
+      "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
     done
     if [ "$rc" -ne 0 ]; then
       echo "verify-l2: FAILED" >&2

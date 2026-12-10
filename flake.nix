@@ -132,6 +132,14 @@
             WASI_SDK_PATH = "${wasi-sdk}";
             WASI_SDK_PREFIX = "${wasi-sdk}";
 
+            # A SECOND NODE, DELIBERATELY NOT ON PATH: `node` stays nodejs_24 above, which
+            # verify-devshell-runtime asserts. This is nixpkgs' nodejs_22 at this flake.lock
+            # (22.23.2), the engine aztec-avm-runtime#24's SIGSEGV was measured on: a GC inside
+            # node:wasi's fd_write fast API call. test_wasi_fast_call_gc_is_not_a_sigsegv can only
+            # MEASURE on an engine that has that defect, so on node 24 it exits 77, NOT MEASURABLE.
+            # `just verify-node-wasi-fast-call-gc` passes this as its NODE_UNDER_TEST.
+            AZTEC_NODE_22 = "${pkgs.nodejs_22}/bin/node";
+
             # The differential oracle loads @aztec/bb.js's prebuilt NAPI AVM
             # (nodejs_module.node) out of an npm tarball. It is linked against a
             # distro libstdc++, which nixpkgs' node does not put on the search
