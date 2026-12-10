@@ -173,6 +173,7 @@
 #   just verify-reactor-steps      test_avm_reactor_step_stream_batching   (times; needs an idle box)
 #   just verify-reactor-transcripts test_avm_reactor_transcripts_match_driver
 #   just verify-idle-gate          test_m9_idle_gate_measures_own_contention  (the gate steps above consult)
+#                                  and test_m9_idle_gate_control_runs_on_one_allowed_cpu (the same, one CPU)
 #   just verify-m12                all seven, in order
 #
 # COVERAGE, because this milestone's numbers must never be quoted as another's: the
@@ -1106,9 +1107,12 @@ test-cargo-shim-path:
 # The gate that the step-stream check (and test_observer_disabled_is_free) consult before timing:
 # it must pass where this job is not starved of CPU and refuse (exit 3) where it is, judged by PSI
 # or schedstat rather than by the host's load average. Needs no build and no work directory; the
-# real-contention half takes ~1.5 minutes (PSI avg10 has to ramp).
+# real-contention half takes ~1.5 minutes (PSI avg10 has to ramp). The second line runs the same
+# check with one CPU allowed, the shape some CI runners give the job, so that shape is exercised on
+# every runner rather than only when the fleet hands one out (about a minute more).
 verify-idle-gate:
     @verification/test_m9_idle_gate_measures_own_contention.sh
+    @verification/test_m9_idle_gate_control_runs_on_one_allowed_cpu.sh
 
 # It lives in M12's set because a stale ~/.cache/aztec-m12-reactor is what made it necessary,
 # but m6_prepare_tree — the function it guards — is where every milestone from M6 on gets its
@@ -1132,7 +1136,8 @@ verify-m12:
       test_avm_reactor_step_stream_batching \
       test_avm_reactor_transcripts_match_driver \
       test_prepared_tree_rejects_stale_inputs \
-      test_m9_idle_gate_measures_own_contention
+      test_m9_idle_gate_measures_own_contention \
+      test_m9_idle_gate_control_runs_on_one_allowed_cpu
     do
       echo "=== $check"
       verification/"$check".sh
