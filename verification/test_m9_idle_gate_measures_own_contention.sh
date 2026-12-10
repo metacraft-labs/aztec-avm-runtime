@@ -21,12 +21,14 @@
 #   1. synthetic IDLE reading  -> exit 0;  synthetic BUSY reading -> exit 3, naming the signal;
 #      boundaries either side of the limit; a malformed file is never read as idle.
 #   2. real, one busy loop alone on a core (no queueing) -> the gate passes, on both the default
-#      signal and the forced spin fallback.
+#      signal and the forced spin fallback. With one allowed CPU there is no core to keep the loop
+#      off, so there the gate runs alone on that CPU, with no loop.
 #   3. real, 4 busy loops on one core -> the gate refuses (exit 3), on both.
 #   4. the host load average is not consulted (source shape), and the retired M9_IDLE_MAX_LOAD warns.
 # Every loop is killed on exit; the last assertion counts the survivors.
 #
-# Needs only bash >= 5, awk, pgrep, taskset. The PSI-dependent real part waits ~15 s for avg10.
+# Needs only bash >= 5, awk, pgrep, taskset, and one allowed CPU. The PSI-dependent real part waits
+# ~15 s for avg10.
 
 set -uo pipefail
 TEST_NAME=test_m9_idle_gate_measures_own_contention
@@ -114,12 +116,27 @@ assert_eq "and with it gone the same gate passes" "0" "$rc"
 
 # ---------------------------------------------------------------------------
 # 2 and 3. Real contention.
-# Two distinct allowed CPUs: the loops' core, and an idle one to run the gate on.
+# The loops' core is the first allowed CPU; with two or more allowed, the positive control's gate runs
+# on the others. ONE allowed CPU is a runner shape CI hands out, not a missing prerequisite. This check
+# used to die there with "need two allowed CPUs ... (allowed: 2)", where `2` was taskset's CPU LIST
+# (CPU number 2 alone) and read as a count, and verify-m12 failed on a runner that could run every
+# assertion. The negative control never needed a second core: it pins the loops and the gate to the
+# SAME core. What one core cannot host is a busy loop BESIDE a quiet gate, so there the positive
+# control runs the gate alone on that core. The count is printed beside the list for that reason.
+# test_m9_idle_gate_control_runs_on_one_allowed_cpu runs this whole check with one CPU allowed.
 ALLOWED="$(taskset -pc $$ | sed 's/.*: //')"
-mapfile -t CPUS < <(taskset -pc $$ | sed 's/.*: //' | tr ',' '\n' | awk -F- 'NF==2{for(i=$1;i<=$2;i++)print i; next}{print}')
-CPU="${CPUS[0]:-}"; IDLE_CPU="${CPUS[1]:-}"
-[ -n "$CPU" ] && [ -n "$IDLE_CPU" ] || die "need two allowed CPUs for the real-contention control (allowed: $ALLOWED)"
-note "real-contention control: loops on CPU $CPU, idle-core gate on CPU $IDLE_CPU (allowed set: $ALLOWED)"
+mapfile -t CPUS < <(printf '%s\n' "$ALLOWED" | tr ',' '\n' | awk -F- 'NF==2{for(i=$1;i<=$2;i++)print i; next}$1!=""{print}')
+NCPUS=${#CPUS[@]}
+ALLOWED_DESC="$NCPUS allowed CPU$([ "$NCPUS" -eq 1 ] || echo s) (list: ${ALLOWED:-none})"
+CPU="${CPUS[0]:-}"
+[ -n "$CPU" ] || die "found no allowed CPU for the real-contention control: $ALLOWED_DESC"
+# The gate's core while none of our loops runs (part 3b): a second core if there is one.
+IDLE_CPU="${CPUS[1]:-$CPU}"
+if [ "$NCPUS" -ge 2 ]; then
+  note "real-contention control on $ALLOWED_DESC: loops on CPU $CPU, the positive control's gate on the other cores"
+else
+  note "real-contention control on $ALLOWED_DESC: loops and gate share CPU $CPU; the positive control runs the gate there with no loop"
+fi
 
 start_loops() { # <count> <cpu>
   local i
@@ -141,12 +158,21 @@ stop_loops() {
 # is under the limit the box is too noisy to prove "a quiet core passes", and that is reported as an
 # explicit SKIP with the readings, never as a silent pass. (Part 1's synthetic idle reading remains the
 # deterministic positive control.)
-start_loops 1 "$CPU"
+# With ONE allowed CPU there is no other core to keep the loop off: a loop on the gate's own core is the
+# negative control's setup. So there the only candidate is that core, and no loop of ours runs at all.
+if [ "$NCPUS" -ge 2 ]; then
+  start_loops 1 "$CPU"
+  POSITIVE="one busy loop on its own core, gate on a quiet core"
+  first_cand=1
+else
+  POSITIVE="one allowed CPU: no busy loop, gate alone on its core"
+  first_cand=0
+fi
 sleep 15
 LIMIT=5.0
 cands=()
-n=$(( ${#CPUS[@]} - 1 )); stride=$(( (n + 7) / 8 )); [ "$stride" -ge 1 ] || stride=1
-for ((i = 1; i < ${#CPUS[@]}; i += stride)); do cands+=("${CPUS[i]}"); done
+n=$(( NCPUS - first_cand )); stride=$(( (n + 7) / 8 )); [ "$stride" -ge 1 ] || stride=1
+for ((i = first_cand; i < NCPUS; i += stride)); do cands+=("${CPUS[i]}"); done
 baselines=()
 for c in "${cands[@]}"; do
   v="$(taskset -c "$c" bash -c '. "$1"; _m9_spin_contention_pct' _ "$GATE" 2>/dev/null || echo 999)"
@@ -170,7 +196,7 @@ else
     # no choice of core can make the default signal pass. Say so, with the reading; never pass silently.
     note "SKIP: default-signal positive control: own-cgroup PSI stayed above ${LIMIT}% on every quiet core tried (${quiet[*]}); last refusal: $(grep 'cannot run' "$SCRATCH/gate.err" | head -1 | cut -c1-200)"
   else
-    assert_eq "one busy loop on its own core, gate on a quiet core (tried ${quiet[*]}), default signal: the gate passes" "0" "$ok_default"
+    assert_eq "$POSITIVE (tried ${quiet[*]}), default signal: the gate passes" "0" "$ok_default"
   fi
   assert_eq "same, forced spin fallback: the gate passes" "0" "$ok_spin"
 fi
