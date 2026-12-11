@@ -1103,6 +1103,14 @@ test-cargo-shim-path:
     @verification/test_cargo_shim_on_toolchain_path.sh
     @verification/test_cargo_shim_on_toolchain_path.sh --mutate
 
+# A Rust toolchain's lib/ carries a linker script (`INPUT(<the real libLLVM>)`) among its ELF files:
+# every supplier is classified before its store paths are collected and rooted, refusals do not
+# depend on where the bad file sits, and the interpreter is rooted; then six mutated copies of the
+# library must fail it. Light: a fixture toolchain, no download; patchelf comes from flake.lock.
+test-toolchain-linker-script:
+    @verification/test_toolchain_linker_script_supplier_classified.sh
+    @verification/test_toolchain_linker_script_supplier_classified.sh --mutate
+
 # The gate that the step-stream check (and test_observer_disabled_is_free) consult before timing:
 # it must pass where this job is not starved of CPU and refuse (exit 3) where it is, judged by PSI
 # or schedstat rather than by the host's load average. Needs no build and no work directory; the

@@ -129,15 +129,188 @@ tc_elf_files() {
   done
 }
 
-# tc_elf_store_refs <file>... — every /nix/store path the files name as INTERPRETER or RUNPATH,
-# reduced to the top-level store path, one per line, sorted.
-tc_elf_store_refs() {
-  local pe f
+# _tc_elf_suppliers <file>... — the ELF file each argument SUPPLIES, one per line, sorted and
+# unique; or a REFUSAL that names the argument, with nothing on stdout.
+#
+# NOT EVERY SHARED OBJECT IS AN ELF FILE. Rust 1.89.0's lib/ holds
+# `libLLVM-20-rust-1.89.0-stable.so`, the 42-byte linker script
+# `INPUT(libLLVM.so.20.1-rust-1.89.0-stable)`, written in place of a symbolic link so that linking
+# against LLVM still reaches the real library beside it, and patchelf fails on it (`missing ELF
+# header`). The collector below used to discard every patchelf diagnostic and take its status from
+# the LAST file it read. Measured on a real 1.89.0 lib/: with the script last, exit 1 and not a
+# word on stderr -- a healthy toolchain refused, and last is where `find` put it on the host that
+# met this -- and with the script first, exit 0 and the script skipped, so the store paths of the
+# library it names were rooted only if that library happened to be in the list as well.
+#
+# So every caller classifies the same way, and no answer depends on an order:
+#   * an ELF file supplies itself, once the SELECTED patchelf has read its RUNPATH -- the query
+#     every caller makes -- and, when its program headers carry an interpreter segment (PT_INTERP),
+#     its interpreter as well. The magic alone proves nothing: an ELF header over garbage is
+#     refused, with patchelf's own diagnostic left on stderr; so is an executable whose
+#     interpreter patchelf cannot print (a damaged `.interp` section header, say, which the kernel
+#     never reads), because the interpreter is a store path the collector must root. Whether a
+#     file HAS an interpreter is read from its program headers, never inferred from patchelf's
+#     message: patchelf says `cannot find section '.interp'` for a shared object, which has none,
+#     and for an executable whose section was merely renamed alike.
+#   * a GENUINE linker script supplies the file it names. Genuine is exactly `INPUT(<name>)` and
+#     at most one newline: one command naming one plain file, with no `/`, so the name cannot
+#     leave the script's directory. `lstat` must find a REGULAR file under that name beside the
+#     script -- not a directory, which `.` and `..` are, and not a symbolic link, not even one that
+#     resolves inside the directory -- and it must be an ELF file patchelf can read, as above.
+#   * anything else is refused: other text (glibc's own `GROUP ( ... )` scripts among it), a
+#     script reached through a symbolic link, and a target that is missing or is not an ELF file.
+#
+# With --interp first, each line is `1 <file>` for an ELF file with an interpreter segment and
+# `0 <file>` for one without, so the collector knows which interpreter reads may not fail.
+_tc_elf_suppliers() {
+  local pe
   pe="$(_tc_patchelf)" || return 1
-  for f in "$@"; do
-    "$pe" --print-interpreter "$f" 2>/dev/null
-    "$pe" --print-rpath "$f" 2>/dev/null | tr ':' '\n'
-  done | grep -oE '^/nix/store/[a-z0-9]{32}-[^/]+' | LC_ALL=C sort -u
+  python3 -I - "$pe" "$@" <<'PYSUPPLIERS'
+import os, re, stat, struct, subprocess, sys
+
+patchelf, given = sys.argv[1], sys.argv[2:]
+marked = bool(given) and given[0] == '--interp'
+if marked:
+    given = given[1:]
+# The whole grammar of a genuine script: one INPUT command, one plain file name, at most a newline.
+GENUINE = re.compile(rb'INPUT\(([A-Za-z0-9_.+-]+)\)\n?')
+# A genuine script is one short line, so no more than this is read of a file that is not an ELF.
+LONGEST = 4096
+
+
+def refuse(supplier, why):
+    sys.stderr.write('lib_toolchain: %s: %s\n' % (supplier, why))
+    sys.exit(1)
+
+
+PT_INTERP = 3
+
+
+def interpreted(path):
+    # True when the program headers carry a PT_INTERP segment, False when they do not, None when
+    # they cannot be read. The headers, not the sections, are what the kernel loads by.
+    try:
+        with open(path, 'rb') as stream:
+            ident = stream.read(64)
+            if len(ident) < 52 or ident[4] not in (1, 2) or ident[5] not in (1, 2):
+                return None
+            wide, order = ident[4] == 2, '<' if ident[5] == 1 else '>'
+            if wide:
+                phoff, = struct.unpack_from(order + 'Q', ident, 0x20)
+                shoff, = struct.unpack_from(order + 'Q', ident, 0x28)
+                phentsize, phnum = struct.unpack_from(order + 'HH', ident, 0x36)
+            else:
+                phoff, = struct.unpack_from(order + 'I', ident, 0x1C)
+                shoff, = struct.unpack_from(order + 'I', ident, 0x20)
+                phentsize, phnum = struct.unpack_from(order + 'HH', ident, 0x2A)
+            if phnum == 0xffff:
+                # PN_XNUM: the real count is section header 0's sh_info.
+                stream.seek(shoff + (0x2C if wide else 0x1C))
+                field = stream.read(4)
+                if len(field) < 4:
+                    return None
+                phnum, = struct.unpack(order + 'I', field)
+            if phnum and phentsize < 4:
+                return None
+            for index in range(phnum):
+                stream.seek(phoff + index * phentsize)
+                field = stream.read(4)
+                if len(field) < 4:
+                    return None
+                if struct.unpack(order + 'I', field)[0] == PT_INTERP:
+                    return True
+            return False
+    except (OSError, struct.error):
+        return None
+
+
+def readable(path):
+    # The queries every caller makes, and the collector's interpreter read wherever the program
+    # headers say there is an interpreter to read. patchelf's own diagnostic, if it has one,
+    # reaches stderr as is. Returns None when the file is unreadable, else whether it has one.
+    if subprocess.run([patchelf, '--print-rpath', path],
+                      stdout=subprocess.DEVNULL).returncode != 0:
+        return None
+    has = interpreted(path)
+    if has is None:
+        sys.stderr.write('lib_toolchain: %s: its ELF program headers cannot be read\n' % path)
+        return None
+    if has and subprocess.run([patchelf, '--print-interpreter', path],
+                              stdout=subprocess.DEVNULL).returncode != 0:
+        return None
+    return has
+
+
+rows = []
+for path in given:
+    try:
+        with open(path, 'rb') as stream:
+            head = stream.read(LONGEST + 1)
+    except OSError as error:
+        refuse(path, 'cannot be read (%s)' % error.strerror)
+    if head.startswith(b'\x7fELF'):
+        has = readable(path)
+        if has is None:
+            refuse(path, 'an ELF file the selected patchelf (%s) cannot read' % patchelf)
+        rows.append((path, has))
+        continue
+    script = GENUINE.fullmatch(head)
+    if script is None:
+        refuse(path, 'neither an ELF file nor a linker script of exactly INPUT(<one file beside it>)')
+    if os.path.islink(path):
+        refuse(path, 'a linker script reached through a symbolic link')
+    target = os.path.join(os.path.dirname(path), script[1].decode('ascii'))
+    try:
+        identity = os.lstat(target)
+    except OSError as error:
+        refuse(path, 'the linker script names %s, which cannot be found (%s)' % (target, error.strerror))
+    if stat.S_ISLNK(identity.st_mode):
+        refuse(path, 'the linker script names %s, a symbolic link rather than a file' % target)
+    if not stat.S_ISREG(identity.st_mode):
+        refuse(path, 'the linker script names %s, which is not a regular file' % target)
+    with open(target, 'rb') as stream:
+        if stream.read(4) != b'\x7fELF':
+            refuse(path, 'the linker script names %s, which is not an ELF file' % target)
+    has = readable(target)
+    if has is None:
+        refuse(path, 'the linker script names %s, an ELF file the selected patchelf (%s) cannot read'
+               % (target, patchelf))
+    rows.append((target, has))
+
+for row, has in sorted(set(rows)):
+    print(('%d %s' % (has, row)) if marked else row)
+PYSUPPLIERS
+}
+
+# tc_elf_store_refs <file>... — every /nix/store path the files name as INTERPRETER or RUNPATH,
+# reduced to the top-level store path, one per line, sorted. Each file is classified first
+# (_tc_elf_suppliers): a genuine linker script stands for the ELF file it names, and a file that
+# is neither is REFUSED wherever it sits in the list. The status is every file's, not the last
+# one's, and a refusal prints nothing.
+tc_elf_store_refs() {
+  local pe elves has f rpath interp entry refs=""
+  pe="$(_tc_patchelf)" || return 1
+  elves="$(_tc_elf_suppliers --interp "$@")" || return 1
+  while IFS=' ' read -r has f; do
+    [ -n "$f" ] || continue
+    rpath="$("$pe" --print-rpath "$f")" || { _tc_err "$f: $pe --print-rpath failed"; return 1; }
+    # A SHARED OBJECT HAS NO INTERPRETER, and patchelf answers that by failing (`cannot find
+    # section '.interp'`) -- as it does for an executable whose `.interp` section header is
+    # damaged, which still runs because the kernel reads the PT_INTERP program header instead.
+    # So the classifier read the program headers: where there is an interpreter its read must
+    # succeed, with patchelf's diagnostic on stderr, and where there is none it is not asked for.
+    interp=""
+    if [ "$has" = 1 ]; then
+      interp="$("$pe" --print-interpreter "$f")" && [ -n "$interp" ] \
+        || { _tc_err "$f: $pe --print-interpreter failed, and its program headers name one"; return 1; }
+    fi
+    while IFS= read -r -d : entry; do
+      [[ $entry =~ ^(/nix/store/[a-z0-9]{32}-[^/]+) ]] && refs="$refs${BASH_REMATCH[1]}"$'\n'
+    done <<<"$interp:$rpath:"
+  done <<EOF
+$elves
+EOF
+  [ -z "$refs" ] || printf '%s' "$refs" | LC_ALL=C sort -u
 }
 
 # tc_elf_store_refs_present <file> — 0 when every /nix/store path the file names as interpreter or
@@ -213,40 +386,20 @@ tc_root_elf_refs() {
 # tc_rust_toolchain_dir <ver> — where rustup keeps <ver> under $RUSTUP_HOME.
 tc_rust_toolchain_dir() { printf '%s\n' "$RUSTUP_HOME/toolchains/$1-$TC_HOST_TRIPLE"; }
 
-# _tc_rust_elves <toolchain-dir> — the toolchain's own executables and shared objects: bin/,
-# libexec/, lib/*.so*, and the host target's lib/rustlib/<host>/bin (rust-lld and gcc-ld/*, which a
-# host link reaches through `-fuse-ld=lld`).
+# _tc_rust_elves <toolchain-dir> — the ELF files the toolchain supplies, as _tc_elf_suppliers
+# classifies them: the ELF files under bin/, libexec/ and the host target's lib/rustlib/<host>/bin
+# (rust-lld and gcc-ld/*, which a host link reaches through `-fuse-ld=lld`), where a wrapper script
+# such as rust-gdb is no supplier; and EVERY regular lib/*.so*, each of which must be an ELF file
+# or a genuine linker script naming one. One supplier that is neither refuses the whole toolchain,
+# and both callers stop on that refusal before reading any of the list.
 _tc_rust_elves() {
-  local dir="$1"
-  tc_elf_files "$dir/bin" "$dir/libexec" "$dir/lib/rustlib/$TC_HOST_TRIPLE/bin"
-  python3 - "$dir/lib" <<'PYLINK'
-import pathlib, re, stat, sys
-root = pathlib.Path(sys.argv[1]).resolve(strict=True)
-rows = []
-for path in sorted(root.glob('*.so*')):
-    if path.is_symlink() or not path.is_file():
-        continue
-    body = path.read_bytes()
-    if body.startswith(b'\x7fELF'):
-        rows.append(str(path))
-        continue
-    match = re.fullmatch(rb'INPUT\(([A-Za-z0-9_.+-]+)\)\n?', body)
-    if not match:
-        raise SystemExit('lib_toolchain: invalid shared-object ELF/linker-script supplier: ' + str(path))
-    lexical_target = root / match[1].decode('ascii')
-    target_identity = lexical_target.lstat()
-    if stat.S_ISLNK(target_identity.st_mode) or not stat.S_ISREG(target_identity.st_mode):
-        raise SystemExit('lib_toolchain: linker-script target must be a lexical regular ELF: ' + str(path))
-    target = lexical_target.resolve(strict=True)
-    if target.parent != root or not target.is_file():
-        raise SystemExit('lib_toolchain: linker-script target must be an actual in-directory ELF: ' + str(path))
-    with target.open('rb') as stream:
-        if stream.read(4) != b'\x7fELF':
-            raise SystemExit('lib_toolchain: linker-script target has no ELF header: ' + str(path))
-    rows.append(str(target))
-for row in sorted(set(rows)):
-    print(row)
-PYLINK
+  local dir="$1" f
+  local -a found=()
+  while IFS= read -r f; do
+    found+=("$f")
+  done < <(tc_elf_files "$dir/bin" "$dir/libexec" "$dir/lib/rustlib/$TC_HOST_TRIPLE/bin"
+           find "$dir/lib" -maxdepth 1 -type f -name '*.so*' 2>/dev/null)
+  _tc_elf_suppliers ${found[@]+"${found[@]}"}
 }
 
 # _tc_rust_healthy <ver> — every ELF in the toolchain loads, and rustc says <ver>.
