@@ -55,8 +55,9 @@
 #      files the scan saw.
 # CONTROLS, so that a green run is not a check that cannot fail:
 #   5. a probe plants an unnamed test, an echo-only one, one run only by a recipe no gate reaches and
-#      one run only by a script nothing runs, and 4 must report all four, while a fifth, wired to a
-#      gate, must not be reported;
+#      one run only by a script nothing runs, and 4 must report all four, while three wired to a
+#      gate must not be reported: one plainly, one after a `${#…}` expansion on the same line, and
+#      one in a one-line `for` loop around a `while` loop;
 #   6. five copies of the Justfile, each carrying one regression the first version passed (only the
 #      invocation line deleted; a recipe dropped; `|| true` on a gate's call; `-@node`; a 77 that
 #      passes), must each parse and must each be REPORTED by 1.
@@ -411,7 +412,7 @@ CHECK_MJS = re.compile(r"(?:verify|test|e2e|smoke)_[A-Za-z0-9_]+\.mjs$")
 KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "exec", "command",
             "builtin", "time", "nohup", "setsid", "nice"}
 ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
-FOR = re.compile(r"^\s*for\s+([A-Za-z_]\w*)\s+in\s+(.*?)\s*(?:;\s*do\s*)?$")
+FOR = re.compile(r"^\s*for\s+([A-Za-z_]\w*)\s+in\s+([^;]*?)\s*(?:;\s*do\b(.*))?$")
 HEREDOC = re.compile(r"(?<!<)<<-?(?!<)\s*(['\"]?)([A-Za-z_]\w*)\1")
 JUST_NONRUN = {"--dry-run", "-n", "--show", "-s", "--list", "-l", "--summary", "--dump",
                "--evaluate", "--help", "-h", "--choose", "--fmt", "--check", "--variables",
@@ -503,6 +504,15 @@ def segments(line):
             ctx.append("S"); bufs[-1].append(c); i += 1; continue
         if c == '"':
             ctx.append("D"); bufs[-1].append(c); i += 1; continue
+        if line.startswith("${", i):
+            # A parameter expansion is one word: its braces split nothing and its # starts no comment.
+            depth, k = 0, i + 1
+            while k < len(line):
+                depth += {"{": 1, "}": -1}.get(line[k], 0)
+                if depth == 0:
+                    break
+                k += 1
+            bufs[-1].append(line[i:k + 1]); i = k + 1; continue
         if line.startswith("$(", i):
             ctx.append("C"); bufs.append([]); i += 2; continue
         if c == ")" and len(bufs) > 1:
@@ -592,16 +602,22 @@ def classify(seg):
 def expand(val, loops):
     vals = [val]
     for var, items in reversed(loops):
+        if var is None:
+            continue
+        ref = re.compile(r"\$\{" + var + r"\}|\$" + var + r"(?![A-Za-z0-9_])")
         new = []
         for v in vals:
-            if ("$" + var) in v or ("${" + var + "}") in v:
-                new.extend(v.replace("${" + var + "}", it).replace("$" + var, it) for it in items)
+            if ref.search(v):
+                new.extend(ref.sub(lambda _m, it=it: it, v) for it in items)
             else:
                 new.append(v)
         vals = new
     return vals
 
 def events(lines):
+    """(kind, value) for each command that runs something. A `for` loop's variable is expanded over
+    its literal items; a `while`/`until` loop is pushed too, so that its `done` closes it and not
+    an enclosing `for`."""
     loops = []
     for line in logical_lines(lines):
         m = FOR.match(line)
@@ -611,9 +627,15 @@ def events(lines):
             except ValueError:
                 items = []
             loops.append((m.group(1), items))
-            continue
+            if not (m.group(3) or "").strip():
+                continue
+            line = m.group(3)  # a one-line loop: its body follows `do` on the same line
         for seg in segments(line):
-            if seg == "done" or seg.startswith("done "):
+            words = seg.split(None, 1)
+            first = words[0] if words else ""
+            if first in ("while", "until"):
+                loops.append((None, []))
+            if first == "done":
                 if loops:
                     loops.pop()
                 continue
@@ -718,14 +740,15 @@ def owned_scanned(scanned):
 
 def probe(jf, P):
     pfx = "te" + "st"
-    names = {k: f"{pfx}_{k}_probe" for k in ("unnamed", "echo_only", "gateless", "orphan", "wired")}
+    names = {k: f"{pfx}_{k}_probe"
+             for k in ("unnamed", "echo_only", "gateless", "orphan", "wired", "param", "loop")}
     os.makedirs(P)
     for n in names.values():
         with open(f"{P}/{n}.mjs", "w", encoding="utf-8") as f:
             f.write("// a probe planted by verify_node_script_checks_are_gated; never run\n")
     with open(f"{P}/orphan_probe_runner.sh", "w", encoding="utf-8") as f:
         f.write(f'#!/usr/bin/env bash\nnode "$VERIFY_DIR/{names["orphan"]}.mjs"\n')
-    e, w, g = names["echo_only"], names["wired"], names["gateless"]
+    e, w, g, pp = names["echo_only"], names["wired"], names["gateless"], names["param"]
     extra = f"""
 probe-echo-only:
     echo node verification/{e}.mjs
@@ -738,10 +761,16 @@ probe-wired:
 probe-gateless:
     @node verification/{g}.mjs
 
+probe-shell-forms:
+    #!/usr/bin/env bash
+    arr=(a b); n=${{#arr[@]}}; [ "$n" -eq 2 ] && node verification/{pp}.mjs
+    for t in loop; do while false; do :; done; node "verification/{pfx}_${{t}}_probe.mjs"; done
+
 verify-m9999:
     @"{{{{just_executable()}}}}" --justfile "{{{{justfile()}}}}" probe-echo-only
     @"{{{{just_executable()}}}}" --justfile "{{{{justfile()}}}}" --dry-run probe-gateless
     @"{{{{just_executable()}}}}" --justfile "{{{{justfile()}}}}" probe-wired
+    @"{{{{just_executable()}}}}" --justfile "{{{{justfile()}}}}" probe-shell-forms
 """
     pj = f"{P}/Justfile"
     with open(pj, "w", encoding="utf-8") as f:
@@ -759,6 +788,10 @@ verify-m9999:
     expect("gateless", "MISSING", "recipe probe-gateless, which no gate reaches", "test run only by a recipe no gate reaches (or reaches with --dry-run)")
     expect("orphan", "MISSING", "script orphan_probe_runner.sh, which no gate reaches", "test run only by a script nothing runs")
     expect("wired", "OK", "which gate verify-m9999 reaches", "test wired to a gate")
+    expect("param", "OK", "which gate verify-m9999 reaches",
+           "test run after a ${#…} expansion on the same line, which is not a comment,")
+    expect("loop", "OK", "which gate verify-m9999 reaches",
+           "test run by a one-line for loop around a while loop, whose done closes only the while,")
 
 # --------------------------------------------------------------------------------------------------
 # 6. CONTROLS: regressions the first version passed must each be reported by 1.
@@ -920,7 +953,7 @@ SCAN="$(gates scan "$REPO_ROOT/Justfile" 2>&1)" || die "the scan did not run: $S
 report "$SCAN"
 
 # ---------------------------------------------------------------------------------------------------
-echo "== 5. CONTROL: the scan reports unnamed, echo-only, gateless and orphaned tests, not a wired one"
+echo "== 5. CONTROL: the scan reports unnamed, echo-only, gateless and orphaned tests, not wired ones"
 # ---------------------------------------------------------------------------------------------------
 PROBE="$(gates probe "$REPO_ROOT/Justfile" "$SCRATCH/probe" 2>&1)" || die "the probe did not run: $PROBE"
 report "$PROBE"
