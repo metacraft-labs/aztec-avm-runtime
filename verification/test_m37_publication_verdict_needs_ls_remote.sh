@@ -408,7 +408,8 @@ verdicts_pass control-red
 # its own loopback address, 127.0.0.7, which curl names in its refusal whenever it went through it
 # ("… via 127.0.0.7 …", or "Failed to connect to 127.0.0.7 port 9" on older curl).
 run_arm proxy "$S/clean.git" real 60 HTTPS_PROXY=http://127.0.0.7:9 NO_PROXY=
-if grep -E '^  ok   negative control' "$S/proxy.log" | grep -qv '127\.0\.0\.7'; then
+CTL="$(grep -E '^  ok   negative control' "$S/proxy.log" | grep -v '127\.0\.0\.7')"
+if [ -n "$CTL" ]; then
   pass "proxy: the check's negative control goes direct to the loopback, past the environment's proxy"
 else
   fail "proxy: the check's negative control did not go direct: [$(grep 'negative control' "$S/proxy.log")]"

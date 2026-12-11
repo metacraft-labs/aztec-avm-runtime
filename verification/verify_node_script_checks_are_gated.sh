@@ -900,7 +900,7 @@ echo "== 1. BEHAVIOUR: the owning gates run their tests, and a failure of any on
 BEHAVE="$(gates behave "$REPO_ROOT/Justfile" "$SCRATCH/behave" 2>&1)" \
   || die "the behavioural run did not complete: $BEHAVE"
 report "$BEHAVE"
-if printf '%s\n' "$BEHAVE" | grep -q '^MISSING '; then
+if str_has_line_re "$BEHAVE" '^MISSING '; then
   echo "   diagnostic, the gates read as text (not an assertion):"
   report "$(gates diagnose "$REPO_ROOT/Justfile" 2>&1)"
 fi
