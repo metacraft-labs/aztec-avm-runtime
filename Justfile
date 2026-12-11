@@ -3734,6 +3734,19 @@ m36-arms:
 verify-m37-noir:
     @verification/verify_noir_base_is_reconciled.sh
 
+# verify_noir_base_is_reconciled takes its publication verdicts (ZERO wasm/webpage refs, the
+# codetracer positive control, the working branch and its tip) from one successful
+# `git ls-remote --heads` of the Noir remote: a listing that fails, is empty or does not parse is
+# `publication unverified`, never zero, and the local remote-tracking refs never decide one. Runs
+# the check against a scratch Noir checkout whose origin is clean, leaked, diverged, unreachable,
+# missing, empty, or answered by a git shim with a failed, hung, cut-short or unparseable listing;
+# then an unmutated copy of the check must pass it and ten mutated copies must each fail it on
+# their own arm. Light: scratch repositories and the loopback only, no Noir clone. Not part of
+# `verify-m37`, whose total counts the checks themselves.
+test-m37-publication-verdict:
+    @verification/test_m37_publication_verdict_needs_ls_remote.sh
+    @verification/test_m37_publication_verdict_needs_ls_remote.sh --mutate
+
 verify-m37-anchor:
     @verification/verify_aztec_ts_anchor_current.sh
 
