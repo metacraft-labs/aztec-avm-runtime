@@ -26,9 +26,9 @@
 #   path A   funding, an L1-to-L2 message and three blocks, every one a FACADE call. The replay log
 #            has everything the state depends on, so the roots must MATCH.
 #   path B   the same, plus a token transfer. `runTokenTransfer` registers a contract class and
-#            instance in the module's contract DB and seeds a deployment nullifier, an initialisation
-#            nullifier and a token balance DIRECTLY into the trees — none of them a facade call, so
-#            none of them in the log. The roots must DIFFER.
+#            instance through the facade — recorded, since the snapshot's version 2 — and seeds a
+#            deployment nullifier, an initialisation nullifier and a token balance DIRECTLY into the
+#            trees — none of them a facade call, so none of them in the log. The roots must DIFFER.
 #
 # Path B is a limitation of M23's replay-log snapshot, stated in `CHAIN-LOOP.md` §5 and measured on a
 # real transaction here for the first time. It is also the control, and it is the same comparison
@@ -129,10 +129,13 @@ SNAP_BLOCKS="$(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 print(len(d["arms"]["restart"]["snapshot"]["blocks"]))' "$M32_ARMS")"
+# THE FUNDING IS A `fund` INPUT since the snapshot's version 2, which records every facade-side
+# input in call order with the block boundary it preceded rather than a funding list applied before
+# block 1. A snapshot without the field reads as zero here, not as a crash.
 SNAP_FUNDING="$(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
-print(len(d["arms"]["restart"]["snapshot"]["funding"]))' "$M32_ARMS")"
+print(sum(1 for i in d["arms"]["restart"]["snapshot"].get("inputs", []) if i.get("kind") == "fund"))' "$M32_ARMS")"
 SNAP_MESSAGES="$(python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))

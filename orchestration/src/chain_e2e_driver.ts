@@ -21,11 +21,17 @@
 
 import { AztecAddress } from '@aztec/stdlib/aztec-address';
 import { Fr } from '@aztec/foundation/curves/bn254';
+import { jsonParseWithSchema } from '@aztec/foundation/json-rpc';
 import { GasFees } from '@aztec/stdlib/gas';
 import { AppendOnlyTreeSnapshot, MerkleTreeId } from '@aztec/stdlib/trees';
 import { BlockHeader, PartialStateReference, StateReference } from '@aztec/stdlib/tx';
 import { GlobalVariables, Tx } from '@aztec/stdlib/tx';
-import { mockTx } from '@aztec/stdlib/testing';
+import { ContractClassPublicSchema, ContractInstanceWithAddressSchema } from '@aztec/stdlib/contract';
+import { siloNullifier } from '@aztec/stdlib/hash';
+import { PublicKeys } from '@aztec/stdlib/keys';
+import { makeContractClassPublic, makeContractInstanceFromClassId, mockTx } from '@aztec/stdlib/testing';
+import { CONTRACT_INSTANCE_REGISTRY_CONTRACT_ADDRESS } from '@aztec/constants';
+import { AuthRegistryArtifact } from '@aztec/standard-contracts/auth-registry';
 
 import { createBlockProcessor } from './block_assembly.ts';
 import { decodePublicTxResult, residentWorldStateRevision } from './avm_inputs.ts';
@@ -35,9 +41,11 @@ import { ResidentContractsDB } from './resident_contracts_db.ts';
 import { ResidentMerkleDb } from './resident_db.ts';
 import { ResidentMerkleWriteOperations } from './resident_merkle_operations.ts';
 import { WasmAvmPublicTxSimulator } from './wasm_avm_public_tx_simulator.ts';
-import { AvmChain, type ChainBlock } from './chain.ts';
-import { AvmRuntime } from './avm_runtime.ts';
+import { AvmChain, type BlockProductionConfig, type ChainBlock } from './chain.ts';
+import { AvmRuntime, type TxReceipt } from './avm_runtime.ts';
 import { DateProvider, ManualDateProvider, ManualTicker, RunningPromiseTicker } from './chain_clock.ts';
+import { PublicTxSimulationTester } from './vendor/public_tx_simulation_tester.ts';
+import { SimpleContractDataSource } from './vendor/simple_contract_data_source.ts';
 
 interface ReactorLike {
   createContractDb(): number;
@@ -524,6 +532,460 @@ async function armSnapshotRoundtrip(reactor: ReactorLike) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// THE SNAPSHOT OF A LIVE CHAIN, one arm per part.
+//
+// `armSnapshotRoundtrip` exports a chain whose queue is empty, with no message waiting and with all
+// of its funding before its first block, so it cannot see what an export leaves out of a chain
+// that is still running. Each arm below exports a chain with ONE such part in it — funding after
+// the first block, a contract registered through the facade, two queued transactions one of which
+// a block returned `unprocessed`, a message injected and not yet sealed — restores it into a
+// second world state that shares nothing with the first, and reads off both runtimes what they
+// hold (queue order, pending messages, registry, receipts) and then the NEXT block each produces.
+// A snapshot that drops any one part, or applies it at the wrong boundary, fails its own arm.
+//
+// A FAILURE STAYS IN ITS ARM. An import that throws is reported as `importError` and the arm goes
+// on to read both sides, so a red names the part that is missing rather than taking every arm of
+// the run down with it.
+// ---------------------------------------------------------------------------------------------
+
+interface ArmSide {
+  readonly world: World;
+  readonly clock: ManualDateProvider;
+  readonly runtime: AvmRuntime;
+}
+
+type ArmDeps = ReturnType<typeof chainDeps>;
+
+interface TailScenario {
+  readonly production: Partial<BlockProductionConfig>;
+  /**
+   * Drives the source runtime up to the export. `watch` names the transactions whose receipts are
+   * read on both sides; `next` is submitted to BOTH runtimes, as the same bytes, before the first
+   * block after the export.
+   */
+  build(source: ArmSide): Promise<{ readonly watch: readonly Tx[]; readonly next?: readonly Tx[] }>;
+  /** How many blocks each runtime produces after the export. */
+  readonly nextBlocks?: number;
+  /** What else is read off each side: the contract registry, for the registration arm. */
+  observe?(side: ArmSide): Promise<Record<string, unknown>>;
+  /** The source's dependencies, adjusted: a block made to reach its limits. */
+  sourceDeps?(deps: ArmDeps): ArmDeps;
+}
+
+/** Upstream's own decoders, handed to `importSnapshot` exactly as `entry_worker.ts` hands them. */
+const SNAPSHOT_DECODERS = {
+  tx: async (bytes: Buffer) => await Tx.fromBuffer(bytes),
+  address: async (s: string) => await AztecAddress.fromString(s),
+  field: (s: string) => Fr.fromString(s),
+  contract: {
+    contractClass: (s: string) => jsonParseWithSchema(s, ContractClassPublicSchema),
+    instance: (s: string) => jsonParseWithSchema(s, ContractInstanceWithAddressSchema),
+  },
+};
+
+/** `queued`, or `<kind>@<block>`: what a receipt says, as one comparable string. */
+function receiptRow(r: TxReceipt): string {
+  return r.outcome.kind === 'queued' ? 'queued' : `${r.outcome.kind}@${r.outcome.blockNumber}`;
+}
+
+/** One facade-side input of a snapshot, as one comparable line. The payload is summarised. */
+function inputRow(input: unknown): string {
+  const i = input as Record<string, unknown>;
+  if (i?.kind === 'fund') {
+    return `fund@${String(i.beforeBlock)} ${String(i.feePayer)} ${String(i.amount)}`;
+  }
+  if (i?.kind === 'register') {
+    const field = (s: unknown, key: string) =>
+      typeof s === 'string' ? String((JSON.parse(s) as Record<string, unknown>)[key]) : String(s);
+    return `register@${String(i.beforeBlock)} class=${field(i.contractClass, 'id')} `
+      + `instance=${field(i.instance, 'address')}`;
+  }
+  return `UNRECOGNISED ${JSON.stringify(input)}`;
+}
+
+/** The snapshot's shape, as the shell compares it. Absent fields are `MISSING`, not empty. */
+function snapshotSummary(s: Record<string, unknown>) {
+  const blocks = (s.blocks ?? []) as { txs: string[]; l1ToL2Messages: string[] }[];
+  return {
+    format: s.format ?? 'MISSING',
+    version: s.version ?? 'MISSING',
+    blocks: blocks.length,
+    sealedTxs: blocks.reduce((n, b) => n + b.txs.length, 0),
+    inputs: Array.isArray(s.inputs) ? s.inputs.map(inputRow) : 'MISSING',
+    inputTags: Array.isArray(s.inputs) ? s.inputs.map(i => inputRow(i).split(' ')[0]) : 'MISSING',
+    queued: Array.isArray(s.queued) ? s.queued.length : 'MISSING',
+    pendingL1ToL2Messages: Array.isArray(s.pendingL1ToL2Messages) ? [...s.pendingL1ToL2Messages] : 'MISSING',
+    funding: Array.isArray(s.funding) ? s.funding.length : 'MISSING',
+  };
+}
+
+/**
+ * What one block did with its transactions: which it processed, which failed, and how each ended.
+ *
+ * The archive does not commit to these. A replay that ran a sealed transaction BEFORE its block, and
+ * then watched the block's own run of it fail on the nullifiers the first run inserted, rebuilds the
+ * source's trees and the source's archive root while its block holds a failed transaction and no
+ * processed one — so the block's own lists are compared, not just the roots.
+ */
+function blockOutcome(b: ChainBlock) {
+  return {
+    number: b.number,
+    txHashes: [...b.txHashes],
+    failedTxHashes: [...b.failedTxHashes],
+    revertCodes: b.processed.map(p => p.revertCode.getCode()),
+  };
+}
+
+/** What one side holds. Read the same way on both, so a difference is a difference in the side. */
+async function sideView(side: ArmSide, hashes: readonly string[], scenario: TailScenario) {
+  // WHAT THIS SIDE WOULD EXPORT NOW. On the restored side these are what the import RE-RECORDED,
+  // so inputs equal to the source's mean each one was applied at the boundary it was tagged with.
+  const again = side.runtime.exportSnapshot() as unknown as Record<string, unknown>;
+  return {
+    blocks: side.runtime.blockNumber,
+    archive: side.runtime.archive().root.toString(),
+    stateReference: (await side.runtime.stateReference()).toBuffer().toString('hex'),
+    timestamps: side.runtime.blocks.map(b => b.timestamp.toString()),
+    sealed: side.runtime.blocks.map(blockOutcome),
+    queue: side.runtime.chain.pending.map(t => t.getTxHash().toString()),
+    pendingL1ToL2Messages: side.runtime.chain.pendingL1ToL2Messages.map(m => m.toString()),
+    receipts: hashes.map(h => receiptRow(side.runtime.receiptFor(h))),
+    reexport: snapshotSummary(again),
+    ...(scenario.observe ? await scenario.observe(side) : {}),
+  };
+}
+
+/** The block a side produces next, and what its receipts and queue say after it. */
+async function nextBlockView(side: ArmSide, hashes: readonly string[]) {
+  const b = await side.runtime.produceBlock();
+  if (!b) {
+    return { produced: false };
+  }
+  return {
+    produced: true,
+    ...blockOutcome(b),
+    timestamp: b.timestamp.toString(),
+    archive: b.archiveAfter.root.toString(),
+    stateReference: b.stateReference.toBuffer().toString('hex'),
+    l1ToL2Messages: [...b.l1ToL2Messages],
+    queue: side.runtime.chain.pending.map(t => t.getTxHash().toString()),
+    receipts: hashes.map(h => receiptRow(side.runtime.receiptFor(h))),
+  };
+}
+
+async function snapshotTailArm(reactor: ReactorLike, scenario: TailScenario) {
+  const sourceWorld = openWorld(reactor);
+  let restoredWorld: World | null = null;
+  try {
+    const sourceClock = new ManualDateProvider(0);
+    const deps = chainDeps(sourceWorld, sourceClock);
+    const source: ArmSide = {
+      world: sourceWorld,
+      clock: sourceClock,
+      runtime: AvmRuntime.create((scenario.sourceDeps ? scenario.sourceDeps(deps) : deps) as never, {
+        production: scenario.production,
+        disclosureSink: () => {},
+      }),
+    };
+    const { watch, next = [] } = await scenario.build(source);
+    const txs = [...watch, ...next].map(t => t.getTxHash().toString());
+
+    // AS A FILE WOULD CARRY IT: through JSON and back, so nothing but data reaches the import.
+    const snapshot = JSON.parse(JSON.stringify(source.runtime.exportSnapshot())) as Record<string, unknown>;
+
+    restoredWorld = openWorld(reactor);
+    const restoredClock = new ManualDateProvider(0);
+    const restored: ArmSide = {
+      world: restoredWorld,
+      clock: restoredClock,
+      runtime: AvmRuntime.create(chainDeps(restoredWorld, restoredClock) as never, {
+        production: scenario.production,
+        disclosureSink: () => {},
+      }),
+    };
+    let importError = '';
+    try {
+      await (restored.runtime.importSnapshot as (...args: unknown[]) => Promise<void>)(
+        snapshot,
+        SNAPSHOT_DECODERS.tx,
+        SNAPSHOT_DECODERS.address,
+        SNAPSHOT_DECODERS.field,
+        SNAPSHOT_DECODERS.contract,
+      );
+    } catch (e) {
+      importError = (e as Error).message || String(e);
+    }
+    const afterImport = {
+      source: await sideView(source, txs, scenario),
+      restored: await sideView(restored, txs, scenario),
+    };
+
+    // THE NEXT BLOCKS, on both, AT THE SAME CLOCK READING. A replay restores the chain's last
+    // timestamp, not the exporter's clock, and the next timestamp is `max(last + spacing, now)` —
+    // so the restored clock is set to the source's before either produces, and both then advance
+    // together. Anything else would compare two clocks rather than two chains.
+    restoredClock.setTime(sourceClock.now());
+    const nextBlocks: { source: unknown; restored: unknown }[] = [];
+    let nextError = '';
+    try {
+      for (let i = 0; i < (scenario.nextBlocks ?? 1); i++) {
+        sourceClock.advanceTime(1);
+        restoredClock.advanceTime(1);
+        if (i === 0) {
+          for (const t of next) {
+            await source.runtime.submitExternal(t);
+            await restored.runtime.submitExternal(await Tx.fromBuffer(t.toBuffer()));
+          }
+        }
+        nextBlocks.push({
+          source: await nextBlockView(source, txs),
+          restored: await nextBlockView(restored, txs),
+        });
+      }
+    } catch (e) {
+      nextError = (e as Error).message || String(e);
+    }
+
+    return {
+      txs,
+      snapshot: snapshotSummary(snapshot),
+      importError,
+      afterImport,
+      nextBlocks,
+      nextError,
+      identical: {
+        afterImport:
+          afterImport.source.blocks === afterImport.restored.blocks
+          && afterImport.source.archive === afterImport.restored.archive
+          && afterImport.source.stateReference === afterImport.restored.stateReference
+          && JSON.stringify(afterImport.source.sealed) === JSON.stringify(afterImport.restored.sealed),
+        nextBlocks:
+          nextBlocks.length === (scenario.nextBlocks ?? 1)
+          && nextBlocks.every(n => JSON.stringify(n.source) === JSON.stringify(n.restored)),
+      },
+    };
+  } finally {
+    sourceWorld.release();
+    restoredWorld?.release();
+  }
+}
+
+/** A fee payer the arms fund through the facade, and a transaction it pays for. */
+async function payerOf(seed: number): Promise<AztecAddress> {
+  return await AztecAddress.fromField(new Fr(BigInt(8_000_000 + seed)));
+}
+
+async function paidTx(seed: number, feePayer: AztecAddress): Promise<Tx> {
+  return await mockTx(seed, {
+    numberOfNonRevertiblePublicCallRequests: 0,
+    numberOfRevertiblePublicCallRequests: 1,
+    hasPublicTeardownCallRequest: false,
+    feePayer,
+  });
+}
+
+/**
+ * FUNDING BEFORE THE FIRST BLOCK, AFTER IT, AND AFTER THE LAST, each through the facade.
+ *
+ * A replay that funds everyone before block 1 rebuilds block 1 over a public-data tree that already
+ * holds the later balances, so its header — and the archive over it — is not the source's, though
+ * no transaction failed. The third funding follows the last block, and the transaction both
+ * runtimes are handed next is paid by it: a replay that dropped the inputs after the last block
+ * would fail that transaction on the restored side alone.
+ */
+async function armSnapshotFundingAfterFirstBlock(reactor: ReactorLike) {
+  return await snapshotTailArm(reactor, {
+    production: { intervalMs: 0 },
+    async build({ runtime, clock }) {
+      const first = await payerOf(3001);
+      await runtime.fundFeeJuice(first, FUNDING);
+      const t1 = await paidTx(3001, first);
+      clock.advanceTime(1);
+      await runtime.submitExternal(t1);
+      clock.advanceTime(1);
+      await runtime.produceBlock();
+
+      const second = await payerOf(3101);
+      await runtime.fundFeeJuice(second, FUNDING);
+      const t2 = await paidTx(3101, second);
+      await runtime.submitExternal(t2);
+      clock.advanceTime(1);
+      await runtime.produceBlock();
+
+      const third = await payerOf(3201);
+      await runtime.fundFeeJuice(third, FUNDING);
+      return { watch: [t1, t2], next: [await paidTx(3201, third)] };
+    },
+  });
+}
+
+/**
+ * `chainDeps`, with the source's NEXT block made to reach one of upstream's own limits — the abort
+ * signal — before its first transaction.
+ *
+ * `maxTxsPerBlock` alone never returns a transaction `unprocessed`: the chain takes at most that
+ * many off the queue and the processor's `maxTransactions` is the same number, so a block is never
+ * handed more than it can take. A limit reached part way through is what `unprocessed` means
+ * (§8.2), and `signal` is one of the five limits `assembleBlock` honours; the processor checks it
+ * before each transaction and stops, and the chain puts what it did not reach back at the front.
+ */
+function stopNextBlockAtItsLimit(deps: ArmDeps): ArmDeps {
+  let armed = true;
+  return {
+    ...deps,
+    makeProcessor: (globals: GlobalVariables) => {
+      const made = deps.makeProcessor(globals);
+      if (armed) {
+        armed = false;
+        const process = made.processor.process.bind(made.processor);
+        made.processor.process = ((txs, limits = {}, validator = {}) =>
+          process(txs, { ...limits, signal: AbortSignal.abort() }, validator)) as typeof made.processor.process;
+      }
+      return made;
+    },
+  };
+}
+
+/**
+ * TWO QUEUED TRANSACTIONS, ONE OF THEM RETURNED `unprocessed`, at `maxTxsPerBlock` 1.
+ *
+ * Both are submitted, the first block reaches its limit before the first of them, and the chain
+ * puts it back at the FRONT — so the queue at export is [first, second] with the first's receipt
+ * reading `unprocessed`. The restored runtime must hold the same queue in the same order, read both
+ * receipts as `queued` (no block of ITS has seen either), and then take them one per block in that
+ * order, exactly as the source does.
+ */
+async function armSnapshotQueuedTransactions(reactor: ReactorLike) {
+  return await snapshotTailArm(reactor, {
+    production: { intervalMs: 0, maxTxsPerBlock: 1 },
+    nextBlocks: 2,
+    sourceDeps: stopNextBlockAtItsLimit,
+    async build({ runtime, clock }) {
+      const a = await payerOf(3301);
+      const b = await payerOf(3401);
+      await runtime.fundFeeJuice(a, FUNDING);
+      await runtime.fundFeeJuice(b, FUNDING);
+      const first = await paidTx(3301, a);
+      const second = await paidTx(3401, b);
+      clock.advanceTime(1);
+      await runtime.submitExternal(first);
+      await runtime.submitExternal(second);
+      clock.advanceTime(1);
+      await runtime.produceBlock();
+      return { watch: [first, second] };
+    },
+  });
+}
+
+/**
+ * MESSAGES INJECTED AND NOT YET SEALED, two of them, after a block that sealed one.
+ *
+ * They are leaves of the L1-to-L2 message tree only once the next block appends them, in injection
+ * order. A replay that dropped them produces a next block without them; one that reordered them
+ * produces a different tree.
+ */
+async function armSnapshotPendingMessages(reactor: ReactorLike) {
+  return await snapshotTailArm(reactor, {
+    production: { intervalMs: 0 },
+    async build({ runtime, clock }) {
+      const a = await payerOf(3501);
+      await runtime.fundFeeJuice(a, FUNDING);
+      const t = await paidTx(3501, a);
+      runtime.injectL1ToL2Message(new Fr(0x5ea1edn));
+      clock.advanceTime(1);
+      await runtime.submitExternal(t);
+      clock.advanceTime(1);
+      await runtime.produceBlock();
+      runtime.injectL1ToL2Message(new Fr(0x7a11n));
+      runtime.injectL1ToL2Message(new Fr(0x7a12n));
+      return { watch: [t] };
+    },
+  });
+}
+
+/**
+ * A CONTRACT REGISTERED THROUGH THE FACADE AFTER THE FIRST BLOCK, called in the block after it and
+ * again in the first block after the export.
+ *
+ * The contract is upstream's own `AuthRegistry`: real transpiled bytecode, whose `set_authorized`
+ * writes a storage slot, so a call that ran leaves a public-data write that a call which did not run
+ * cannot. Its deployment nullifier travels in the first calling transaction, as a deployment
+ * transaction carries it — not in the tx's contract logs, which the module would register from on
+ * its own and so hide whether the facade's registration was replayed. A sealed block therefore
+ * depends on the registration having been applied BEFORE it: a replay that drops it meets a
+ * deployed address with no instance behind it, and the restored registry is read off both sides.
+ *
+ * The class and the instance are registered in two calls, as the wallet registers them, and the
+ * class's bytecode is a plain `Uint8Array` — a raw artifact's, as the page decodes it from base64 —
+ * rather than the Buffer a loaded artifact carries. Upstream's JSON-RPC encoding writes the two
+ * differently, and a recording that kept the plain array's encoding could not be decoded.
+ */
+async function armSnapshotRegisteredContract(reactor: ReactorLike) {
+  const seed = 3600;
+  const dispatch = AuthRegistryArtifact.functions.find(f => f.name === 'public_dispatch');
+  if (dispatch === undefined) {
+    throw new Error(`${AuthRegistryArtifact.name} has no public_dispatch`);
+  }
+  const contractClass = await makeContractClassPublic(seed, dispatch.bytecode);
+  const rawBytecode = new Uint8Array(contractClass.packedBytecode);
+  const instance = await makeContractInstanceFromClassId(contractClass.id, seed, {
+    deployer: await AztecAddress.fromNumber(seed + 1),
+    // `AuthRegistry` has no initializer, so there is no initialisation nullifier to emit either.
+    initializationHash: Fr.ZERO,
+    immutablesHash: new Fr(seed + 3),
+    publicKeys: PublicKeys.default(),
+  });
+  const deployment = await siloNullifier(
+    await AztecAddress.fromNumber(CONTRACT_INSTANCE_REGISTRY_CONTRACT_ADDRESS),
+    instance.address.toField(),
+  );
+  // The data source only turns a function NAME into its selector; it registers nothing anywhere.
+  const dataSource = new SimpleContractDataSource();
+  await dataSource.addNewContract(AuthRegistryArtifact, contractClass, instance);
+  const builder = new PublicTxSimulationTester(
+    new Proxy({}, { get(_t, p) { throw new Error(`the builder read merkleTree.${String(p)}`); } }) as never,
+    dataSource,
+  );
+  const caller = await payerOf(3601);
+  const call = (messageHash: bigint, nullifiers: Fr[]) =>
+    builder.createTx(
+      caller,
+      [],
+      [{ address: instance.address, fnName: 'set_authorized', args: [new Fr(messageHash), true] }],
+      undefined,
+      caller,
+      { nonRevertible: { nullifiers } },
+    );
+
+  const arm = await snapshotTailArm(reactor, {
+    production: { intervalMs: 0 },
+    async build({ runtime, clock }) {
+      await runtime.fundFeeJuice(caller, FUNDING);
+      const t1 = await paidTx(3601, caller);
+      clock.advanceTime(1);
+      await runtime.submitExternal(t1);
+      clock.advanceTime(1);
+      await runtime.produceBlock();
+
+      await runtime.registerContract({ ...contractClass, packedBytecode: rawBytecode } as never, null);
+      await runtime.registerContract(null, instance);
+      const deployAndCall = await call(0x777n, [new Fr(4_200_001n), deployment]);
+      await runtime.submitExternal(deployAndCall);
+      clock.advanceTime(1);
+      await runtime.produceBlock();
+      return { watch: [t1, deployAndCall], next: [await call(0x778n, [new Fr(4_200_002n)])] };
+    },
+    // The registry lives in the module and has no reader; the facade side of it is what the resident
+    // database has sent there, keyed by class id and by address.
+    async observe({ world }) {
+      const sent = world.contractsDb as unknown as { sentClasses: Set<string>; sentInstances: Set<string> };
+      return { registry: { classes: [...sent.sentClasses].sort(), instances: [...sent.sentInstances].sort() } };
+    },
+  });
+  return { ...arm, contract: { classId: contractClass.id.toString(), address: instance.address.toString() } };
+}
+
 /**
  * THE ARCHIVE'S OWN PROPERTIES, measured against upstream's published genesis constants.
  *
@@ -637,5 +1099,9 @@ export async function runChainArms(reactor: ReactorLike): Promise<Record<string,
     l1ToL2: await armL1ToL2(reactor),
     disclosure: await armDisclosure(reactor),
     snapshotRoundtrip: await armSnapshotRoundtrip(reactor),
+    snapshotFundingAfterFirstBlock: await armSnapshotFundingAfterFirstBlock(reactor),
+    snapshotRegisteredContract: await armSnapshotRegisteredContract(reactor),
+    snapshotQueuedTransactions: await armSnapshotQueuedTransactions(reactor),
+    snapshotPendingMessages: await armSnapshotPendingMessages(reactor),
   };
 }
