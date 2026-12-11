@@ -32,6 +32,7 @@ TEST_NAME="verify_noir_base_is_reconciled"
 m37_summary_on_abnormal_exit
 
 command -v git >/dev/null 2>&1 || die "git is required"
+command -v timeout >/dev/null 2>&1 || die "timeout (GNU coreutils) is required: it bounds the ls-remote the publication verdicts come from"
 
 NOIR="$WORKSPACE_ROOT/noir"
 git -C "$NOIR" rev-parse --git-dir >/dev/null 2>&1 || die "the noir checkout is not at $NOIR"
@@ -165,29 +166,58 @@ assert_true "the merged tracer still renders a Field as fixed-width hex" \
 # parse is reported as `publication unverified` and FAILS, and no verdict is taken from
 # it or from anything else. The remote-tracking schema survives as a parser control only.
 
-# published_heads <remote> — one bounded `git ls-remote --heads <remote>` of the Noir
-# checkout. Returns 0 with the listing in LISTING only when it is complete: the command
-# exited 0 within M37_BOUND, listed at least one head, ended on a newline, and every line
-# parses as `<object id> TAB refs/heads/<name>`. Otherwise returns 1 with LISTING EMPTY
-# and the reason in LISTING_WHY, so there is nothing to take a verdict from.
+# published_heads <bound> <remote> [git option...] — one bounded `git [option...] ls-remote
+# --heads <remote>` of the Noir checkout. Returns 0 with the listing in LISTING only when it is
+# complete: the command exited 0 within <bound> seconds, listed at least one head, ended on a
+# newline, and every line parses as `<object id> TAB refs/heads/<name>`. Otherwise returns 1 with
+# LISTING EMPTY and the reason in LISTING_WHY, so there is nothing to take a verdict from.
+#
+# NOBODY CAN ANSWER A PROMPT HERE. `timeout` runs git outside the terminal's foreground process
+# group, so a credential or passphrase prompt stops it (SIGTTIN) and it sits until the bound, then
+# reads as slowness. Prompts are therefore off: no terminal prompt, no askpass helper, and ssh in
+# batch mode unless the caller chose its own ssh command. A remote that needs credentials fails at
+# once, with git's own reason.
+#
+# THE LINE CHECK HAS NO PIPE. It used to be `grep -nv … | head -n1` under lib.sh's pipefail: past
+# ~64 KiB of bad lines `head` exits first, grep dies of SIGPIPE, the pipeline returns 141 and the
+# listing was ACCEPTED; a grep error (2) and a line grep calls binary were accepted too. Now one
+# `grep -a -m1 -v` on the file decides by its own status: 1 (every line parses) accepts, 0 (a line
+# does not) refuses naming it, anything else refuses as unparseable. `-a` and the C locale make a
+# NUL or a non-ASCII byte an ordinary byte, and a control byte, which git never puts in a ref name,
+# fails the `[^[:space:][:cntrl:]]` class.
 published_heads() {
-  local remote="$1" d rc=0 bad
+  local bound="$1" remote="$2" d rc=0 grc=0 bad
+  shift 2
   LISTING="" LISTING_WHY=""
   d="$(mktemp -d)" || { LISTING_WHY="no scratch directory, so git ls-remote --heads $remote was not run"; return 1; }
-  timeout -k 5 "$M37_BOUND" git -C "$NOIR" ls-remote --heads "$remote" >"$d/out" 2>"$d/err" || rc=$?
+  if [ -z "${GIT_SSH_COMMAND:-}" ] && [ -z "${GIT_SSH:-}" ] \
+     && [ -z "$(git -C "$NOIR" config --get core.sshCommand 2>/dev/null)" ]; then
+    local GIT_SSH_COMMAND="ssh -o BatchMode=yes"
+    export GIT_SSH_COMMAND
+  fi
+  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="" SSH_ASKPASS="" \
+    timeout -k 5 "$bound" git -C "$NOIR" "$@" ls-remote --heads "$remote" >"$d/out" 2>"$d/err" || rc=$?
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-    LISTING_WHY="git ls-remote --heads $remote did not finish within ${M37_BOUND}s"
+    LISTING_WHY="git ls-remote --heads $remote did not finish within ${bound}s"
+  elif [ "$rc" -ge 125 ] && [ "$rc" -le 127 ]; then
+    LISTING_WHY="git ls-remote --heads $remote could not be run under its bound (timeout exited $rc): $(head -n1 "$d/err")"
   elif [ "$rc" -ne 0 ]; then
     LISTING_WHY="git ls-remote --heads $remote exited $rc: $(grep -m1 -E '^(fatal|error):' "$d/err" || head -n1 "$d/err")"
   elif [ ! -s "$d/out" ]; then
     LISTING_WHY="git ls-remote --heads $remote exited 0 and listed no heads"
   elif [ -n "$(tail -c1 "$d/out")" ]; then
     LISTING_WHY="the listing of $remote ends mid-line, so it was cut short"
-  elif bad="$(grep -nvE $'^([0-9a-f]{40}|[0-9a-f]{64})\trefs/heads/[^[:space:]]+$' "$d/out" | head -n1)" \
-       && [ -n "$bad" ]; then
-    LISTING_WHY="line ${bad%%:*} of the listing of $remote is not <object id> TAB refs/heads/<name>: ${bad#*:}"
   else
-    LISTING="$(cat "$d/out")"
+    LC_ALL=C grep -a -n -v -m1 -E $'^([0-9a-f]{40}|[0-9a-f]{64})\trefs/heads/[^[:space:][:cntrl:]]+$' \
+      "$d/out" >"$d/bad" 2>"$d/grep-err" || grc=$?
+    if [ "$grc" -eq 1 ]; then
+      LISTING="$(cat "$d/out")"
+    elif [ "$grc" -eq 0 ]; then
+      bad="$(head -c 300 "$d/bad" | cat -v)"
+      LISTING_WHY="line ${bad%%:*} of the listing of $remote is not <object id> TAB refs/heads/<name>: ${bad#*:}"
+    else
+      LISTING_WHY="the listing of $remote could not be parsed (grep exited $grc: $(head -n1 "$d/grep-err"))"
+    fi
   fi
   rm -rf "$d"
   [ -n "$LISTING" ]
@@ -197,7 +227,7 @@ published_heads() {
 # suffix in either schema — ls-remote's `refs/heads/` and the remote-tracking one.
 MAINLINE='(refs/heads/codetracer|refs/remotes/origin/codetracer)$'
 
-if published_heads origin; then
+if published_heads "$M37_BOUND" origin; then
   REFS="$LISTING"
   note "one git ls-remote --heads origin: $(printf '%s\n' "$REFS" | grep -c .) published head(s); every verdict below reads these bytes"
   assert_ge "the remote ref listing is not empty" 5 "$(printf '%s\n' "$REFS" | grep -c . || true)"
@@ -220,12 +250,18 @@ fi
 # predicate CAN find what is published; this one shows that a listing which cannot be had
 # is SAID to be unverified, rather than read as an empty listing or replaced by local refs.
 # The same function, asked of an origin nothing answers on (the loopback's port 1), must
-# come back with no listing and a reason.
+# come back with no listing and a reason — and the reason must be git's own refusal of THAT
+# URL (`exited 128`), not any failure at all: a missing `timeout` (127) or a request a proxy
+# answered instead would also yield "no listing" without testing anything. So the control
+# goes direct (`http.proxy=` empty switches every proxy off, the environment's included) and
+# has its own short bound, so a proxy or firewall that drops the connection costs seconds,
+# not M37_BOUND.
 UNREACHABLE="https://127.0.0.1:1/x.git"
-if ! published_heads "$UNREACHABLE" && [ -z "$LISTING" ] && [ -n "$LISTING_WHY" ]; then
-  pass "negative control: an unreachable origin yields NO listing, only the reason it is unverified  [$LISTING_WHY]"
+if ! published_heads 20 "$UNREACHABLE" -c http.proxy= && [ -z "$LISTING" ] \
+   && str_has_sub "$LISTING_WHY" "$UNREACHABLE exited 128: "; then
+  pass "negative control: an unreachable origin yields NO listing, only git's refusal of it  [$LISTING_WHY]"
 else
-  fail "negative control: an unreachable origin ($UNREACHABLE) came back with a listing [${LISTING:0:200}], so a failed ls-remote would be read as a verdict"
+  fail "negative control: an unreachable origin ($UNREACHABLE) was not refused by git itself [listing: ${LISTING:0:200}] [why: $LISTING_WHY], so a failed ls-remote may be read as a verdict, or the control tests nothing"
 fi
 
 # THE REMOTE-TRACKING SCHEMA IS A PARSER CONTROL, AND ONLY THAT. `git for-each-ref
