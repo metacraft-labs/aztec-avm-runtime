@@ -1494,7 +1494,7 @@ verify-m16:
 # `--no-turbo-fast-api-calls` (aztec-avm-runtime#24), and its loader arm means something only when
 # its control arm dies by SIGSEGV. That happens on node 22.23.2 and not on the shell's node 24,
 # where the test exits 77, NOT MEASURABLE. The dev shell exports nixpkgs' nodejs_22 at this
-# flake.lock as AZTEC_NODE_22, off PATH, and the recipe passes it as NODE_UNDER_TEST. A 77 FAILS
+# flake.lock as NODE22_PATH, off PATH, and the recipe passes it as NODE_UNDER_TEST. A 77 FAILS
 # the gate: a gate that accepted "could not measure" would pass without measuring. It is a Node
 # script, not a `verification/*.sh`, so the gate runs it through its recipe.
 #
@@ -1540,15 +1540,15 @@ verify-exported-name-guard:
 verify-node-wasi-fast-call-gc:
     #!/usr/bin/env bash
     set -uo pipefail
-    if [ ! -x "${AZTEC_NODE_22:-}" ]; then
-      echo "verify-node-wasi-fast-call-gc: no pinned node 22 (AZTEC_NODE_22='${AZTEC_NODE_22:-}')." >&2
+    if [ ! -x "${NODE22_PATH:-}" ]; then
+      echo "verify-node-wasi-fast-call-gc: no pinned node 22 (NODE22_PATH='${NODE22_PATH:-}')." >&2
       echo "  Remedy: run it in this repository's dev shell (nix develop, or direnv), which exports it." >&2
       exit 2
     fi
-    NODE_UNDER_TEST="$AZTEC_NODE_22" node verification/test_wasi_fast_call_gc_is_not_a_sigsegv.mjs
+    NODE_UNDER_TEST="$NODE22_PATH" node verification/test_wasi_fast_call_gc_is_not_a_sigsegv.mjs
     st=$?
     if [ "$st" -eq 77 ]; then
-      echo "verify-node-wasi-fast-call-gc: NOT MEASURED on $AZTEC_NODE_22, and a gate does not pass unmeasured." >&2
+      echo "verify-node-wasi-fast-call-gc: NOT MEASURED on $NODE22_PATH, and a gate does not pass unmeasured." >&2
     fi
     exit "$st"
 
