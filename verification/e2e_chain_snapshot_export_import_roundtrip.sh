@@ -21,6 +21,16 @@
 # `@aztec/native`. So the export carries what PRODUCED the state, in upstream's own serialisation
 # (`Tx.toBuffer()`), and the import re-derives it. RI-71 and `CHAIN-LOOP.md` section 5.
 #
+# A LIVE CHAIN HAS A TAIL THAT IS NOT SEALED, and version 1 dropped it. The first arm exports a
+# chain whose queue is empty, with no message waiting and with all of its funding before its first
+# block, so it could not see that version 1 left out the queued transactions, the injected but
+# unsealed L1-to-L2 messages and the contracts registered through the facade, and that its import
+# funded everyone before block 1. PART 5 runs one arm per part — funding after the first block, a
+# registered contract, two queued transactions one of which a block returned unprocessed, two
+# unsealed messages — and requires the restored runtime to hold what the source holds (queue order,
+# pending messages, registry, receipts, each block's processed and failed transactions) and then to
+# produce the same NEXT block. PART 6 runs the import's refusals.
+#
 # Run: just verify-chain-snapshot
 
 TEST_NAME="e2e_chain_snapshot_export_import_roundtrip"
@@ -50,12 +60,11 @@ import json, sys
 s = json.load(open(sys.argv[1]))["arms"]["snapshotRoundtrip"]["snapshot"]
 txs = sum(len(b["txs"]) for b in s["blocks"])
 msgs = sum(len(b["l1ToL2Messages"]) for b in s["blocks"])
-print("format %s version %s blocks %d txs %d msgs %d funding %d"
-      % (s["format"], s["version"], len(s["blocks"]), txs, msgs, len(s["funding"])))
+print("format %s blocks %d txs %d msgs %d" % (s["format"], len(s["blocks"]), txs, msgs))
 PY
 )"
-assert_eq "the snapshot is three blocks carrying one transaction, one message and one funding" \
-  "format avm-runtime-replay-log version 1 blocks 3 txs 1 msgs 1 funding 1" "$SNAP"
+assert_eq "the snapshot is three blocks carrying one transaction and one message" \
+  "format avm-runtime-replay-log blocks 3 txs 1 msgs 1" "$SNAP"
 
 # THE TRANSACTION IS UPSTREAM'S OWN SERIALISATION, not a format of ours: a `Tx.toBuffer()` hex
 # string that `Tx.fromBuffer` reads back to the same hash.
@@ -167,11 +176,20 @@ assert_eq "…while a timestamp that DOES advance is accepted by the same chain"
   "FORWARD ACCEPTED" "$(printf '%s\n' "$BACKWARDS" | sed -n 4p)"
 
 # (2) Funding applied behind the facade's back was left out of the snapshot, so the replayed
-#     transaction was thrown out for an insufficient balance. `fundFeeJuice` must record.
-assert_true "AvmRuntime.fundFeeJuice records the funding for the snapshot" \
-  str_has_sub "$RUNTIME" "this.funding.push({ feePayer: feePayer.toString(), amount: amount.toString() });"
-assert_true "…and importSnapshot replays it before the blocks" \
-  str_has_sub "$RUNTIME" "for (const f of snapshot.funding) {"
+#     transaction was thrown out for an insufficient balance. `fundFeeJuice` must record — and,
+#     since version 2, record WHEN: the block it preceded. Version 1's import funded everyone
+#     before block 1, which rebuilds the earlier blocks over balances they never saw; PART 5's
+#     funding arm is that defect, run.
+assert_true "AvmRuntime.fundFeeJuice records the funding, tagged with the block it precedes" \
+  str_has_sub "$RUNTIME" "kind: 'fund',
+      beforeBlock: this.chain.nextBlockNumber,"
+assert_true "…and so does registerContract" \
+  str_has_sub "$RUNTIME" "kind: 'register',
+      beforeBlock: this.chain.nextBlockNumber,"
+assert_true "…and importSnapshot applies each input at the boundary of the block it is tagged with" \
+  str_has_sub "$RUNTIME" "await applyInputsBefore(b.number);"
+assert_true "…and the inputs after the last block, after it" \
+  str_has_sub "$RUNTIME" "await applyInputsBefore(last + 1);"
 
 echo "== a replay onto a chain that already has blocks is refused"
 assert_true "importSnapshot requires a fresh chain" \
@@ -186,6 +204,8 @@ echo "== the snapshot reuses upstream's serialisation and declares no tree forma
 
 assert_true "the snapshot's transactions are Tx.toBuffer() hex" \
   str_has_sub "$RUNTIME" "b.txs.map(t => Buffer.from(t.toBuffer()).toString('hex'))"
+assert_true "…and so are the queued ones" \
+  str_has_sub "$RUNTIME" "queued: this.chain.pending.map(t => Buffer.from(t.toBuffer()).toString('hex')),"
 # NOTHING OF OURS SERIALISES A TREE. The needles are the shapes a home-made tree format would take.
 for needle in "serializeTree" "toTreeBuffer" "leavesToBuffer" "serialiseLeaves"; do
   HITS="$(grep -rl "$needle" "$ORCH_SRC" --include='*.ts' || true)"
@@ -194,5 +214,158 @@ done
 # THE CONTROL for those four absences: a needle that IS present is found by the same scan.
 assert_true "…and the same scan does find exportSnapshot, so it is not scanning nothing" \
   test -n "$(grep -rl 'exportSnapshot' "$ORCH_SRC" --include='*.ts' || true)"
+
+# ---------------------------------------------------------------------------
+# PART 5 — a LIVE chain: its unsealed tail, and what went in through the facade
+# ---------------------------------------------------------------------------
+echo "== the snapshot is version 2, and the first arm's funding is an input tagged with its block"
+
+assert_eq "the snapshot is version 2" "2" "$(m23_arm snapshotRoundtrip snapshot.version)"
+assert_eq "…its one input is the funding" "fund" "$(m23_arm snapshotRoundtrip snapshot.inputs.0.kind)"
+assert_eq "…tagged before block 1, which is when it happened" "1" \
+  "$(m23_arm snapshotRoundtrip snapshot.inputs.0.beforeBlock)"
+assert_eq "…with nothing queued" "[]" "$(m23_arm snapshotRoundtrip snapshot.queued)"
+assert_eq "…and no message pending" "[]" "$(m23_arm snapshotRoundtrip snapshot.pendingL1ToL2Messages)"
+assert_eq "…and version 1's untagged funding list is gone" "MISSING" \
+  "$(m23_arm snapshotRoundtrip snapshot.funding)"
+
+# WHAT EVERY LIVE-CHAIN ARM MUST SHOW, read off both runtimes the same way. A field the arm did not
+# produce reads MISSING on both sides, and two MISSINGs are equal, so each source field is first
+# required to be there at all.
+live_arm() { # <arm> <number of blocks produced after the import>
+  local arm="$1" n="$2" i field src
+  echo "== $arm: the restored runtime holds what the source holds"
+  assert_eq "$arm: the snapshot is version 2" "2" "$(m23_arm "$arm" snapshot.version)"
+  assert_eq "$arm: the import raised nothing" "" "$(m23_arm "$arm" importError)"
+  for field in blocks archive stateReference timestamps sealed queue pendingL1ToL2Messages reexport.inputs; do
+    src="$(m23_arm "$arm" "afterImport.source.$field")"
+    assert_false "$arm: the source's $field is read at all" test "$src" = "MISSING"
+    assert_eq "$arm: after the import, the restored $field is the source's" \
+      "$src" "$(m23_arm "$arm" "afterImport.restored.$field")"
+  done
+  echo "== $arm: and produces the same next block"
+  assert_eq "$arm: the blocks after the import raised nothing" "" "$(m23_arm "$arm" nextError)"
+  for ((i = 0; i < n; i++)); do
+    assert_eq "$arm: the source produced next block $((i + 1))" "true" \
+      "$(m23_arm "$arm" "nextBlocks.$i.source.produced")"
+    for field in number timestamp archive stateReference txHashes failedTxHashes revertCodes l1ToL2Messages \
+      queue receipts; do
+      assert_eq "$arm: next block $((i + 1)), the restored $field is the source's" \
+        "$(m23_arm "$arm" "nextBlocks.$i.source.$field")" "$(m23_arm "$arm" "nextBlocks.$i.restored.$field")"
+    done
+  done
+  assert_eq "$arm: and the arm agrees the two are identical" '{"afterImport":true,"nextBlocks":true}' \
+    "$(m23_arm "$arm" identical)"
+}
+
+# (a) FUNDING AFTER THE FIRST BLOCK, and after the last.
+A=snapshotFundingAfterFirstBlock
+live_arm "$A" 1
+assert_eq "$A: three fundings, tagged before blocks 1, 2 and 3 — the third after the last block" \
+  '["fund@1","fund@2","fund@3"]' "$(m23_arm "$A" snapshot.inputTags)"
+assert_eq "$A: the source's two sealed transactions are processed; the third is not submitted yet" \
+  '["processed@1","processed@2","queued"]' "$(m23_arm "$A" afterImport.source.receipts)"
+assert_eq "$A: …and the restored runtime's receipts are the source's" \
+  '["processed@1","processed@2","queued"]' "$(m23_arm "$A" afterImport.restored.receipts)"
+assert_eq "$A: the next block carries the transaction the trailing funding pays for" \
+  "[\"$(m23_arm "$A" txs.2)\"]" "$(m23_arm "$A" nextBlocks.0.restored.txHashes)"
+assert_eq "$A: …and the restored runtime processes it" \
+  '["processed@1","processed@2","processed@3"]' "$(m23_arm "$A" nextBlocks.0.restored.receipts)"
+
+# (b) A CONTRACT REGISTERED THROUGH THE FACADE, after the first block, and called in the second.
+A=snapshotRegisteredContract
+live_arm "$A" 1
+CLASS_ID="$(m23_arm "$A" contract.classId)"
+ADDRESS="$(m23_arm "$A" contract.address)"
+assert_eq "$A: the registration is an input tagged before block 2, after the funding before block 1" \
+  '["fund@1","register@2"]' "$(m23_arm "$A" snapshot.inputTags)"
+assert_eq "$A: …and it carries the contract's class and instance" \
+  "register@2 class=$CLASS_ID instance=$ADDRESS" "$(m23_arm "$A" snapshot.inputs.1)"
+assert_eq "$A: the source's registry holds the contract's class" "[\"$CLASS_ID\"]" \
+  "$(m23_arm "$A" afterImport.source.registry.classes)"
+assert_eq "$A: …and its instance" "[\"$ADDRESS\"]" "$(m23_arm "$A" afterImport.source.registry.instances)"
+assert_eq "$A: the restored registry is the source's" \
+  "$(m23_arm "$A" afterImport.source.registry)" "$(m23_arm "$A" afterImport.restored.registry)"
+# THE CALL RAN, which is what makes the registry matter: an exceptional halt leaves revert code 1.
+assert_eq "$A: the call sealed in block 2 ran to completion on the source" "[0]" \
+  "$(m23_arm "$A" afterImport.source.sealed.1.revertCodes)"
+assert_eq "$A: both sealed transactions are processed on the restored runtime" \
+  '["processed@1","processed@2","queued"]' "$(m23_arm "$A" afterImport.restored.receipts)"
+assert_eq "$A: the next call to the contract runs on the restored runtime as well" "[0]" \
+  "$(m23_arm "$A" nextBlocks.0.restored.revertCodes)"
+
+# (c) TWO QUEUED TRANSACTIONS, the first returned unprocessed by a block that reached its limit.
+A=snapshotQueuedTransactions
+live_arm "$A" 2
+FIRST="$(m23_arm "$A" txs.0)"
+SECOND="$(m23_arm "$A" txs.1)"
+assert_eq "$A: the snapshot carries two queued transactions and no sealed one" "queued 2 sealed 0" \
+  "queued $(m23_arm "$A" snapshot.queued) sealed $(m23_arm "$A" snapshot.sealedTxs)"
+assert_eq "$A: the source's queue is first then second — the block put the first back at the front" \
+  "[\"$FIRST\",\"$SECOND\"]" "$(m23_arm "$A" afterImport.source.queue)"
+assert_eq "$A: on the source the first reads unprocessed by block 1, the second queued" \
+  '["unprocessed@1","queued"]' "$(m23_arm "$A" afterImport.source.receipts)"
+assert_eq "$A: the restored runtime reads both as queued — no block of its own has seen either" \
+  '["queued","queued"]' "$(m23_arm "$A" afterImport.restored.receipts)"
+assert_eq "$A: the first block after the import takes the first" "[\"$FIRST\"]" \
+  "$(m23_arm "$A" nextBlocks.0.restored.txHashes)"
+assert_eq "$A: …and the one after it the second, at one transaction per block" "[\"$SECOND\"]" \
+  "$(m23_arm "$A" nextBlocks.1.restored.txHashes)"
+assert_eq "$A: after which both are processed on the restored runtime" '["processed@2","processed@3"]' \
+  "$(m23_arm "$A" nextBlocks.1.restored.receipts)"
+
+# (d) TWO MESSAGES INJECTED AFTER THE LAST SEAL.
+A=snapshotPendingMessages
+live_arm "$A" 1
+PENDING="[\"0x$(printf '%064x' $((0x7a11)))\",\"0x$(printf '%064x' $((0x7a12)))\"]"
+assert_eq "$A: the snapshot carries the two unsealed messages, in injection order" "$PENDING" \
+  "$(m23_arm "$A" snapshot.pendingL1ToL2Messages)"
+assert_eq "$A: the restored runtime holds them pending" "$PENDING" \
+  "$(m23_arm "$A" afterImport.restored.pendingL1ToL2Messages)"
+assert_eq "$A: the next block appends them, in that order" "$PENDING" \
+  "$(m23_arm "$A" nextBlocks.0.restored.l1ToL2Messages)"
+assert_eq "$A: the sealed transaction is processed on both" '["processed@1"]' \
+  "$(m23_arm "$A" afterImport.restored.receipts)"
+
+# ---------------------------------------------------------------------------
+# PART 6 — the import's refusals, run
+# ---------------------------------------------------------------------------
+echo "== an import refuses version 1, and refuses before it changes anything"
+
+# A runtime over stub dependencies: every refusal below is reached before any of them is touched,
+# and the decoders throw, so a refusal that came after a decode would read DECODED instead.
+REFUSALS="$(cd "$ORCH_DIR" && node --input-type=module -e '
+import { AvmRuntime } from "./src/avm_runtime.ts";
+const fresh = () => AvmRuntime.create(
+  { merkleDb: {}, contractsDb: {}, makeProcessor: () => ({}), simulator: {}, publicDataTree: {} },
+  { disclosureSink: () => {} },
+);
+const decoders = [
+  async () => { throw new Error("DECODED"); },
+  async () => { throw new Error("DECODED"); },
+  () => { throw new Error("DECODED"); },
+];
+const v2 = extra => ({
+  format: "avm-runtime-replay-log", version: 2, protocolVersion: "p", config: {},
+  blocks: [], inputs: [], queued: [], pendingL1ToL2Messages: [], ...extra,
+});
+const outcome = async (label, snapshot) => {
+  try { await fresh().importSnapshot(snapshot, ...decoders); return label + " ACCEPTED"; }
+  catch (e) { return label + " REFUSED: " + e.message; }
+};
+console.log(await outcome("V1", { format: "avm-runtime-replay-log", version: 1, blocks: [], funding: [] }));
+console.log(await outcome("V2", v2({})));
+console.log(await outcome("LATE", v2({ inputs: [{ kind: "fund", beforeBlock: 2, feePayer: "0x1", amount: "0x1" }] })));
+console.log(await outcome("UNDECODABLE", v2({ inputs: [{ kind: "register", beforeBlock: 1, contractClass: null, instance: null }] })));
+' 2>&1 | tail -4)"
+assert_prefix "a version 1 snapshot is refused, by name" \
+  "V1 REFUSED: unrecognised chain snapshot: avm-runtime-replay-log v1" "$(printf '%s\n' "$REFUSALS" | sed -n 1p)"
+# THE CONTROL: the same runtime takes an empty version 2 snapshot, so the refusal is about version 1.
+assert_eq "…while an empty version 2 snapshot is accepted" "V2 ACCEPTED" "$(printf '%s\n' "$REFUSALS" | sed -n 2p)"
+assert_prefix "an input tagged after the block after the last is refused before anything is applied" \
+  "LATE REFUSED: chain snapshot input 0 (fund) is tagged before block 2;" "$(printf '%s\n' "$REFUSALS" | sed -n 3p)"
+assert_prefix "a registration with no contract decoders to read it is refused the same way" \
+  "UNDECODABLE REFUSED: chain snapshot input 0 registers a contract, and no contract decoders were given" \
+  "$(printf '%s\n' "$REFUSALS" | sed -n 4p)"
 
 m23_finish

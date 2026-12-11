@@ -296,16 +296,28 @@ check has already returned a partial answer. It has, and the rest of it is here.
 
 **DECISION: the carrier is a REPLAY LOG made of upstream's own serialisation.** `ChainSnapshot`
 records, per block, the block's timestamp, its L1-to-L2 messages and its transactions as
-`Tx.toBuffer()` hex, plus the fee-juice funding that preceded them. Import replays them in order
-at their recorded timestamps into a fresh world state. Defining a state format instead would mean
-inventing a serialisation for somebody else's merkle trees, which is the parallel-type mistake one
-level up from the one the `TreeSnapshot` deliverable names.
+`Tx.toBuffer()` hex. It also records every facade-side input — each `fundFeeJuice` and each
+`registerContract`, the latter in upstream's JSON-RPC encoding — in call order, tagged with the
+block it preceded, and the unsealed tail: the queued transactions as `Tx.toBuffer()` hex in queue
+order, and the L1-to-L2 messages injected since the last block, in injection order. Import replays
+the blocks in order at their recorded timestamps into a fresh world state — each recorded
+transaction executed once, by its own block, as a submission is — applying before each block the
+inputs that preceded it; then it applies the inputs that followed the last block,
+re-queues the queued transactions without executing them, and restores the pending messages. So
+the next block the restored runtime produces is the one the exporter would have produced. Version 1
+of the format carried the blocks and a funding list only, and applied all of the funding before
+block 1; import refuses it. Defining a state format instead would mean inventing a serialisation for
+somebody else's merkle trees, which is the parallel-type mistake one level up from the one the
+`TreeSnapshot` deliverable names.
 
 The cost is stated rather than hidden: a replay re-executes, so it costs what the original run
 cost, and a chain whose transactions are not reproducible is not exportable this way.
 `e2e_chain_snapshot_export_import_roundtrip` measures the property that matters — a fresh runtime
 reloaded from a snapshot reaches an identical block number, archive root and four-tree state
-reference.
+reference — and, for funding after the first block, a facade-registered contract, queued
+transactions (one returned `unprocessed`) and messages not yet sealed, one arm each, the same queue,
+pending messages, registry and receipts, the same processed and failed transactions in every block,
+and an identical next block.
 
 ---
 
