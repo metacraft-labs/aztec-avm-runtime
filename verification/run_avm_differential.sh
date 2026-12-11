@@ -27,11 +27,13 @@ set -uo pipefail
 
 TEST_NAME="run_avm_differential"
 VERIFY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$VERIFY_DIR/lib.sh"
-# lib_m8_differential.sh asserts $M8_WORK is usable before anything else runs, and in THIS script's
-# vocabulary 1 means a divergence. A work directory that cannot be written is a broken run, not a
-# differing one, so that precondition exits 2 like every other precondition here.
+# In THIS script's vocabulary 1 means a divergence. lib.sh refuses an inherited bb as it is sourced,
+# and lib_m8_differential.sh asserts $M8_WORK is usable before anything else runs; a refused bb or a
+# work directory that cannot be written is a broken run, not a differing one, so both preconditions
+# exit 2 like every other precondition here. Set BEFORE lib.sh is sourced, or its refusal exits 1
+# (lib.sh keeps a value already set).
 WORK_DIR_PRECONDITION_EXIT=2
+. "$VERIFY_DIR/lib.sh"
 . "$VERIFY_DIR/lib_m8_differential.sh"
 
 fatal() { printf 'avm-differential: %s\n' "$2" >&2; exit "$1"; }

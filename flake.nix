@@ -155,6 +155,19 @@
               # as the NAPI module's existing library path. Explicit caller
               # overrides remain authoritative in bb.js's supported API.
               export BB_BINARY_PATH="''${BB_BINARY_PATH:-${bbNativeRuntime}/bin/bb}"
+              # That precedence is for developers, not for the checks:
+              # verification/lib.sh runs bb.js on no bb but this wrapper,
+              # which it learns from AZTEC_LOCKED_BB. So the hook sets that
+              # name from the flake whatever the caller brought, and makes
+              # it read-only in the shell that ran the hook. That is all it
+              # guarantees: a child can still be started with its own
+              # `env AZTEC_LOCKED_BB=...`, and under direnv it is an ordinary
+              # exported variable. lib.sh checks the wrapper's shape and its
+              # bb.js version, not where the name came from.
+              [ "''${AZTEC_LOCKED_BB-}" = "${bbNativeRuntime}/bin/bb" ] \
+                || AZTEC_LOCKED_BB="${bbNativeRuntime}/bin/bb"
+              export AZTEC_LOCKED_BB
+              readonly AZTEC_LOCKED_BB
             '' + ''
               # ---- compiler cache -------------------------------------------------
               # The same six exports the fork's shell makes, with the same defaults and
