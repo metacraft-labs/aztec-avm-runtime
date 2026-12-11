@@ -144,8 +144,14 @@ tc_elf_files() {
 #
 # So every caller classifies the same way, and no answer depends on an order:
 #   * an ELF file supplies itself, once the SELECTED patchelf has read its RUNPATH -- the query
-#     every caller makes. The magic alone proves nothing: an ELF header over garbage is refused,
-#     with patchelf's own diagnostic left on stderr.
+#     every caller makes -- and, when its program headers carry an interpreter segment (PT_INTERP),
+#     its interpreter as well. The magic alone proves nothing: an ELF header over garbage is
+#     refused, with patchelf's own diagnostic left on stderr; so is an executable whose
+#     interpreter patchelf cannot print (a damaged `.interp` section header, say, which the kernel
+#     never reads), because the interpreter is a store path the collector must root. Whether a
+#     file HAS an interpreter is read from its program headers, never inferred from patchelf's
+#     message: patchelf says `cannot find section '.interp'` for a shared object, which has none,
+#     and for an executable whose section was merely renamed alike.
 #   * a GENUINE linker script supplies the file it names. Genuine is exactly `INPUT(<name>)` and
 #     at most one newline: one command naming one plain file, with no `/`, so the name cannot
 #     leave the script's directory. `lstat` must find a REGULAR file under that name beside the
@@ -153,13 +159,19 @@ tc_elf_files() {
 #     resolves inside the directory -- and it must be an ELF file patchelf can read, as above.
 #   * anything else is refused: other text (glibc's own `GROUP ( ... )` scripts among it), a
 #     script reached through a symbolic link, and a target that is missing or is not an ELF file.
+#
+# With --interp first, each line is `1 <file>` for an ELF file with an interpreter segment and
+# `0 <file>` for one without, so the collector knows which interpreter reads may not fail.
 _tc_elf_suppliers() {
   local pe
   pe="$(_tc_patchelf)" || return 1
-  python3 - "$pe" "$@" <<'PYSUPPLIERS'
-import os, re, stat, subprocess, sys
+  python3 -I - "$pe" "$@" <<'PYSUPPLIERS'
+import os, re, stat, struct, subprocess, sys
 
 patchelf, given = sys.argv[1], sys.argv[2:]
+marked = bool(given) and given[0] == '--interp'
+if marked:
+    given = given[1:]
 # The whole grammar of a genuine script: one INPUT command, one plain file name, at most a newline.
 GENUINE = re.compile(rb'INPUT\(([A-Za-z0-9_.+-]+)\)\n?')
 # A genuine script is one short line, so no more than this is read of a file that is not an ELF.
@@ -171,10 +183,62 @@ def refuse(supplier, why):
     sys.exit(1)
 
 
+PT_INTERP = 3
+
+
+def interpreted(path):
+    # True when the program headers carry a PT_INTERP segment, False when they do not, None when
+    # they cannot be read. The headers, not the sections, are what the kernel loads by.
+    try:
+        with open(path, 'rb') as stream:
+            ident = stream.read(64)
+            if len(ident) < 52 or ident[4] not in (1, 2) or ident[5] not in (1, 2):
+                return None
+            wide, order = ident[4] == 2, '<' if ident[5] == 1 else '>'
+            if wide:
+                phoff, = struct.unpack_from(order + 'Q', ident, 0x20)
+                shoff, = struct.unpack_from(order + 'Q', ident, 0x28)
+                phentsize, phnum = struct.unpack_from(order + 'HH', ident, 0x36)
+            else:
+                phoff, = struct.unpack_from(order + 'I', ident, 0x1C)
+                shoff, = struct.unpack_from(order + 'I', ident, 0x20)
+                phentsize, phnum = struct.unpack_from(order + 'HH', ident, 0x2A)
+            if phnum == 0xffff:
+                # PN_XNUM: the real count is section header 0's sh_info.
+                stream.seek(shoff + (0x2C if wide else 0x1C))
+                field = stream.read(4)
+                if len(field) < 4:
+                    return None
+                phnum, = struct.unpack(order + 'I', field)
+            if phnum and phentsize < 4:
+                return None
+            for index in range(phnum):
+                stream.seek(phoff + index * phentsize)
+                field = stream.read(4)
+                if len(field) < 4:
+                    return None
+                if struct.unpack(order + 'I', field)[0] == PT_INTERP:
+                    return True
+            return False
+    except (OSError, struct.error):
+        return None
+
+
 def readable(path):
-    # The query every caller makes. patchelf's own diagnostic, if it has one, reaches stderr as is.
-    return subprocess.run([patchelf, '--print-rpath', path],
-                          stdout=subprocess.DEVNULL).returncode == 0
+    # The queries every caller makes, and the collector's interpreter read wherever the program
+    # headers say there is an interpreter to read. patchelf's own diagnostic, if it has one,
+    # reaches stderr as is. Returns None when the file is unreadable, else whether it has one.
+    if subprocess.run([patchelf, '--print-rpath', path],
+                      stdout=subprocess.DEVNULL).returncode != 0:
+        return None
+    has = interpreted(path)
+    if has is None:
+        sys.stderr.write('lib_toolchain: %s: its ELF program headers cannot be read\n' % path)
+        return None
+    if has and subprocess.run([patchelf, '--print-interpreter', path],
+                              stdout=subprocess.DEVNULL).returncode != 0:
+        return None
+    return has
 
 
 rows = []
@@ -185,9 +249,10 @@ for path in given:
     except OSError as error:
         refuse(path, 'cannot be read (%s)' % error.strerror)
     if head.startswith(b'\x7fELF'):
-        if not readable(path):
+        has = readable(path)
+        if has is None:
             refuse(path, 'an ELF file the selected patchelf (%s) cannot read' % patchelf)
-        rows.append(path)
+        rows.append((path, has))
         continue
     script = GENUINE.fullmatch(head)
     if script is None:
@@ -206,13 +271,14 @@ for path in given:
     with open(target, 'rb') as stream:
         if stream.read(4) != b'\x7fELF':
             refuse(path, 'the linker script names %s, which is not an ELF file' % target)
-    if not readable(target):
+    has = readable(target)
+    if has is None:
         refuse(path, 'the linker script names %s, an ELF file the selected patchelf (%s) cannot read'
                % (target, patchelf))
-    rows.append(target)
+    rows.append((target, has))
 
-for row in sorted(set(rows)):
-    print(row)
+for row, has in sorted(set(rows)):
+    print(('%d %s' % (has, row)) if marked else row)
 PYSUPPLIERS
 }
 
@@ -222,16 +288,22 @@ PYSUPPLIERS
 # is neither is REFUSED wherever it sits in the list. The status is every file's, not the last
 # one's, and a refusal prints nothing.
 tc_elf_store_refs() {
-  local pe elves f rpath interp entry refs=""
+  local pe elves has f rpath interp entry refs=""
   pe="$(_tc_patchelf)" || return 1
-  elves="$(_tc_elf_suppliers "$@")" || return 1
-  while IFS= read -r f; do
+  elves="$(_tc_elf_suppliers --interp "$@")" || return 1
+  while IFS=' ' read -r has f; do
     [ -n "$f" ] || continue
     rpath="$("$pe" --print-rpath "$f")" || { _tc_err "$f: $pe --print-rpath failed"; return 1; }
     # A SHARED OBJECT HAS NO INTERPRETER, and patchelf answers that by failing (`cannot find
-    # section '.interp'`). It has just read this file's RUNPATH, so that is the failure this can
-    # be, and it alone is not reported.
-    interp="$("$pe" --print-interpreter "$f" 2>/dev/null)" || interp=""
+    # section '.interp'`) -- as it does for an executable whose `.interp` section header is
+    # damaged, which still runs because the kernel reads the PT_INTERP program header instead.
+    # So the classifier read the program headers: where there is an interpreter its read must
+    # succeed, with patchelf's diagnostic on stderr, and where there is none it is not asked for.
+    interp=""
+    if [ "$has" = 1 ]; then
+      interp="$("$pe" --print-interpreter "$f")" && [ -n "$interp" ] \
+        || { _tc_err "$f: $pe --print-interpreter failed, and its program headers name one"; return 1; }
+    fi
     while IFS= read -r -d : entry; do
       [[ $entry =~ ^(/nix/store/[a-z0-9]{32}-[^/]+) ]] && refs="$refs${BASH_REMATCH[1]}"$'\n'
     done <<<"$interp:$rpath:"

@@ -28,16 +28,24 @@
 #      (an executable's interpreter and RUNPATH; the RUNPATH of a shared object, which legitimately
 #      has no interpreter), whether it is given the enumerated suppliers or the raw files in any
 #      order -- the script last included -- and the collector's answer does not depend on the order.
-#   2. Every other supplier is REFUSED, wherever it sits in the list, by the enumerator, by the
+#      As in a real nixpkgs-rustup toolchain, NO fixture RUNPATH names glibc: glibc is reached only
+#      as the executable's interpreter, so a collector that drops the interpreter leaves it unrooted.
+#   2. Every other supplier is REFUSED, wherever it sits in the list -- the collector is handed it
+#      first, in the middle and last -- by the enumerator, by the
 #      collector (which then roots nothing) and through the health check (which stops there): other
 #      text, glibc's own `GROUP ( ... )` script among it; a script naming two files, or with
 #      anything after it; a script whose target escapes its directory, is missing, is a directory,
 #      is a symbolic link (even one resolving inside the directory) or is not an ELF; and an ELF
 #      the selected patchelf cannot parse, given directly or named by a script, with patchelf's
-#      own diagnostic left on stderr. Each refusal names the supplier.
-#   3. NEGATIVE CONTROL (--mutate): copies of lib_toolchain.sh with the collector no longer
-#      classifying what it is given, with the classifier no longer asking patchelf, and with a
-#      symbolic-link target accepted must each fail this test. Prints "MUTATION KILLED" for each.
+#      own diagnostic left on stderr; and an executable whose PT_INTERP program header names an
+#      interpreter patchelf cannot print (its `.interp` section header renamed, so patchelf says
+#      exactly what it says of a shared object). Each refusal names the supplier.
+#   3. NEGATIVE CONTROL (--mutate): the test is first run against the unmodified library and must
+#      pass. Then copies of lib_toolchain.sh with the collector no longer classifying what it is
+#      given, with the classifier no longer asking patchelf, with a symbolic-link target accepted,
+#      with the interpreter dropped from what is rooted, with interpreter-read failures swallowed
+#      again, and with only the FIRST file's refusal propagated must each fail this test on an
+#      assertion (a `FAIL` line, and not `cannot run:`). Prints "MUTATION KILLED" for each.
 #
 # WHAT IS REAL. lib_toolchain.sh, sourced unmodified, with nothing in it stubbed; the patchelf it
 # selects (nixpkgs#patchelf through this repository's flake.lock); ELF files copied from that
@@ -61,27 +69,52 @@ trap 'rm -rf "$S"' EXIT
 # Physical, so a path the library prints and a path this test spells are the same string.
 S="$(cd "$S" && pwd -P)" || die "the scratch directory vanished"
 
+# shellcheck disable=SC2016 # the sed scripts below match and write shell text, unexpanded
 if [ "${1:-}" = "--mutate" ]; then
+  # The unmodified library first: a kill below means nothing unless this passes.
+  TOOLCHAIN_SUPPLIER_TEST_LIB="$LIB" "$0" >"$S/control.log" 2>&1
+  rc=$?
+  if [ "$rc" -eq 0 ] && grep -q ': PASS$' "$S/control.log"; then
+    pass "the test passes against the unmodified library"
+  else
+    cat "$S/control.log" >&2
+    fail "the test does not pass against the unmodified library (status $rc), so no mutation can be judged"
+    finish
+  fi
   # Unclassified: the collector hands every file it is given to patchelf as an ELF again.
-  sed 's/^  elves="\$(_tc_elf_suppliers "\$@")" || return 1$/  elves="$(printf '"'"'%s\\n'"'"' "$@")"/' \
+  sed 's/^  elves="\$(_tc_elf_suppliers --interp "\$@")" || return 1$/  elves="$(printf '"'"'0 %s\\n'"'"' "$@")"/' \
     "$LIB" >"$S/unclassified.sh"
   # Unchecked: the classifier takes the ELF magic as proof that patchelf can read the file.
-  sed 's/^    return subprocess\.run(\[patchelf, /    return True or subprocess.run([patchelf, /' \
+  sed "s/^    if subprocess\\.run(\\[patchelf, '--print-rpath', path\\],\$/    if False and subprocess.run([patchelf, '--print-rpath', path],/" \
     "$LIB" >"$S/unchecked.sh"
   # Symlinked: a script's target is examined through a symbolic link rather than as itself.
   sed 's/^        identity = os\.lstat(target)$/        identity = os.stat(target)/' "$LIB" >"$S/symlinked.sh"
-  for m in unclassified unchecked symlinked; do
+  # Interpreter-dropped: the collector roots RUNPATH entries only, never the interpreter.
+  sed 's/^    done <<<"\$interp:\$rpath:"$/    done <<<"$rpath:"/' "$LIB" >"$S/interp-dropped.sh"
+  # Interpreter-swallowed: as before the fix, every failure to print an interpreter is discarded,
+  # by the classifier and by the collector alike.
+  sed -e "s/^    if has and subprocess\\.run(\\[patchelf, '--print-interpreter', path\\],\$/    if False and subprocess.run([patchelf, '--print-interpreter', path],/" \
+      -e 's/^      interp="\$("\$pe" --print-interpreter "\$f")" \&\& \[ -n "\$interp" \] \\$/      interp="$("$pe" --print-interpreter "$f" 2>\/dev\/null)" || interp=""; true \\/' \
+    "$LIB" >"$S/interp-swallowed.sh"
+  # First-only: the collector classifies each file alone and keeps only the FIRST file's refusal;
+  # a later file that is refused just supplies nothing. Position decides again.
+  sed 's/^  elves="\$(_tc_elf_suppliers --interp "\$@")" || return 1$/  elves="$(_tc_elf_suppliers --interp "$1" || exit 1; for a in "${@:2}"; do _tc_elf_suppliers --interp "$a" 2>\/dev\/null; done; true)" || return 1/' \
+    "$LIB" >"$S/first-only.sh"
+  for m in unclassified unchecked symlinked interp-dropped interp-swallowed first-only; do
     if cmp -s "$LIB" "$S/$m.sh"; then
       fail "mutation '$m' changed nothing: the text it targets is gone from $LIB"
       continue
     fi
+    [ "$m" != interp-swallowed ] || [ "$(diff "$LIB" "$S/$m.sh" | grep -c '^>')" -eq 2 ] \
+      || { fail "mutation '$m' did not change both of the lines it targets"; continue; }
     TOOLCHAIN_SUPPLIER_TEST_LIB="$S/$m.sh" "$0" >"$S/$m.log" 2>&1
     rc=$?
-    if [ "$rc" -ne 0 ]; then
-      echo "MUTATION KILLED: $m"
+    first="$(grep -m1 '^  FAIL ' "$S/$m.log")"
+    if [ "$rc" -ne 0 ] && [ -n "$first" ] && ! grep -q 'cannot run:' "$S/$m.log"; then
+      echo "MUTATION KILLED: $m -- first failure:${first#  FAIL}"
       pass "the test fails against the '$m' mutation"
     else
-      fail "the test PASSES against the '$m' mutation; see below"
+      fail "the test is not killed by the '$m' mutation (status $rc, no FAIL line or it could not run); see below"
       cat "$S/$m.log" >&2
     fi
   done
@@ -109,6 +142,19 @@ PE_STORE="$(store_of "$PE")" || die "the selected patchelf is not in the store: 
 INTERP="$("$PE" --print-interpreter "$PE")" || die "the selected patchelf has no interpreter"
 RUNPATH="$("$PE" --print-rpath "$PE")" || die "the selected patchelf has no readable RUNPATH"
 GLIBC_LIB="$(dirname "$INTERP")"
+GLIBC_STORE="$(store_of "$INTERP")" || die "the selected patchelf's interpreter is not in the store: $INTERP"
+# patchelf's RUNPATH entry that is NOT glibc's (gcc's lib, for libstdc++): what the fixture's
+# executable and driver name, so that glibc is reachable only through the interpreter -- as in a
+# real nixpkgs-rustup toolchain, whose bin/ ELF files have RUNPATH `$ORIGIN/../lib` alone.
+GCC_LIB=""
+while IFS= read -r e; do
+  [ -n "$e" ] || continue
+  case "$e" in "$GLIBC_STORE"/* | "$GLIBC_STORE") continue ;; esac
+  [ -z "$GCC_LIB" ] || die "the selected patchelf's RUNPATH names more than one non-glibc entry: $RUNPATH"
+  GCC_LIB="$e"
+done < <(tr ':' '\n' <<<"$RUNPATH")
+[ -n "$GCC_LIB" ] || die "the selected patchelf's RUNPATH names nothing but glibc: $RUNPATH"
+GCC_STORE="$(store_of "$GCC_LIB")" || die "patchelf's RUNPATH entry $GCC_LIB is not in the store"
 
 # Two small shared objects that, like every shared object, have NO interpreter and a RUNPATH
 # patchelf can read: the shape of librustc_driver and of the LLVM library.
@@ -139,16 +185,20 @@ DRIVER=librustc_driver-d160d0a70631e302.so
 # make_toolchain <dir> -- a toolchain laid out the way rustup lays out 1.89.0: an executable with an
 # interpreter and a RUNPATH, a shell wrapper beside it, two shared objects, and the 42-byte script.
 # The LLVM library's RUNPATH is the ONE place the patchelf package's own store path is named, so
-# whether that path is rooted says whether the script was followed to it.
+# whether that path is rooted says whether the script was followed to it; and the executable's
+# interpreter is the ONE place glibc is named, so whether glibc is rooted says whether the
+# interpreter was collected.
 make_toolchain() {
   local t="$1"
   mkdir -p "$t/bin" "$t/lib" || return 1
   cp "$PE" "$t/bin/rustc" && chmod u+w "$t/bin/rustc" || return 1
+  # shellcheck disable=SC2016 # $ORIGIN is for the loader, not the shell
+  "$PE" --set-rpath '$ORIGIN/../lib'":$GCC_LIB" "$t/bin/rustc" || return 1
   printf '#!/bin/sh\nexec gdb "$@"\n' >"$t/bin/rust-gdb" && chmod +x "$t/bin/rust-gdb" || return 1
   cp "${SHARED[0]}" "$t/lib/$LLVM" && chmod u+w "$t/lib/$LLVM" || return 1
   "$PE" --set-rpath "$PE_STORE/bin" "$t/lib/$LLVM" || return 1
   cp "${SHARED[1]}" "$t/lib/$DRIVER" && chmod u+w "$t/lib/$DRIVER" || return 1
-  "$PE" --set-rpath "$GLIBC_LIB" "$t/lib/$DRIVER" || return 1
+  "$PE" --set-rpath "$GCC_LIB" "$t/lib/$DRIVER" || return 1
   printf 'INPUT(%s)\n' "$LLVM" >"$t/lib/$LLVM_SCRIPT"
 }
 
@@ -183,13 +233,20 @@ T="$(tc_rust_toolchain_dir 1.89.0)"
 make_toolchain "$T" || die "could not lay out the fixture toolchain at $T"
 [ "$(wc -c <"$T/lib/$LLVM_SCRIPT")" -eq 42 ] || die "the fixture script is not the genuine 42 bytes"
 
-# What the toolchain's ELF files name, read straight from them: rustc's interpreter and RUNPATH,
-# the driver's RUNPATH (glibc again), and the LLVM library's RUNPATH (the patchelf package).
-EXPECT="$( { store_of "$INTERP"; tr ':' '\n' <<<"$RUNPATH" | while IFS= read -r e; do store_of "$e"; done
-             store_of "$GLIBC_LIB"; printf '%s\n' "$PE_STORE"; } | LC_ALL=C sort -u )"
-case $'\n'"$(store_of "$INTERP"; tr ':' '\n' <<<"$RUNPATH")"$'\n' in
+# What the toolchain's ELF files name, read straight from them: rustc's interpreter (glibc) and
+# RUNPATH (gcc's lib), the driver's RUNPATH (gcc's lib again), and the LLVM library's RUNPATH (the
+# patchelf package).
+EXPECT="$(printf '%s\n' "$GLIBC_STORE" "$GCC_STORE" "$PE_STORE" | LC_ALL=C sort -u)"
+[ "$(printf '%s\n' "$EXPECT" | grep -c .)" -eq 3 ] || die "glibc, gcc's lib and patchelf are not three store paths"
+case $'\n'"$(store_of "$INTERP"; "$PE" --print-rpath "$T/bin/rustc" | tr ':' '\n')"$'\n' in
   *$'\n'"$PE_STORE"*) die "rustc itself names $PE_STORE, so the script's target could not be told apart" ;;
 esac
+# Only the interpreter names glibc: no RUNPATH in the fixture does.
+for f in "$T/bin/rustc" "$T/lib/$LLVM" "$T/lib/$DRIVER"; do
+  case "$("$PE" --print-rpath "$f")" in
+    *"$GLIBC_STORE"*) die "$f's RUNPATH names $GLIBC_STORE, so collecting the interpreter is untested" ;;
+  esac
+done
 
 # --- 1. a genuine script supplies the ELF it names --------------------------------------------
 echo "== a genuine linker script among the suppliers"
@@ -245,29 +302,64 @@ refusal() {
   assert_refused "$name: the enumerator refuses the toolchain" "$?"
   assert_names "$name: naming $bad" "$(cat "$S/err")" "$t/$bad"
 
-  tc_root_elf_refs "case-$name" "$t/$bad" "$t/bin/rustc" 2>"$S/err"
-  assert_refused "$name: tc_root_elf_refs refuses it, though it is not the last file" "$?"
-  err="$(cat "$S/err")"
-  assert_eq "$name: and roots nothing" "" "$(roots_of "case-$name")"
-  assert_names "$name: naming $bad" "$err" "$t/$bad"
+  local pos out
+  for pos in first middle last; do
+    case "$pos" in
+      first) set -- "$t/$bad" "$t/bin/rustc" "$t/lib/$DRIVER" ;;
+      middle) set -- "$t/bin/rustc" "$t/$bad" "$t/lib/$DRIVER" ;;
+      last) set -- "$t/bin/rustc" "$t/lib/$DRIVER" "$t/$bad" ;;
+    esac
+    out="$(tc_root_elf_refs "case-$name-$pos" "$@" 2>"$S/err")"
+    assert_refused "$name: tc_root_elf_refs refuses it as the $pos file" "$?"
+    err="$(cat "$S/err")"
+    assert_eq "$name: and, $pos, prints nothing and roots nothing" "" "$out$(roots_of "case-$name-$pos")"
+    assert_names "$name: $pos, naming $bad" "$err" "$t/$bad"
+  done
 
   ( RUSTUP_HOME="$home" _tc_rust_healthy 1.89.0 ) >/dev/null 2>"$S/err"
   assert_refused "$name: the health check refuses the toolchain" "$?"
   err="$(cat "$S/err")"
   assert_names "$name: at classification, naming $bad" "$err" "$t/$bad"
   assert_not_contains "$name: and stops there, before the version step" "$t/bin/rustc says [" "$err"
+  assert_not_contains "$name: on the classifier's refusal, not the too-few-files guard" "too few ELF files" "$err"
 }
 
-# unreadable <name> <elf> <supplier> -- handed <supplier> between two good files, the collector
-# reports what the selected patchelf itself says about <elf>, instead of discarding it.
+# unreadable <name> <elf> <supplier> [<query>] -- handed <supplier> between two good files, the
+# collector refuses and reports what the selected patchelf itself says about <elf> when asked
+# <query> (default --print-rpath), instead of discarding it.
 unreadable() {
-  local name="$1" elf="$2" supplier="$3" t expected
+  local name="$1" elf="$2" supplier="$3" query="${4:---print-rpath}" t expected
   t="$(RUSTUP_HOME="$S/case-$name" tc_rust_toolchain_dir 1.89.0)"
-  expected="$("$PE" --print-rpath "$t/$elf" 2>&1 >/dev/null)"
-  [ -n "$expected" ] || die "patchelf reads $t/$elf after all"
+  expected="$("$PE" "$query" "$t/$elf" 2>&1 >/dev/null)"
+  [ -n "$expected" ] || die "patchelf answers $query for $t/$elf after all"
   tc_root_elf_refs "case-$name-diagnostic" "$t/lib/$DRIVER" "$t/$supplier" "$t/bin/rustc" 2>"$S/err"
+  assert_refused "$name: tc_root_elf_refs refuses it between two good files" "$?"
   assert_contains "$name: the selected patchelf's own diagnostic is reported, not discarded" \
     "$expected" "$(cat "$S/err")"
+}
+
+# damage_interp_section <elf> -- rename the `.interp` SECTION header to `.INTERP`, leaving the
+# PT_INTERP program header the kernel loads by untouched: the file still runs, and patchelf says
+# `cannot find section '.interp'`, word for word what it says of a shared object.
+damage_interp_section() {
+  python3 -I - "$1" <<'PYDAMAGE'
+import struct, sys
+path = sys.argv[1]
+data = bytearray(open(path, 'rb').read())
+assert data[:4] == b'\x7fELF' and data[4] == 2 and data[5] == 1, 'a 64-bit little-endian ELF'
+shoff, = struct.unpack_from('<Q', data, 0x28)
+shentsize, shnum, shstrndx = struct.unpack_from('<HHH', data, 0x3A)
+strtab, = struct.unpack_from('<Q', data, shoff + shstrndx * shentsize + 0x18)
+for i in range(shnum):
+    name, = struct.unpack_from('<I', data, shoff + i * shentsize)
+    at = strtab + name
+    if data[at:at + 8] == b'.interp\0':
+        data[at:at + 8] = b'.INTERP\0'
+        break
+else:
+    sys.exit('no .interp section in %s' % path)
+open(path, 'wb').write(bytes(data))
+PYDAMAGE
 }
 
 refusal text lib/libnotes.so "printf 'hello, linker\n' >lib/libnotes.so"
@@ -290,5 +382,8 @@ unreadable malformed-elf lib/libbroken.so lib/libbroken.so
 refusal malformed-target lib/libscript-broken.so \
   "{ printf '\\177ELF'; head -c 200 /dev/zero; } >lib/broken-target && printf 'INPUT(broken-target)\n' >lib/libscript-broken.so"
 unreadable malformed-target lib/broken-target lib/libscript-broken.so
+# An executable whose interpreter patchelf cannot print, though the kernel still finds it.
+refusal damaged-interp bin/cargo "cp bin/rustc bin/cargo && damage_interp_section bin/cargo"
+unreadable damaged-interp bin/cargo bin/cargo --print-interpreter
 
 finish
