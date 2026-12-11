@@ -1488,6 +1488,14 @@ verify-m16:
     fi
     exit "$rc"
 
+# The input-check step is lifted out of the workflow and run in scratch layouts, where the retired
+# Planned-Work/ path is refused, and the commit that changed it is shown to have changed nothing
+# else. Not part of verify-m16: it reads this repository's history back to a9b8dac, which the job's
+# shallow checkout does not have. Light: no build; YAML via python3's yaml module or yq.
+# The M16 job's input check admits the milestone at milestones/, where the job's clone puts it.
+test-m16-workflow-admission:
+    @verification/test_m16_workflow_admits_canonical_milestone.sh
+
 # ---------------------------------------------------------------------------
 # M17 — the Node host: driving avm.wasm from Node.js
 #
