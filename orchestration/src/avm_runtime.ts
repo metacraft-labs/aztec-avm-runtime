@@ -122,6 +122,10 @@ export interface SimulationResult {
  * each tagged with the block it preceded, and the unsealed tail: the queue in queue order and the
  * pending messages in injection order. The import refuses version 1 rather than restore a chain
  * without its tail. Each part has its own arm in `e2e_chain_snapshot_export_import_roundtrip`.
+ *
+ * WHAT IT DOES NOT CARRY: a block's FAILED transactions. A block keeps only the transactions it
+ * processed, so after a restore a failed one is in no block and no queue, and its receipt reads
+ * `queued` where the source's reads `failed`. `CHAIN-LOOP.md` section 5 states the limit.
  */
 export interface ChainSnapshot {
   readonly format: 'avm-runtime-replay-log';
@@ -520,6 +524,10 @@ export class AvmRuntime {
    * The runtime must be fresh — block number 0, nothing queued, no message pending and no input
    * recorded — because a replay onto a runtime that already holds any of those would produce a
    * state neither the snapshot nor the target describes. That is checked rather than documented.
+   * It must also produce blocks by the exporter's rules: the snapshot's protocol version and its
+   * `automine`, `maxTxsPerBlock`, `produceEmptyBlocks` and `minBlockSpacingSeconds` must be this
+   * runtime's, and an automine runtime takes no snapshot with a transaction in it. Each mismatch is
+   * refused by name rather than replayed into a chain whose next block is not the exporter's.
    *
    * EVERYTHING IS READ BEFORE ANYTHING IS APPLIED: the snapshot's shape first, then every input,
    * block, transaction and message, through the decoders. A snapshot refused at either step leaves
@@ -551,6 +559,39 @@ export class AvmRuntime {
       if (!Array.isArray(snapshot[part])) {
         throw new Error(`chain snapshot v2 has no ${part} list`);
       }
+    }
+    // THE SAME RULES OR NO REPLAY. A replay rebuilds the source's blocks and hands back its queue,
+    // and the target then produces the next block under ITS rules: under another `maxTxsPerBlock`
+    // that block takes a different set from the queue, under another `produceEmptyBlocks` an empty
+    // block is or is not sealed, under another spacing the next timestamp moves, and under another
+    // protocol version nothing about the replay is the source's. Each would restore a chain that
+    // then diverges from the exporter's, silently, so each is refused by name. `intervalMs` is not
+    // compared: it paces the timer and decides nothing about what a block holds.
+    if (snapshot.protocolVersion !== this.disclosure.protocolVersion) {
+      throw new Error(
+        `chain snapshot was exported under protocol version ${JSON.stringify(snapshot.protocolVersion)}; `
+          + `this runtime is ${JSON.stringify(this.disclosure.protocolVersion)}`,
+      );
+    }
+    const target = this.chain.config;
+    const recorded = (snapshot.config ?? {}) as Partial<BlockProductionConfig>;
+    for (const field of ['automine', 'maxTxsPerBlock', 'produceEmptyBlocks', 'minBlockSpacingSeconds'] as const) {
+      if (recorded[field] !== target[field]) {
+        throw new Error(
+          `chain snapshot was exported with ${field} ${JSON.stringify(recorded[field])}; this runtime has `
+            + `${field} ${JSON.stringify(target[field])}, and its next block would not be the exporter's`,
+        );
+      }
+    }
+    // AN AUTOMINE TARGET SEALS ON EVERY SUBMISSION, so the replay's own resubmissions would seal
+    // blocks the source never produced, at the clock's time rather than the recorded one, and the
+    // queue would be executed instead of handed back. A snapshot with no transaction in it submits
+    // nothing and replays the same on either.
+    if (target.automine && (snapshot.queued.length > 0 || snapshot.blocks.some(b => (b.txs?.length ?? 0) > 0))) {
+      throw new Error(
+        'importSnapshot cannot replay transactions into an automine runtime: every resubmission would seal '
+          + 'a block of its own, and the queued transactions would be executed rather than re-queued',
+      );
     }
     if (this.chain.blockNumber !== 0) {
       throw new Error(

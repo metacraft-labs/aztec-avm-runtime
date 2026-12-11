@@ -218,6 +218,48 @@ mutation e2e_chain_snapshot_export_import_roundtrip \
 assert s.count(old) == 1
 s = s.replace(old, "      inputs: [],")'
 
+mutation e2e_chain_snapshot_export_import_roundtrip \
+  "exportSnapshot omits the queued transactions" \
+  orchestration/src/avm_runtime.ts \
+  'old = "      queued: this.chain.pending.map("
+assert s.count(old) == 1
+s = s.replace(old, "      queued: [].map(")'
+
+mutation e2e_chain_snapshot_export_import_roundtrip \
+  "exportSnapshot omits the pending L1-to-L2 messages" \
+  orchestration/src/avm_runtime.ts \
+  'old = "      pendingL1ToL2Messages: this.chain.pendingL1ToL2Messages.map(m => m.toString()),"
+assert s.count(old) == 1
+s = s.replace(old, "      pendingL1ToL2Messages: [],")'
+
+mutation e2e_chain_snapshot_export_import_roundtrip \
+  "importSnapshot ignores the snapshot's block-production rules" \
+  orchestration/src/avm_runtime.ts \
+  'old = "      if (recorded[field] !== target[field]) {"
+assert s.count(old) == 1
+s = s.replace(old, "      if (false) {")'
+
+mutation e2e_chain_snapshot_export_import_roundtrip \
+  "importSnapshot replays transactions into an automine target" \
+  orchestration/src/avm_runtime.ts \
+  'old = "    if (target.automine && (snapshot.queued.length > 0"
+assert s.count(old) == 1
+s = s.replace(old, "    if (false && (snapshot.queued.length > 0")'
+
+mutation e2e_chain_snapshot_export_import_roundtrip \
+  "importSnapshot no longer requires the target to hold nothing queued, pending or recorded" \
+  orchestration/src/avm_runtime.ts \
+  'old = "    if (this.chain.pending.length > 0 || this.chain.pendingL1ToL2Messages.length > 0 || this.inputs.length > 0) {"
+assert s.count(old) == 1
+s = s.replace(old, "    if (false) {")'
+
+mutation e2e_chain_snapshot_export_import_roundtrip \
+  "importSnapshot drops the lower bound on input tags" \
+  orchestration/src/avm_runtime.ts \
+  'old = "input.beforeBlock < previous || "
+assert s.count(old) == 1
+s = s.replace(old, "")'
+
 mutation test_block_seal_updates_archive \
   "one export line removed from M23 overlay patch" \
   verification/m23/0001-test-vm2-expose-the-archive-tree-through-the-reactor.patch \

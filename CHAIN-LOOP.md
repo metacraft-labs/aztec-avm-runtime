@@ -304,7 +304,12 @@ the blocks in order at their recorded timestamps into a fresh world state — ea
 transaction executed once, by its own block, as a submission is — applying before each block the
 inputs that preceded it; then it applies the inputs that followed the last block,
 re-queues the queued transactions without executing them, and restores the pending messages. So
-the next block the restored runtime produces is the one the exporter would have produced. Every
+the next block the restored runtime produces is the one the exporter would have produced, PROVIDED
+it produces blocks by the same rules: import refuses a snapshot whose protocol version, `automine`,
+`maxTxsPerBlock`, `produceEmptyBlocks` or `minBlockSpacingSeconds` differs from the target's,
+naming the field, and an automine target refuses any snapshot with a transaction in it, because
+every resubmission there would seal a block of its own. `intervalMs` is not compared: it paces the
+timer and decides nothing about what a block holds. Every
 entry is decoded before the first is applied, so a snapshot that does not decode is refused with the
 runtime still fresh; a registered class is recorded with its bytecode as base64 whether the caller
 handed it a Buffer or a plain `Uint8Array`, which upstream's encoder would otherwise write as an
@@ -320,8 +325,17 @@ cost, and a chain whose transactions are not reproducible is not exportable this
 reloaded from a snapshot reaches an identical block number, archive root and four-tree state
 reference — and, for funding after the first block, a facade-registered contract, queued
 transactions (one returned `unprocessed`) and messages not yet sealed, one arm each, the same queue,
-pending messages, registry and receipts, the same processed and failed transactions in every block,
-and an identical next block.
+pending messages, registry and receipts, the same processed transactions in every block, and an
+identical next block.
+
+**A block's FAILED transactions do not survive a restore.** A sealed block keeps only the
+transactions it processed (`block.txs`), and that is all the snapshot records of it. A transaction
+a block failed is in no field of the format, so on the restored runtime that block's
+`failedTxHashes` is empty and the transaction's receipt reads `queued` — for ever, since it is in
+no queue either — where the source's reads `failed`. The trees and the archive still match: a
+failed transaction leaves no effect a header commits to. No arm contains a failed transaction, so
+the arms' failed-list comparisons compare two empty lists. Carrying each block's failed
+transactions (they fail again on identical state), or their hashes, is an open decision.
 
 ---
 
