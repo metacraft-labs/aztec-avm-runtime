@@ -1107,9 +1107,14 @@ test-cargo-shim-path:
 # inherited BB_BINARY_PATH naming any other bb, here a working copy of the wrapper, stops the check
 # by name, while the developer's override still holds outside the checks; the wrapper and an unset
 # variable run, and the transcript's receipt carries the wrapper, loader and payload sha256.
+# A refusal exits with the caller's precondition status (the differential runner's 2), and a stale
+# dev shell (a wrapper built from another bb.js version than diffsim's lock) is refused too. The
+# second line re-runs the test against copies of lib.sh with one guard disabled each; every one
+# must make it fail.
 # Light: a probe check and a few `nix develop` entries, no build. Linux only.
 test-locked-bb:
     @verification/test_checks_run_only_the_locked_bb.sh
+    @verification/test_checks_run_only_the_locked_bb.sh --mutate
 
 # The gate that the step-stream check (and test_observer_disabled_is_free) consult before timing:
 # it must pass where this job is not starved of CPU and refuse (exit 3) where it is, judged by PSI
