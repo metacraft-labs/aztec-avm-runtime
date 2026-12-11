@@ -1103,6 +1103,14 @@ test-cargo-shim-path:
     @verification/test_cargo_shim_on_toolchain_path.sh
     @verification/test_cargo_shim_on_toolchain_path.sh --mutate
 
+# Every check (lib.sh) hands bb.js the dev shell's locked bb wrapper or no native bb at all: an
+# inherited BB_BINARY_PATH naming any other bb, here a working copy of the wrapper, stops the check
+# by name, while the developer's override still holds outside the checks; the wrapper and an unset
+# variable run, and the transcript's receipt carries the wrapper, loader and payload sha256.
+# Light: a probe check and a few `nix develop` entries, no build. Linux only.
+test-locked-bb:
+    @verification/test_checks_run_only_the_locked_bb.sh
+
 # The gate that the step-stream check (and test_observer_disabled_is_free) consult before timing:
 # it must pass where this job is not starved of CPU and refuse (exit 3) where it is, judged by PSI
 # or schedstat rather than by the host's load average. Needs no build and no work directory; the
