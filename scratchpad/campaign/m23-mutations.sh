@@ -212,11 +212,11 @@ assert s.count(old) == 1
 s = s.replace(old, new)'
 
 mutation e2e_chain_snapshot_export_import_roundtrip \
-  "exportSnapshot omits the fee-juice funding" \
+  "exportSnapshot omits the fee-juice funding and the registrations" \
   orchestration/src/avm_runtime.ts \
-  'old = "      funding: this.funding.map(f => ({ ...f })),"
+  'old = "      inputs: this.inputs.map(i => ({ ...i })),"
 assert s.count(old) == 1
-s = s.replace(old, "      funding: [],")'
+s = s.replace(old, "      inputs: [],")'
 
 mutation test_block_seal_updates_archive \
   "one export line removed from M23 overlay patch" \
