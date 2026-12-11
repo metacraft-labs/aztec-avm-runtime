@@ -3,6 +3,11 @@
 # the gates that own them, which this shows by running those gates; and every Node-script check in
 # verification/ is run by something a gate reaches.
 #
+# WHO RUNS THE GATES. A gate is a recipe, run by hand or by CI, and this check proves that the gates
+# run the tests, not that CI runs the gates. Of the three tests below, only the fast-call one is in a
+# CI job today (verify-m17, in the node-host job); verify-replay-working-tree runs only by hand
+# until a job runs it.
+#
 # WHY THIS IS A CHECK. Three red-then-green tests landed with their fixes, and afterwards nothing
 # ran them:
 #
