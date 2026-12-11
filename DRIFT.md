@@ -1902,8 +1902,9 @@ were absorbed silently.
     campaign's own mutation harnesses (`scratchpad/campaign/l*-mutations.sh`) still mutate the
     working tree's `replay/src`, which the floors no longer execute, so they need re-pointing before
     they are next relied on.
-  - **Note, 2026-12-11: two of those four changes now have regression tests, and none of the tests
-    is a floor.** Each runs the working tree's code with no fixture and no module:
+  - **Note, 2026-12-11: two of those four changes now have regression tests that a gate runs, and
+    none of those gates is a floor.** The tests landed with their fixes, but until now no recipe ran
+    them. Each runs the working tree's code with no fixture and no module:
     - the V8 SIGSEGV fix. `8abd193`, which keeps `avm.wasm`'s WASI calls off V8's fast API path, is
       tested by `test_wasi_fast_call_gc_is_not_a_sigsegv` through `just verify-node-wasi-fast-call-gc`
       on the dev shell's `NODE22_PATH` (node 22, where the crash reproduces), and `verify-m17`, which
