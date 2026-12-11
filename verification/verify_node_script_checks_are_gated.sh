@@ -16,7 +16,7 @@
 # MEASURES only on an engine whose control arm crashes, and the dev shell's `node` (24) does not
 # crash, so even a deliberate run inside the shell exited 77, NOT MEASURABLE. The engine the defect
 # was measured on is nixpkgs' `nodejs_22` at this repository's flake.lock (22.23.2). The dev shell
-# exports it as AZTEC_NODE_22, off PATH so that `node` stays 24, and the test's recipe passes it as
+# exports it as NODE22_PATH, off PATH so that `node` stays 24, and the test's recipe passes it as
 # NODE_UNDER_TEST.
 #
 # WHAT IT ASSERTS
@@ -25,7 +25,7 @@
 #   2. every Node-script check in verification/ (`test_`, `verify_`, `e2e_` and `smoke_` .mjs files,
 #      the spellings verify_named_checks_exist resolves) is named on a non-comment line of the
 #      Justfile or of a check script, which is the rule whose absence let the three in;
-#   3. the dev shell exports AZTEC_NODE_22: a node in the nix store, v22, and not the `node` on PATH;
+#   3. the dev shell exports NODE22_PATH: a node in the nix store, v22, and not the `node` on PATH;
 #   4. the WASI recipe, given it, MEASURES: exit 0, the control arm died by SIGSEGV, and PASS.
 # CONTROLS, so that a green run is not a check that cannot fail:
 #   5. the same test on the dev shell's own node 24 exits 77, so the pin is what makes 4 a
@@ -151,13 +151,13 @@ use_devshell_node
 # Single-quoted on purpose: these are the DEV SHELL's variables, expanded inside `nix develop`.
 # shellcheck disable=SC2016
 SHELL_OUT="$(in_shell "$REPO_ROOT" \
-  'printf "node22=%s\nnode=%s\n" "${AZTEC_NODE_22:-}" "$(command -v node)"')" \
+  'printf "node22=%s\nnode=%s\n" "${NODE22_PATH:-}" "$(command -v node)"')" \
   || die "nix develop failed for $REPO_ROOT"
 NODE22="$(printf '%s\n' "$SHELL_OUT" | sed -n 's/^node22=//p' | tail -1)"
 SHELL_NODE="$(printf '%s\n' "$SHELL_OUT" | sed -n 's/^node=//p' | tail -1)"
 NODE22_VERSION=""
 [ -n "$NODE22" ] && [ -x "$NODE22" ] && NODE22_VERSION="$("$NODE22" --version 2>/dev/null)"
-assert_nix_store "the dev shell exports AZTEC_NODE_22, a node in the nix store" "$NODE22"
+assert_nix_store "the dev shell exports NODE22_PATH, a node in the nix store" "$NODE22"
 assert_prefix "…and it is node 22, the engine the defect was measured on" "v22." "$NODE22_VERSION"
 assert_false "…and it is not the dev shell's \`node\` [$SHELL_NODE], which stays 24" \
   test "$NODE22" = "$SHELL_NODE"
@@ -165,12 +165,12 @@ assert_false "…and it is not the dev shell's \`node\` [$SHELL_NODE], which sta
 # ---------------------------------------------------------------------------------------------------
 echo "== 4. the WASI fast-call test, through its recipe, is MEASURED on that engine"
 # ---------------------------------------------------------------------------------------------------
-WASI_OUT="$(cd "$REPO_ROOT" && AZTEC_NODE_22="$NODE22" timeout 600 \
+WASI_OUT="$(cd "$REPO_ROOT" && NODE22_PATH="$NODE22" timeout 600 \
   "$JUST" --justfile "$REPO_ROOT/Justfile" "$WASI_RECIPE" 2>&1)"
 WASI_STATUS=$?
 printf '%s\n' "$WASI_OUT" | sed 's/^/     | /'
 assert_eq "just $WASI_RECIPE exits 0" "0" "$WASI_STATUS"
-assert_contains "…with AZTEC_NODE_22 as the engine under test" \
+assert_contains "…with NODE22_PATH as the engine under test" \
   "engine under test: $NODE22 (v22." "$WASI_OUT"
 assert_contains "…whose control arm, without node-host's loader, died by SIGSEGV" \
   "control (no loader): status null, signal SIGSEGV" "$WASI_OUT"
