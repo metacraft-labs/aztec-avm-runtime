@@ -113,7 +113,10 @@ _repoint_tmpdir_off_ram() {
 _repoint_tmpdir_off_ram
 
 # ---------------------------------------------------------------------------
-# @aztec/bb.js MUST USE ITS WASM BACKEND, BECAUSE ITS NATIVE ONE CANNOT FAIL SAFELY.
+# @aztec/bb.js RUNS ON THE LOCKED WRAPPER OR ON ITS WASM BACKEND, NEVER ON ANOTHER NATIVE bb.
+#
+# Outside the Linux dev shell that means WASM, because the native bb the package ships cannot fail
+# safely:
 #
 # bb.js ships a prebuilt `bb` binary for all four platforms inside the npm package, at
 # `build/<platform>/bb`, so `findBbBinary()` ALWAYS finds one — there is no "not installed" state
@@ -156,15 +159,27 @@ _repoint_tmpdir_off_ram
 # override ran on that `bb`, however protocol-compatible, its result read as a result of the locked
 # one, and nothing recorded which executable ran. So, before anything else:
 #
-#   * The dev shell also exports the wrapper as AZTEC_LOCKED_BB, a name the caller cannot override.
-#     An inherited BB_BINARY_PATH must resolve to it; anything else stops the check with
-#     BB_NOT_LOCKED_WRAPPER, and so does any inherited `bb` where there is no locked wrapper at
-#     all. The sentinel is the one other value accepted, because it names no `bb`: a parent check
-#     exports it to the checks it runs.
-#   * AZTEC_LOCKED_BB is checked, not trusted: a canonical `/nix/store/…/bin/bb` (no symlink and no
-#     `..` on the way, so not a spelling that only starts with the store) holding the wrapper's exact
-#     shape — its shebang and the one exec line, nothing else — whose loader and payload are
-#     canonical store files too, or the check stops with LOCKED_BB_UNVERIFIED.
+#   * The dev shell also exports the wrapper as AZTEC_LOCKED_BB, set from the flake whatever the
+#     caller brought. It is read-only only in the shell that ran the hook: a caller can still set it
+#     with `env AZTEC_LOCKED_BB=… <check>`, and under direnv it is an ordinary exported variable. So
+#     it is a name, not a credential. An inherited BB_BINARY_PATH must resolve to it; anything else
+#     stops the check with BB_NOT_LOCKED_WRAPPER, and so does any inherited `bb` where there is no
+#     locked wrapper at all. The sentinel is the one other value accepted, because it names no `bb`:
+#     a parent check exports it to the checks it runs.
+#   * AZTEC_LOCKED_BB is checked for its SHAPE, not for where it came from: a canonical
+#     `/nix/store/…/bin/bb` (no symlink and no `..` on the way, so not a spelling that only starts
+#     with the store) holding the wrapper's exact shape — its shebang and the one exec line, nothing
+#     else — whose loader and payload are canonical store files too, or the check stops with
+#     LOCKED_BB_UNVERIFIED. Anything in the store with that shape passes, a wrapper someone put there
+#     with `nix store add-path` included; the receipt's digests say which one ran, and nothing here
+#     compares them with a pinned value.
+#   * One identity check is cheap and catches the realistic accident, a shell entered before a
+#     bb.js bump (direnv does not watch nix/bb-native-runtime.nix or diffsim/package-lock.json): the
+#     payload's store name carries the bb.js version it was built from
+#     (`…-aztec-bb-original-payload-<version>/libexec/bb-original`), and it must be the version
+#     diffsim/package-lock.json locks, the same field nix/bb-native-runtime.nix reads. A mismatch
+#     stops the check with STALE_DEV_SHELL; re-entering the dev shell fixes it. It does not notice a
+#     changed loader (a flake.lock bump), and a forgery can carry any name.
 #   * The entry point then sets BB_BINARY_PATH itself and keeps no inherited value: the locked
 #     wrapper wherever the environment has one (an unset variable included: that is the package
 #     default), else the sentinel. If the sentinel somehow exists it forces nothing, and an unset
@@ -178,15 +193,60 @@ _repoint_tmpdir_off_ram
 #     subshell). A transcript kept as `2>&1 | tee`, the way CI keeps one, carries both streams.
 #
 # A refusal prints a failing summary line as well, so a sweep counts the check as red rather than
-# missing. `test_checks_run_only_the_locked_bb` holds all of this to the real dev shell and wrapper.
+# missing. It is a precondition, not a result, so it exits with the sourcing script's precondition
+# status, WORK_DIR_PRECONDITION_EXIT, when the script set one before sourcing lib.sh (1 otherwise):
+# run_avm_differential.sh, for one, reserves 1 for a divergence and exits 2 for a precondition.
+# `test_checks_run_only_the_locked_bb` holds all of this to the real dev shell and wrapper.
 _BB_WASM_SENTINEL="/nonexistent/aztec-avm-runtime-forces-bb-js-onto-its-wasm-backend"
+_BB_PACKAGE_LOCK="$(cd "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/diffsim/package-lock.json"
 _BB_LOCKED=""
 _BB_INHERITED=""
 
 _bb_refuse() { # <error-name> <message>
   printf '%s: 0 assertion(s), 1 failure(s)\n' "${TEST_NAME:-lib.sh}"
   printf '%s: cannot run: %s: %s\n' "${TEST_NAME:-lib.sh}" "$1" "$2" >&2
-  exit 1
+  exit "${WORK_DIR_PRECONDITION_EXIT:-1}"
+}
+
+# _bb_locked_bbjs_version <package-lock.json>: the version of node_modules/@aztec/bb.js it locks,
+# or return 1. Read with bash alone (no jq or python is guaranteed where lib.sh is sourced): the
+# entry's first `"version"` line, before the entry's closing brace.
+_bb_locked_bbjs_version() {
+  local line in=0 re_entry='^[[:space:]]*"node_modules/@aztec/bb\.js":[[:space:]]*\{[[:space:]]*$'
+  local re_version='^[[:space:]]*"version":[[:space:]]*"([^"]+)"'
+  [ -f "$1" ] && [ -r "$1" ] || return 1
+  while IFS= read -r line; do
+    if [ "$in" = 0 ]; then
+      [[ $line =~ $re_entry ]] && in=1
+      continue
+    fi
+    if [[ $line =~ $re_version ]]; then
+      printf '%s\n' "${BASH_REMATCH[1]}"
+      return 0
+    fi
+    [[ $line =~ ^[[:space:]]*\} ]] && return 1
+  done <"$1"
+  return 1
+}
+
+# _bb_refuse_stale <payload>: stop the check unless the payload's store name carries the bb.js
+# version diffsim/package-lock.json locks.
+_bb_refuse_stale() {
+  local payload="$1" name built locked
+  name="${payload#/nix/store/}"
+  name="${name%%/*}"
+  case "$name" in
+    *-aztec-bb-original-payload-?*) built="${name#*-aztec-bb-original-payload-}" ;;
+    *) _bb_refuse LOCKED_BB_UNVERIFIED "the locked wrapper's payload $payload does not name the bb.js version it was
+     built from (…-aztec-bb-original-payload-<version>/libexec/bb-original), so it cannot be
+     checked against the version this checkout locks." ;;
+  esac
+  locked="$(_bb_locked_bbjs_version "$_BB_PACKAGE_LOCK")" \
+    || _bb_refuse LOCKED_BB_UNVERIFIED "could not read the @aztec/bb.js version this checkout locks from $_BB_PACKAGE_LOCK"
+  [ "$built" = "$locked" ] || _bb_refuse STALE_DEV_SHELL "the locked wrapper AZTEC_LOCKED_BB=$AZTEC_LOCKED_BB runs bb.js $built,
+     but this checkout locks bb.js $locked ($_BB_PACKAGE_LOCK). The dev shell was entered before
+     that changed, or belongs to another checkout: re-enter this checkout's dev shell."
+  return 0
 }
 
 _bb_sha256() { # <file> -> its sha256
@@ -260,6 +320,7 @@ _use_only_the_locked_bb() {
      /nix/store/…/bin/bb holding a shebang and one line, \`exec <loader> --library-path <the loader's
      directory> <…/libexec/bb-original> \"\$@\"\`, with that loader and payload present in the store.
      It is not set by hand: enter the dev shell."
+    _bb_refuse_stale "$_BB_PAYLOAD"
   fi
   if [ -n "$inherited" ] && [ "$inherited" != "$_BB_WASM_SENTINEL" ]; then
     [ -n "$locked" ] || _bb_refuse BB_NOT_LOCKED_WRAPPER "the inherited BB_BINARY_PATH=$inherited is not a locked bb wrapper.
