@@ -14,7 +14,9 @@
 #
 # WHAT THIS DOES NOT COVER, SAID SO IT IS NOT DISCOVERED: the v6 `replay/` the follower ships has
 # no offline floor here. A v6 floor needs fixtures captured from a v6 chain; that is follow-up work
-# recorded against the campaign, not something a redirection can supply.
+# recorded against the campaign, not something a redirection can supply. Some of its changes since
+# the pin have fixture-free regression tests, which are not a floor and do not come through here
+# (`verify-replay-working-tree`, `verify-node-wasi-fast-call-gc`; DRIFT.md D36, note of 2026-12-11).
 #
 # A REDIRECTION THAT CAN SILENTLY POINT ELSEWHERE IS WORSE THAN NONE, so `historical_replay_prepare`
 # asserts, on every run, that the directory IS the declared commit — every tracked blob re-hashed
