@@ -3191,7 +3191,15 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #
 #   just verify-l2-l1-to-l2-refusal  test_l1_to_l2_message_read_refuses_by_name
 #   just verify-l2-signal-death      test_replay_driver_names_a_signal_death
-#   just verify-replay-working-tree  both, in order
+#   just verify-l6-overlay-construction  verify_intra_block_overlay_construction
+#   just verify-l6-overlay-refusals      verify_intra_block_overlay_inconsistency_refuses
+#   just verify-l6-note-hash-refusal     verify_note_hash_read_refuses_not_absent
+#   just verify-replay-working-tree  all of them, in order
+#
+# THE THREE L6 CHECKS (2026-12-19, proposed milestone L6 "Intra-Block Prestate") run the working
+# tree's replay/ the same way: a hand-built block, a node model derived from it and a fake AVM, so
+# no fixture, no module and no network. They are the offline floor of L6's verification; its P1/N1/N6
+# over live-captured blocks needs avm.wasm (`verification/run_intra_block_live.sh`, capable host).
 #
 # NOT A FLOOR. The Live-Chain-Replay floors execute the pinned historical runtime over the committed
 # v5 corpus (DRIFT.md D36), and neither of these is in one. These two execute the WORKING TREE's
@@ -3225,14 +3233,50 @@ verify-l2-l1-to-l2-refusal:
 verify-l2-signal-death:
     @node verification/test_replay_driver_names_a_signal_death.mjs
 
-# Run both; every check runs even if an earlier one fails. No fixture, no module, no network.
+# L6: the intra-block overlay O_k and its per-block boundary checks (C2), unit by unit. Working tree.
+verify-l6-overlay-construction:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-overlay-construction: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_intra_block_overlay_construction.mjs
+
+# L6: N2-N5 refuse as IntraBlockOverlayInconsistent before any outcome; P1/N1 through the real loop.
+verify-l6-overlay-refusals:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-overlay-refusals: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_intra_block_overlay_inconsistency_refuses.mjs
+
+# L6 N7: a note-hash read the overlay cannot place is refused by name, never answered "absent".
+verify-l6-note-hash-refusal:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-note-hash-refusal: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_note_hash_read_refuses_not_absent.mjs
+
+# Run them all; every check runs even if an earlier one fails. No fixture, no module, no network.
 verify-replay-working-tree:
     #!/usr/bin/env bash
     set -uo pipefail
     rc=0
     for recipe in \
       verify-l2-l1-to-l2-refusal \
-      verify-l2-signal-death
+      verify-l2-signal-death \
+      verify-l6-overlay-construction \
+      verify-l6-overlay-refusals \
+      verify-l6-note-hash-refusal
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
