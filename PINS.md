@@ -57,22 +57,28 @@ operator.
 
 ## The published module has its own base, `cpp_v6_publish`
 
-`anchors.cpp` (233d8e0993) is the base of every prepared tree, of the vm2 suites and of
+`anchors.cpp` (233d8e0993) is the base of every other prepared tree, of the vm2 suites and of
 `reference/`. The live chains run protocol v6, and a module built on a V2 tree cannot resolve a live
-contract (contract addresses derive with `DOM_SEP__CONTRACT_ADDRESS_V3` in v6). So the ONE tree the
-node-host job publishes `avm.wasm` from, M12's (`verification/lib_m12_reactor.sh` `m12_tree`), is
-built on `anchors.cpp_v6_publish` (0219f11d81, tag v6.0.0), and nothing else is. Moving `cpp` to v6
-would re-certify every check that reads it; this anchor does not.
+contract (contract addresses derive with `DOM_SEP__CONTRACT_ADDRESS_V3` in v6). So M12's tree
+(`verification/lib_m12_reactor.sh` `m12_tree`), the one the node-host job publishes `avm.wasm` from,
+is built on `anchors.cpp_v6_publish` (0219f11d81, tag v6.0.0).
+
+HOW NARROW THAT IS, PRECISELY. One function reads the anchor, `m12_tree`, but `m12_tree` is not used
+by publication alone: every check that prepares M12's tree runs on the v6 base too. That is all of
+`verify-m12`, all of `verify-m17` (whose work directory chains to M12's), the node-host CI job, and
+`test_l7_v6_sim_tests.sh`. Every other prepared tree (M3-M11, M13 and later, the differential and
+browser arms, the vm2 suites) stays on `cpp`. `verify_v6_publish_anchor.sh` checks that no other file
+reads the anchor; it does not, and cannot, stop a check from calling `m12_tree`.
 
 Every input of that tree is pinned in the anchor's entry, and `m12_tree` refuses by name when one
 does not match: the base; each of the twelve patches by sha256 in application order, with the
-codetracer-pm commit five of them are read from (`patch_source`; never the moving `latest`); the
+codetracer-specs commit five of them are read from (`patch_source`; never the moving `latest`); the
 fork commit whose flake is the build toolchain (`fork`; `m6_in_devshell` runs `nix develop` in the
-fork); and the prepared tree's git tree hash, through 0003 and through 0002 for the RED arm
-(`prepared_tree`), checked after every prepare. `verification/verify_v6_publish_anchor.sh` (`just
-verify-v6-publish-anchor`) recomputes the digests and both tree hashes without a build, and checks
-that only the publish tree reads the anchor. Its consumers are `m12_tree` and, through it,
-`verification/test_l7_v6_sim_tests.sh`.
+fork), whose working tree must also be clean; and the prepared tree's git tree hash, through 0003
+and through 0002 for the RED arm (`prepared_tree`), checked after every prepare. The published tree's
+name takes only the full series. `verify_v6_publish_anchor.sh` (`just verify-v6-publish-anchor`)
+recomputes the digests and both tree hashes without a build, exercises the refusals, and checks the
+anchor's readers.
 
 A change to any published input is a change to this entry: new digests, and new tree hashes from
 the same `git read-tree` + `git apply --cached` computation the check repeats.

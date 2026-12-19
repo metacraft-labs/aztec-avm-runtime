@@ -1131,7 +1131,7 @@ test-locked-bb:
 # test against copies of the replay with one piece disabled each; every one must make it fail.
 # Light: no network, no build. Linux dev shell (it needs AZTEC_LOCKED_BB).
 # The published avm.wasm's tree has pinned inputs (pins.json, the publish anchor: the v6 base, each
-# patch's sha256 and the codetracer-pm commit five come from, the fork commit, the prepared tree's
+# patch's sha256 and the codetracer-specs commit five come from, the fork commit, the prepared tree's
 # hash), the digests and both tree hashes are recomputed here without a build, and only the publish
 # tree reads the anchor. The second line runs three negative controls. Light: no build, no checkout.
 # Every package path replay/tools/build_browser_bundle.mjs spells out names a package replay's

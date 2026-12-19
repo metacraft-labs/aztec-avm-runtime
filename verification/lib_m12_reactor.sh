@@ -273,7 +273,7 @@ export L7_V6_PATCH_1 L7_V6_PATCH_2 L7_V6_PATCH_3 L7_V6_THROUGH
 # The node-host job publishes avm.wasm from THIS tree, so every input of it is pinned and checked
 # here rather than taken from whatever a checkout happens to hold: the base (v6, 0219f11d81, NOT
 # `cpp`, which stays the v5 base of every other prepared tree), each patch by sha256 in application
-# order (five come from codetracer-pm's upstream-bugs/, the rest from this repository), the fork
+# order (five come from codetracer-specs' upstream-bugs/, the rest from this repository), the fork
 # commit whose flake is the build toolchain, and the prepared tree's git tree hash.
 # m12_publish_pin <field> prints one field: base | fork | tree <through> | patches (path sha256 lines).
 # verify_v6_publish_anchor.sh checks that nothing else in the repository reads this anchor.

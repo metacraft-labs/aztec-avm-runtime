@@ -26,37 +26,37 @@
       "branch_at_pin": "tag v6.0.0",
       "what": "The base of the PUBLISHED avm.wasm's tree, and of nothing else. The live chains run protocol v6 (contract addresses derive with DOM_SEP__CONTRACT_ADDRESS_V3), so the module the follower runs must be built on a v6 tree, while `cpp` (233d8e0993, a V2 tree) stays the base of every other prepared tree, of the vm2 suites and of reference/. Kept separate so the v5-anchored checks are not re-certified by a move they did not ask for (decision 2026-12-19, provisional pending audit). Every input of the published tree is pinned here: the base, each patch by sha256 in application order, the fork whose dev shell is the build toolchain, and the prepared tree's expected git tree hash.",
       "consumers": [
-        "verification/lib_m12_reactor.sh m12_tree (the M12 tree the node-host job publishes avm.wasm from, and every check that prepares it)",
+        "verification/lib_m12_reactor.sh m12_tree: the M12 tree, which the node-host job publishes avm.wasm from AND which every check that prepares it runs on (all of verify-m12, all of verify-m17, the node-host CI job)",
         "verification/test_l7_v6_sim_tests.sh (through m12_tree)"
       ],
       "patch_source": {
-        "repo": "metacraft-labs/codetracer-pm",
+        "repo": "metacraft-labs/codetracer-specs",
         "commit": "a7607eb1ddb88c73282fb05b1c7ed79f0a1102f9",
-        "why": "The five patches whose source is codetracer-pm are read from its upstream-bugs/ at THIS commit, not from the moving branch 'latest' (they are byte-identical at ac5c2030, latest on 2026-12-19). The sha256 of each is pinned below, so a checkout at another commit is accepted only if it holds the same bytes."
+        "why": "The five upstream-bugs/ patches are read from the patch-series repository at THIS commit, never from its moving branch 'latest' (they are byte-identical at its 'latest' of 2026-12-19). The sha256 of each is pinned below, so a checkout at another commit is accepted only if it holds the same bytes."
       },
       "patches": [
         {
-          "source": "codetracer-pm",
+          "source": "codetracer-specs",
           "path": "upstream-bugs/aztec-merkle-tree-lmdb-split/0001-refactor-crypto-split-crypto_merkle_tree-from-its-LMD.patch",
           "sha256": "bfd037ec86aa28811ad4a6649472e093643541781987a0d34a9c1983ce163d96"
         },
         {
-          "source": "codetracer-pm",
+          "source": "codetracer-specs",
           "path": "upstream-bugs/aztec-wasi-sdk-33/0001-build-move-the-wasm-toolchain-from-wasi-sdk-27-to-33.patch",
           "sha256": "d755f6da0d1b3c15488ff2c05ea2a1e50af86b359c222a90b5e2e46c0b9628f4"
         },
         {
-          "source": "codetracer-pm",
+          "source": "codetracer-specs",
           "path": "upstream-bugs/aztec-bytecode-size-shift-32bit/0001-fix-vm2-widen-before-shifting-in-compute_public_bytec.patch",
           "sha256": "421287487bbf5492f0e1c0356fa0b0e4570d8db810bb1b51eb0b0e6005d11d19"
         },
         {
-          "source": "codetracer-pm",
+          "source": "codetracer-specs",
           "path": "upstream-bugs/aztec-avm-wasm-cmake/0001-build-wasm-optional-AVM_WASM-and-separate-the-AVM-mod.patch",
           "sha256": "c21f25531872db40930e9369a60ccaafc7d0db073e1bb0c8efda66a3b9ac01db"
         },
         {
-          "source": "codetracer-pm",
+          "source": "codetracer-specs",
           "path": "upstream-bugs/aztec-execution-observer-hook/0001-feat-vm2-per-instruction-observation-hook-for-the-fas.patch",
           "sha256": "01f441b79e8721f7513e0d2bc3307a8a65c3e65050a61bc1d47de57258d8154d"
         },

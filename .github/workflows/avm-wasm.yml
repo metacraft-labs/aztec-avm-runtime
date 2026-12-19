@@ -1587,6 +1587,13 @@ jobs:
 
   node-host:
     name: the Node host — avm.wasm from TypeScript, and the trap/revert distinction
+    # A self-hosted runner runs only this repository's own code: a pull request from a fork never
+    # reaches it. And this job publishes the module and clones two private repositories with the
+    # App token, which is minted only for a push or a dispatch, so it runs only for those: on a
+    # pull request or the weekly schedule there is no token to clone with.
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, x86-64-v3, gpu]
     # M17. It builds what M12's job builds — the same nine-patch tree, the same two build
     # directories — because the host has to be driven against a real module and compared against a
@@ -1610,6 +1617,9 @@ jobs:
     # is GitHub's to report, not this comment's: `verify_upstream_world_state_reference_gate_green`
     # (verify-m8) compares this file's claim with the run history and fails when the two disagree.
     timeout-minutes: 180
+    # The job only reads the repository; the token GitHub mints for it gets nothing more.
+    permissions:
+      contents: read
     steps:
       # THE FIRST STEP IN THE JOB, ON PURPOSE — it prints even when the job dies at the CI token
       # or part-way through a build, which is exactly when the reading is wanted. See
@@ -1642,6 +1652,7 @@ jobs:
       # configuration; with it red, this step says so and refuses to blame the
       # configuration.
       - name: Assert the CI-token inputs are present
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         shell: bash
         env:
           APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
@@ -1666,6 +1677,7 @@ jobs:
 
       - name: Generate CI token
         id: app-token
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
@@ -1677,31 +1689,35 @@ jobs:
         with:
           path: aztec-avm-runtime
 
-      - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+      # BY COMMIT, NOT BY BRANCH: the published module's toolchain is the fork's flake, pinned in
+      # pins.json anchors.cpp_v6_publish.fork; m12_tree refuses any other commit and any local edit.
+      - name: Clone the aztec-packages fork at its pinned commit
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca
         with:
           repo: metacraft-labs/aztec-packages
-          ref: aztec-avm-runtime
+          ref: 68e3265edec08567f358c0cf1469af44dc782d05
           path: aztec-packages
           gh-token: ${{ steps.app-token.outputs.token }}
 
-      - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+      # BY COMMIT, NOT BY THE MOVING `latest`: pins.json anchors.cpp_v6_publish.patch_source, and every
+      # patch read from it is held to its pinned sha256 by m12_tree.
+      - name: Clone codetracer-specs (the prepared patch series) at its pinned commit
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca
         with:
           repo: metacraft-labs/codetracer-specs
-          ref: latest
+          ref: a7607eb1ddb88c73282fb05b1c7ed79f0a1102f9
           path: codetracer-specs
           gh-token: ${{ steps.app-token.outputs.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca
         with:
           env-flavor: nix
           gh-token: ${{ steps.app-token.outputs.token }}
           app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
           app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
-      - name: Assert the series base commit is present
+      - name: Assert the publish base is present and the fork is the pinned, clean commit
         working-directory: aztec-packages
         run: |
           set -euo pipefail
@@ -1709,7 +1725,13 @@ jobs:
           # `git show` at this commit; a shallow clone would make it fail for a reason that has
           # nothing to do with the reuse question.
           git fetch --unshallow 2>/dev/null || true
-          git rev-parse --verify 233d8e0993^{commit}
+          # The published tree's base is anchors.cpp_v6_publish (v6), not anchors.cpp (v5).
+          git rev-parse --verify 0219f11d8133970df3974fe5ae65e006bf8c193a^{commit}
+          test "$(git rev-parse HEAD)" = 68e3265edec08567f358c0cf1469af44dc782d05
+          test -z "$(git status --porcelain)"
+          # The two commits this job clones by are written out above because `uses:` inputs cannot
+          # read a file; they must equal pins.json's, or this job would pin something else silently.
+          dev-exec python3 -c 'import json,sys; a=json.load(open(sys.argv[1]))["anchors"]["cpp_v6_publish"]; assert a["fork"]["commit"]=="68e3265edec08567f358c0cf1469af44dc782d05", a["fork"]["commit"]; assert a["patch_source"]["commit"]=="a7607eb1ddb88c73282fb05b1c7ed79f0a1102f9", a["patch_source"]["commit"]; assert a["commit"]=="0219f11d8133970df3974fe5ae65e006bf8c193a", a["commit"]' "${{ github.workspace }}/aztec-avm-runtime/pins.json"
 
       - name: Assert M17's own inputs are present
         run: |
@@ -1835,7 +1857,6 @@ jobs:
       # the work directory, so the red distinguishes "the build never ran" from "the build ran and
       # produced nothing" from "it landed somewhere else".
       - name: Stage avm.wasm and its provenance for publication
-        if: always()
         shell: bash
         run: |
           set -uo pipefail
@@ -1984,7 +2005,6 @@ jobs:
       # `verify_devshell_provides_ci_commands` joins the set of commands the workflows hand to
       # `dev-exec` against that shell's PATH, so this spelling is covered by an existing check.
       - name: Assert the staged avm.wasm is a reactor that imports its memory and defines none
-        if: always()
         working-directory: aztec-avm-runtime
         shell: bash
         run: |
@@ -1993,10 +2013,9 @@ jobs:
           import { readFileSync } from "node:fs";
 
           const path = process.argv[2];
-          // `if: always()` means this step also runs when STAGING failed, and an unguarded
-          // readFileSync then prints a node ENOENT stack — a red about this script rather than
-          // about the artefact, and one that reads as if the check itself is broken. Say which
-          // it is.
+          // This step runs only after staging succeeded, but staging can still leave no module (a
+          // build that produced none), and an unguarded readFileSync then prints a node ENOENT
+          // stack — a red about this script rather than about the artefact. Say which it is.
           let bytes;
           try {
             bytes = readFileSync(path);
@@ -2129,10 +2148,10 @@ jobs:
 
       # `if-no-files-found: error` is the whole point: a publication step that silently uploads an
       # empty artifact is the same failure as having no publication step, which is the state this
-      # workflow has been in for all 131 of its runs. `if: always()` so that a job which fails
-      # AFTER the build still ships the module it built.
+      # workflow has been in for all 131 of its runs. It runs only when every earlier step
+      # succeeded: with `always()`, a failed build on a persistent runner could publish a module an
+      # earlier run left in the work directory.
       - name: Publish avm.wasm
-        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: avm-wasm
