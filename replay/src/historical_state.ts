@@ -60,8 +60,11 @@
 // at the END of block n. The state a transaction SAW is the state before its own block, so the read
 // is at `settlingBlock - 1`. Asking at the settling block would return the value the transaction
 // ITSELF wrote, and the replay would then "reproduce" its own inputs — green, and measuring nothing.
-// This is only sound for a transaction at index 0 of its block; `assertReplayableInBlock` refuses
-// the rest by name rather than answering them wrongly.
+// On its own this is sound only for a transaction at index 0 of its block. For index k > 0 (L6) the
+// reads go through an INTRA-BLOCK OVERLAY first — the published effects of transactions 0..k-1 of
+// the same block, `intra_block_prestate.ts` — and only what no predecessor touched is asked of the
+// node at the parent. A k > 0 replay with no verified block body is refused by name
+// (`IntraBlockPredecessorsUnavailable`) rather than answered from the parent alone.
 //
 // ────────────────────────────────────────────────────────────────────────────────────────────────
 // AND THE TWO THINGS A REPLAY MUST NOT SEED, WHICH ARE THE SHARP EDGES.
@@ -73,10 +76,11 @@
 //     seeded, from the PARENT, with their pre-images; the published values are the YARDSTICK and
 //     never an input. Feeding them in is how a comparison comes to compare a value with itself.
 
-import type { BlockNumber } from '@aztec-labs/foundation/branded-types';
+import { BlockNumber } from '@aztec-labs/foundation/branded-types';
 import { Fr } from '@aztec-labs/foundation/curves/bn254';
 import { MerkleTreeId } from '@aztec-labs/stdlib/trees';
 
+import type { PrestateView } from './intra_block_prestate.ts';
 import type { MembershipWitnessSource } from './membership_witness_source.ts';
 import type { ContractResolution } from './settled_transaction.ts';
 
@@ -125,34 +129,41 @@ export const ROUTE_DISPOSITIONS = Object.freeze({
 // ---------------------------------------------------------------------------------------------
 
 /**
- * The transaction is not the first in its block, so its pre-state is not the parent block's.
+ * The transaction is not the first in its block, and the BLOCK BODY its prestate is built from
+ * could not be obtained.
  *
- * A REFUSAL AND NOT A BEST EFFORT. For transaction k>0, the state seen is the parent block's state
- * plus the effects of transactions 0..k-1, and no node method serves that intermediate view — it
- * exists only inside the sequencer. Replaying it against the parent block's state would silently
- * use stale values for every slot an earlier transaction in the same block touched, and the failure
- * mode is a confident wrong trace rather than an error.
+ * NARROWED BY L6, NOT RETIRED. For transaction k>0 the state seen is the parent block's state plus
+ * the effects of transactions 0..k-1. No node method serves that view, but the block body does
+ * determine it, and `intra_block_prestate.ts` builds it as an overlay. What remains refused is a
+ * k>0 replay for which no verified body was supplied — `getBlock(n, { includeTransactions: true })`
+ * or the parent's `getBlockData(n-1)` answered nothing, or the caller had none to give. Replaying
+ * against the parent block alone would read a stale value for every slot an earlier transaction in
+ * the block touched, with nothing failing: a confident wrong trace rather than an error.
  */
 export class IntraBlockPredecessorsUnavailable extends Error {
   readonly kind = 'replay-intra-block-predecessors-unavailable' as const;
   readonly txHash: string;
   readonly l2BlockNumber: number;
   readonly txIndexInBlock: number;
+  /** Why no body was available, when the caller knows. */
+  readonly reason: string;
 
-  constructor(txHash: string, l2BlockNumber: number, txIndexInBlock: number) {
+  constructor(txHash: string, l2BlockNumber: number, txIndexInBlock: number,
+              reason = 'no verified block body was supplied to the replay') {
     super(
       `transaction ${txHash} is at index ${txIndexInBlock} of block ${l2BlockNumber}, and the state `
         + `it saw is block ${l2BlockNumber - 1}'s state PLUS the effects of the ${txIndexInBlock} `
-        + `transaction(s) before it in the same block. No node method serves that intermediate view; `
-        + `it exists only inside the sequencer that built the block. REFUSING rather than replaying `
-        + `against block ${l2BlockNumber - 1}: every slot an earlier transaction in this block `
-        + `touched would be read at a stale value, nothing would fail, and the trace would be `
-        + `confidently wrong — which is the class of defect this campaign exists to prevent.`,
+        + `transaction(s) before it in the same block. That view is built from the block body, and `
+        + `the body is not available: ${reason}. REFUSING rather than replaying against block `
+        + `${l2BlockNumber - 1} alone: every slot an earlier transaction in this block touched would `
+        + `be read at a stale value, nothing would fail, and the trace would be confidently wrong — `
+        + `which is the class of defect this campaign exists to prevent.`,
     );
     this.name = 'IntraBlockPredecessorsUnavailable';
     this.txHash = txHash;
     this.l2BlockNumber = l2BlockNumber;
     this.txIndexInBlock = txIndexInBlock;
+    this.reason = reason;
   }
 }
 
@@ -255,6 +266,92 @@ export class HydrationDidNotConverge extends Error {
   }
 }
 
+/**
+ * The intra-block overlay failed a consistency check. Refused by name, BEFORE any replay outcome.
+ *
+ * L6's checks (`intra_block_prestate.ts`): the per-block boundary checks C2 — the body's last write
+ * per slot against the node at N, the block's nullifiers present at N and absent at N-1, the leaf
+ * count deltas between the headers at N-1 and N, and each note hash at its padded index — and the
+ * two per-subject checks, that the body's transaction at index k is the one being replayed and that
+ * the overlay holds none of its own effects. Aztec publishes no intermediate root, so these are
+ * the only way a wrong, short or reordered body can be told from a right one; an overlay that fails
+ * one would seed values the transaction never saw.
+ *
+ * `failures` carries EVERY failed check, not the first, so one refusal says everything that is
+ * wrong; `check` is the first, for a caller that maps a refusal to one member.
+ */
+export class IntraBlockOverlayInconsistent extends Error {
+  readonly kind = 'replay-intra-block-overlay-inconsistent' as const;
+  readonly l2BlockNumber: number;
+  /** The subject's index, or `undefined` when a block-level check failed before any subject. */
+  readonly txIndexInBlock: number | undefined;
+  readonly check: string;
+  readonly failures: readonly { readonly check: string; readonly detail: string }[];
+
+  constructor(l2BlockNumber: number, txIndexInBlock: number | undefined,
+              failures: readonly { readonly check: string; readonly detail: string }[]) {
+    const checks = [...new Set(failures.map((f) => f.check))];
+    super(
+      `the intra-block overlay of block ${l2BlockNumber}`
+        + `${txIndexInBlock === undefined ? '' : ` for the transaction at index ${txIndexInBlock}`} `
+        + `failed ${failures.length} consistency check(s) (${checks.join(', ')}): `
+        + `${failures.slice(0, 3).map((f) => `${f.check}: ${f.detail}`).join('; ')}`
+        + `${failures.length > 3 ? `; and ${failures.length - 3} more` : ''}. The overlay is the `
+        + `published effects of the transactions before the subject, and a body that does not agree `
+        + `with the node at the block's two boundaries would seed values the transaction never saw. `
+        + `REFUSING before any replay is reported.`,
+    );
+    this.name = 'IntraBlockOverlayInconsistent';
+    this.l2BlockNumber = l2BlockNumber;
+    this.txIndexInBlock = txIndexInBlock;
+    this.check = failures[0]?.check ?? '(none)';
+    this.failures = failures.map((f) => ({ check: f.check, detail: f.detail }));
+  }
+}
+
+/**
+ * The execution READ THE NOTE-HASH TREE at an index route 3 cannot place. Refused by name.
+ *
+ * `UNANSWERABLE_TREES[NOTE_HASH_TREE]` has always promised this refusal, and until L6 nothing kept
+ * the promise: `NOTEHASHEXISTS` reads arrive in `getLeafValueHints`, the loop read only the indexed
+ * trees' hints, and the converged-run guard looked at the L1->L2 tree alone. The resident note-hash
+ * tree is empty, so the read answered "absent" whatever the chain held, and the replay was
+ * reported. That held for index 0 as much as for k > 0.
+ *
+ * A read the INTRA-BLOCK OVERLAY places (a predecessor's note hash at its padded index) is seeded
+ * at that index when the AVM host can place a note-hash leaf, and is not refused. `placeable` names
+ * the indexes the overlay could place but the host could not, so a reader can tell "the chain's
+ * state is unknown here" from "the state is known and this host has no way to seed it".
+ */
+export class NoteHashReadUnanswerable extends Error {
+  readonly kind = 'replay-note-hash-read-unanswerable' as const;
+  readonly txHash: string;
+  readonly l2BlockNumber: number;
+  /** Every note-hash leaf index the AVM read and the seed does not hold, ascending, no repeats. */
+  readonly indexes: readonly number[];
+  /** The subset the overlay knows the value of, unseeded only because the host cannot place it. */
+  readonly placeable: readonly number[];
+
+  constructor(txHash: string, l2BlockNumber: number, indexes: readonly number[], placeable: readonly number[] = []) {
+    super(
+      `transaction ${txHash} (block ${l2BlockNumber}) read the note-hash tree at leaf index `
+        + `${indexes.join(', ')} (NOTEHASHEXISTS). The tree is append-only, a leaf at index i needs `
+        + `the i leaves before it, and no permitted node method serves a note hash by index; `
+        + (placeable.length === 0
+          ? 'no transaction before this one in its block placed a note hash there. '
+          : `index ${placeable.join(', ')} holds a note hash an earlier transaction in this block `
+            + `emitted, but this AVM host cannot place a note-hash leaf. `)
+        + `The resident tree is empty there, so the read would answer "absent" whatever the chain `
+        + `held. REFUSING rather than reporting that replay.`,
+    );
+    this.name = 'NoteHashReadUnanswerable';
+    this.txHash = txHash;
+    this.l2BlockNumber = l2BlockNumber;
+    this.indexes = [...indexes];
+    this.placeable = [...placeable];
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The queries, and what a round did with them
 // ---------------------------------------------------------------------------------------------
@@ -288,7 +385,9 @@ export const UNANSWERABLE_TREES: Readonly<Record<number, string>> = Object.freez
   [MerkleTreeId.NOTE_HASH_TREE]:
     'append-only: a leaf at index i cannot be placed without the i leaves before it, and no node '
     + 'method serves them in bulk. A transaction that reads a note hash is out of scope for this '
-    + 'route and is refused by name rather than replayed against an absent leaf.',
+    + 'route and is refused by name rather than replayed against an absent leaf: the AVM reports '
+    + 'NOTEHASHEXISTS reads in `getLeafValueHints`, and a converged run that made one the '
+    + 'intra-block overlay cannot place is refused as `NoteHashReadUnanswerable`.',
   [MerkleTreeId.L1_TO_L2_MESSAGE_TREE]:
     'append-only, for the same reason as the note hash tree. L1TOL2MSGEXISTS is a real opcode, so '
     + 'this is a real limit and not a theoretical one. The AVM reports these reads in '
@@ -309,10 +408,17 @@ export const SEED_SKIP_REASONS = [
 ] as const;
 export type SeedSkipReason = (typeof SEED_SKIP_REASONS)[number];
 
-/** One value seeded into the resident tree, and where it came from. */
+/**
+ * One value seeded into the resident tree, and where it came from.
+ *
+ * `fromTxIndex` is present when the value came from the INTRA-BLOCK OVERLAY: transaction
+ * `fromTxIndex` of the settling block wrote it, and `fromBlock` is then the settling block rather
+ * than its parent. Absent means the node answered it at `fromBlock`.
+ */
 export type SeededLeaf =
-  | { readonly tree: 'nullifier'; readonly nullifier: Fr; readonly fromBlock: BlockNumber }
-  | { readonly tree: 'public-data'; readonly slot: Fr; readonly value: Fr; readonly fromBlock: BlockNumber };
+  | { readonly tree: 'nullifier'; readonly nullifier: Fr; readonly fromBlock: BlockNumber; readonly fromTxIndex?: number }
+  | { readonly tree: 'public-data'; readonly slot: Fr; readonly value: Fr; readonly fromBlock: BlockNumber; readonly fromTxIndex?: number }
+  | { readonly tree: 'note-hash'; readonly index: number; readonly noteHash: Fr; readonly fromBlock: BlockNumber; readonly fromTxIndex: number };
 
 /** One value the AVM asked about and this module did not seed, with the reason it did not. */
 export type SkippedQuery = {
@@ -347,13 +453,20 @@ export type ResidentSeed = {
    * out of its OWN public storage, and nothing in the declared set names that callee.
    */
   readonly contracts: Map<string, ContractResolution>;
+  /**
+   * NOTE HASHES PLACED AT AN ABSOLUTE LEAF INDEX, keyed by that index. Only the intra-block overlay
+   * can supply one (a predecessor's note hash at its padded index), and only a host that can place
+   * a note-hash leaf takes it — see `ReplayAvmInstance.placeNoteHash`.
+   */
+  readonly noteHashes: Map<number, Fr>;
   readonly seeded: SeededLeaf[];
   readonly skipped: SkippedQuery[];
 };
 
 export function emptySeed(): ResidentSeed {
   return {
-    nullifiers: new Map(), publicData: new Map(), contracts: new Map(), seeded: [], skipped: [],
+    nullifiers: new Map(), publicData: new Map(), contracts: new Map(), noteHashes: new Map(),
+    seeded: [], skipped: [],
   };
 }
 
@@ -427,7 +540,16 @@ export async function answerQueries(
   queries: readonly WorldStateQuery[],
   seed: ResidentSeed,
   excluded: { readonly nullifiers: ReadonlySet<string>; readonly slots: ReadonlySet<string> },
+  /**
+   * L6: the intra-block overlay, consulted BEFORE the node. Omitted for a transaction at index 0
+   * without a body, and for control N1 (`overlay: 'off'`). The exclusions above are applied first,
+   * so the transaction's own emissions never reach it.
+   */
+  overlay?: PrestateView,
 ): Promise<{ added: number; seeded: SeededLeaf[]; skipped: SkippedQuery[] }> {
+  // The block an overlay value belongs to: the settling block, whose transaction `fromTxIndex`
+  // wrote it. The node's answers keep `parentBlock`.
+  const settlingBlock = BlockNumber(Number(parentBlock) + 1);
   const seeded: SeededLeaf[] = [];
   const skipped: SkippedQuery[] = [];
   let added = 0;
@@ -453,6 +575,25 @@ export async function answerQueries(
         continue;
       }
       if (seed.nullifiers.has(value)) { continue; }
+      const fromOverlay = overlay?.nullifierExists(value);
+      if (fromOverlay?.from === 'overlay') {
+        seed.nullifiers.set(value, valueAsFr(value));
+        const leaf: SeededLeaf = { tree: 'nullifier', nullifier: valueAsFr(value), fromBlock: settlingBlock,
+          fromTxIndex: fromOverlay.fromTxIndex };
+        seed.seeded.push(leaf);
+        seeded.push(leaf);
+        added += 1;
+        continue;
+      }
+      if (fromOverlay?.from === 'later-in-block') {
+        // Emitted by a SUCCESSOR in this block (the subject's own are excluded above). Absent when
+        // the subject ran; the node at the parent would say the same, which C2 checks per block.
+        seed.nullifiers.set(value, null);
+        skipped.push({ treeId: query.treeId, value, reason: 'absent-on-chain-at-parent',
+          detail: `transaction ${fromOverlay.emittedByTxIndex} of block ${settlingBlock}, a successor, `
+            + `emitted it, so it was absent when this transaction ran.` });
+        continue;
+      }
       const witness = await source.getNullifierMembershipWitness(parentBlock, valueAsFr(value));
       if (witness === undefined || witness === null) {
         seed.nullifiers.set(value, null);
@@ -477,6 +618,19 @@ export async function answerQueries(
       continue;
     }
     if (seed.publicData.has(value)) { continue; }
+    const fromOverlay = overlay?.readPublicData(value);
+    if (fromOverlay?.from === 'overlay') {
+      // A PREDECESSOR IN THIS BLOCK WROTE IT, so the parent's value is stale. Seeded with the last
+      // value written before the subject — including a zero, which is a real leaf on chain.
+      const entry = { slot: valueAsFr(value), value: valueAsFr(fromOverlay.value) };
+      seed.publicData.set(value, entry);
+      const leaf: SeededLeaf = { tree: 'public-data', slot: entry.slot, value: entry.value,
+        fromBlock: settlingBlock, fromTxIndex: fromOverlay.fromTxIndex };
+      seed.seeded.push(leaf);
+      seeded.push(leaf);
+      added += 1;
+      continue;
+    }
     const witness = await source.getPublicDataWitness(parentBlock, valueAsFr(value));
     // UPSTREAM'S TYPES, NOT JSON. Through the client the response has been through upstream's own
     // zod, so `leafPreimage.leaf.slot` is an `Fr` and not a hex string — which is the whole point of
