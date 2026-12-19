@@ -18,7 +18,11 @@
 //   3. an address-shaped value with no deployment nullifier at the parent is not registered;
 //   4. a contract deployed IN the settling block (resolvable, but absent at the parent) is not
 //      prefetched and its nullifier is not seeded;
-//   5. each candidate's deployment record is asked for at most once over the whole run.
+//   5. each candidate's deployment record is asked for at most once over the whole run;
+//   6. SAFETY: a deployed contract that is prefetched but never called leaves the outcome exactly as
+//      it is without it (and it WAS prefetched, so the arm is not vacuous);
+//   7. SAFETY: a candidate whose deployment nullifier exists but whose returned instance is another
+//      address's is not admitted.
 import assert from 'node:assert/strict';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -52,14 +56,16 @@ const CALLEES = [
 ];
 const JUNK = `0x${'0123456789abcdef'.repeat(4)}`;                        // address-shaped, never deployed
 const LATE = '0x1f3cfd7d8b0d4d1e3fd0a5e0c1d4a2b6e9f8a7c6b5d4e3f2a1b0c9d8e7f6a5b4'.slice(0, 66);   // deployed in the settling block
+const EXTRA = '0x0bcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789';   // deployed, never called
+const MISMATCH = '0x0aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';  // deployed, but the node answers with another instance
 const BLOCK = 89256;
 const PARENT = BLOCK - 1;
 const NULLIFIER_TREE = 0;
 
 // Vacuity guards: both decoys must be candidates the prefetch actually considers.
-assert.ok([JUNK, LATE].every((a) => /^0x[0-9a-f]{64}$/.test(a)), 'a decoy is not address-shaped, so arms 3-4 would test nothing');
+assert.ok([JUNK, LATE, EXTRA, MISMATCH].every((a) => /^0x[0-9a-f]{64}$/.test(a)), 'a decoy is not address-shaped, so arms 3-7 would test nothing');
 const nf = new Map();
-for (const a of [...CALLEES, JUNK, LATE]) nf.set(a, (await deploymentNullifier(a)).toString().toLowerCase());
+for (const a of [...CALLEES, JUNK, LATE, EXTRA, MISMATCH]) nf.set(a, (await deploymentNullifier(a)).toString().toLowerCase());
 
 const fr = (hex) => ({ toString: () => hex });
 const root0 = { root: { toString: () => '0x01' } };
@@ -85,7 +91,7 @@ const source = {
     const key = value.toString().toLowerCase();
     witnessAsks.set(key, (witnessAsks.get(key) ?? 0) + 1);
     assert.equal(Number(block), PARENT, 'a membership witness was asked at a block other than the parent');
-    return CALLEES.some((a) => nf.get(a) === key) ? { index: 0n } : undefined;
+    return [...CALLEES, EXTRA, MISMATCH].some((a) => nf.get(a) === key) ? { index: 0n } : undefined;
   },
 };
 const klass = { id: fr('0x07'), artifactHash: fr('0x08'), privateFunctionsRoot: fr('0x09'), packedBytecode: Buffer.from([1, 2, 3, 4]) };
@@ -93,8 +99,9 @@ const discovery = {
   url: 'fake://node',
   getContract: async (address) => {
     const a = address.toString().toLowerCase();
-    if (!CALLEES.includes(a) && a !== LATE) return undefined;
-    return { address: a, salt: fr('0x0'), deployer: fr('0x0'), currentContractClassId: klass.id,
+    if (!CALLEES.includes(a) && a !== LATE && a !== EXTRA && a !== MISMATCH) return undefined;
+    // MISMATCH: the node answers with SOME OTHER contract's instance.
+    return { address: a === MISMATCH ? CALLEES[0] : a, salt: fr('0x0'), deployer: fr('0x0'), currentContractClassId: klass.id,
       originalContractClassId: klass.id, initializationHash: fr('0x0'), immutablesHash: fr('0x0'), publicKeys: {} };
   },
   getContractClass: async () => klass,
@@ -141,7 +148,7 @@ const arm = async (name, body) => {
   catch (err) { failed += 1; console.log(`FAIL ${name}\n     ${String(err?.message ?? err).split('\n')[0]}`); }
 };
 
-await arm('1. with the prefetch, all 20 callees are registered in round 1 and the run converges in 2 rounds', async () => {
+await arm('1. round 1 registers the undeclared callees the AVM has not reached yet (fails without the prefetch), and the run converges in 2 rounds', async () => {
   const { outcome, seen } = await run(CALLEES, CALLEES);
   assert.equal(outcome.rounds.length, 2, `took ${outcome.rounds.length} rounds`);
   // Round 1 registers every callee: the one the AVM asked about through discovery, the rest prefetched.
@@ -178,6 +185,23 @@ await arm('5. each candidate is asked about at most once over the whole run', as
   }
   assert.equal(witnessAsks.get(nf.get(JUNK)), 1, 'the junk candidate was asked again in a later round');
   assert.equal(witnessAsks.get(nf.get(LATE)), 1, 'the late candidate was asked again in a later round');
+});
+
+await arm('6. SAFETY: a prefetched contract the transaction never calls leaves the outcome unchanged', async () => {
+  const plain = await run(CALLEES, CALLEES);
+  const extra = await run([...CALLEES, EXTRA], CALLEES);
+  const pre = extra.seen.flatMap((r) => r.prefetchedContracts ?? []).map((a) => a.toLowerCase());
+  assert.ok(pre.includes(EXTRA), 'the never-called contract was not prefetched: the arm would test nothing');
+  const view = (o) => JSON.stringify({ revertCode: o.revertCode, rounds: o.rounds.length,
+    instructions: o.instructionsExecuted, result: o.result, steps: o.steps, verdict: o.verdict },
+    (_, v) => (typeof v === 'bigint' ? v.toString() : v));
+  assert.equal(view(extra.outcome), view(plain.outcome));
+});
+
+await arm('7. SAFETY: a deployed address whose returned instance is another contract is not admitted', async () => {
+  const { seen } = await run([...CALLEES, MISMATCH], CALLEES);
+  const all = seen.flatMap((r) => [...(r.prefetchedContracts ?? []), ...(r.discoveredContracts ?? [])]).map((a) => a.toLowerCase());
+  assert.ok(!all.includes(MISMATCH), 'an instance that is not the candidate\'s own was registered under its address');
 });
 
 console.log(failed === 0 ? 'test_callee_prefetch_cuts_rounds: all arms pass'

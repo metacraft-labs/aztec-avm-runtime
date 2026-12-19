@@ -1073,6 +1073,11 @@ async function prefetchCandidateContracts(
     const key = resolution.address.toLowerCase();
     const d = deployed.find((x) => x.address === key);
     if (d === undefined) continue;
+    // THE RECORD MUST BE THIS ADDRESS'S. The nullifier proved the address was deployed; this proves
+    // the instance the node handed back is the one at that address. A node answering with another
+    // contract's instance would otherwise register code the transaction never ran under that name.
+    const instanceAddress = resolution.instance?.address?.toString().toLowerCase();
+    if (instanceAddress !== key) continue;
     seed.contracts.set(key, resolution);
     if (!seed.nullifiers.has(d.key)) {
       seed.nullifiers.set(d.key, d.nullifier);
