@@ -82,21 +82,37 @@
 // `file_map` is in it.** So the three checks above prove the BYTECODE is the deployed code and
 // prove the artifact is the registered one — and the SOURCE TEXT rides along uncommitted.
 //
-// The consequence is bounded rather than unbounded, and the bound is worth stating because it is
-// what makes rung 1 defensible at all: a `brillig_locations` map is keyed by AVM byte offset into
-// bytecode this module has just proved byte-equal to the chain's, so a map that pointed anywhere
-// else is DETECTABLE — `rungFor` refuses a map whose highest key reaches past the bytecode, and
-// `ContractSourceMap.positionFor` answers `null` rather than rounding. What is NOT detectable is a
-// `file_map` whose text is wrong for a mapping that is otherwise in range.
+// An artifact that passes all three checks therefore proves its bytecode and NOTHING about its debug
+// information: the genuine bytecode can be paired with any `debug_symbols` and any source text,
+// and all three checks still pass. A `brillig_locations` map keyed past the end of the bytecode is
+// still caught (`rungFor` refuses it), but a shifted span or a different `file_map` text is not.
 //
-// **SO THE RECORDING STATES WHICH CASE IT IS, AND {@link SOURCE_CORROBORATION} IS THAT STATEMENT.**
-// Two independent DISTRIBUTORS agreeing on the (debug_symbols, file_map) digest is
-// `corroborated`; one distributor is `single-distributor`, however many of its releases agree.
-// Rung 1 is permitted in both, because refusing it in the second would discard a verified mapping
-// over verified bytecode and leave the product with a capability that resolves nothing — but the
-// container SAYS which, in `ct.source-provenance`, and `requireCorroboration` exists so the strict
-// policy is executable code rather than a paragraph. **The dishonest option — claiming source level
-// and not saying where the text came from — is the one that is not available.**
+// **SO EVERY RESOLVED ARTIFACT CARRIES A `binding`, AND ONLY A BOUND ONE IS SHOWN AT SOURCE LEVEL.**
+// ({@link ARTIFACT_BINDINGS}.) What this module checks, and what follows from it:
+//
+//   * **Each candidate carries a source TYPE** ({@link ARTIFACT_SOURCE_TYPES}), set by the provider
+//     that produced it: `pinned-package` for a package release this repository's lockfile pins by
+//     integrity hash (`replay/tools/artifact_sources.mjs` `lockfilePinOf`), `explorer` for a block
+//     explorer's artifact endpoint, `other` for anything else. A missing or unknown type is `other`.
+//   * **Conflicts refuse.** When two candidates both pass the three checks and their debug digests
+//     differ, the class is `unbound` with the refusal `debug-conflict`. The provider order never
+//     decides which debug information is shown, and the artifact reported is chosen by a rule that
+//     does not depend on that order either.
+//   * **`pinned-package`** when every verified candidate carries the same debug digest and at least
+//     one of them came from a pinned package: the debug information shown is then byte-identical to
+//     that package's own, at the version the lockfile pins. It is the package's debug information,
+//     not a rebuild of ours.
+//   * **`unbound`** otherwise, for example an explorer's artifact alone. The bytecode is still
+//     proved, so the class keeps its bytecode-level view, but its `debug_symbols` and `file_map`
+//     are REMOVED from the resolution before `resolveContractArtifact` returns
+//     ({@link BytecodeLevelArtifact}): no consumer can read them, no source map is built over them
+//     and no source bundle is written for the class ({@link sourceLevelResolutions},
+//     {@link sourceBundlesFor}). `buildSettledRecording` also refuses a source that is not bound.
+//   * **`rebuilt`** is reserved for a rebuild of the contract that reproduces the class. This
+//     resolver has no rebuild and never produces it.
+//   * **Corroboration counts source TYPES, not names** ({@link SOURCE_CORROBORATION}): a pinned
+//     package and an explorer agreeing is `corroborated`; one artifact served under two names of
+//     the same type counts once. `requireCorroboration` uses the same count.
 
 import type { ContractClassPublic } from '@aztec-labs/stdlib/contract';
 
@@ -130,17 +146,94 @@ export type VerificationFault = (typeof VERIFICATION_FAULTS)[number];
 /**
  * How well the SOURCE TEXT — the half `artifactHash` does not commit to — is attested.
  *
- * `corroborated` needs two independent DISTRIBUTORS, not two releases: `@aztec/protocol-contracts`
- * at `5.2.0` and at `5.3.0-nightly.20260819` agree byte-for-byte on the digest, and they are one
- * registry's account of itself.
+ * `corroborated` needs two different SOURCE TYPES ({@link ARTIFACT_SOURCE_TYPES}) agreeing on the
+ * debug digest, not two names and not two releases: `@aztec/protocol-contracts` at `5.2.0` and at
+ * `5.3.0-nightly.20260819` agree byte-for-byte on the digest, and they are one registry's account
+ * of itself; one artifact served under two explorer names is one explorer's account.
+ * `single-distributor` is every other case, including a `debug-conflict`.
  */
 export const SOURCE_CORROBORATION = ['corroborated', 'single-distributor'] as const;
 export type SourceCorroboration = (typeof SOURCE_CORROBORATION)[number];
 
+/**
+ * Where a candidate came from, as a closed set. Set by the provider; see the module header.
+ *
+ *   `pinned-package`  a package release this repository's lockfile pins by integrity hash
+ *   `explorer`        a block explorer's artifact endpoint
+ *   `other`           anything else, including a package release with no lockfile pin
+ */
+export const ARTIFACT_SOURCE_TYPES = ['pinned-package', 'explorer', 'other'] as const;
+export type ArtifactSourceType = (typeof ARTIFACT_SOURCE_TYPES)[number];
+
+/**
+ * What a resolved artifact's debug information (`debug_symbols`, `file_map`) is bound to.
+ *
+ *   `rebuilt`         a rebuild of the contract reproduced the class; never produced here
+ *   `pinned-package`  byte-identical to a pinned package's own debug information
+ *   `unbound`         anything else; the class is shown at the bytecode level only
+ */
+export const ARTIFACT_BINDINGS = ['rebuilt', 'pinned-package', 'unbound'] as const;
+export type ArtifactBinding = (typeof ARTIFACT_BINDINGS)[number];
+
+/** The bindings under which debug information is shown at source level. */
+export const SOURCE_LEVEL_BINDINGS: readonly ArtifactBinding[] = ['rebuilt', 'pinned-package'];
+
+/** Why a class whose bytecode was proved is still `unbound`, when a reason other than origin applies. */
+export const BINDING_REFUSALS = ['debug-conflict'] as const;
+export type BindingRefusal = (typeof BINDING_REFUSALS)[number];
+
+/**
+ * A provider's source type, with anything missing or unrecognised read as `other`, and a
+ * `pinned-package` claim with no complete {@link ArtifactPin} read as `other` too.
+ */
+export function sourceTypeOf(
+  candidate: { readonly sourceType?: unknown; readonly pin?: unknown },
+): ArtifactSourceType {
+  const t = candidate.sourceType;
+  if (!(ARTIFACT_SOURCE_TYPES as readonly unknown[]).includes(t)) return 'other';
+  // A `pinned-package` claim without the pin it rests on is not one.
+  if (t === 'pinned-package' && !isArtifactPin(candidate.pin)) return 'other';
+  return t as ArtifactSourceType;
+}
+
+/**
+ * The lockfile pin a `pinned-package` candidate came from: the package name, the exact version and
+ * the sha512 `integrity` this repository's lockfile records for it
+ * (`replay/tools/artifact_sources.mjs` `lockfilePinOf`).
+ *
+ * THIS, AND NOT THE ORIGIN STRING, IS WHAT A PINNED RELEASE IS TOLD APART BY. A pinned and an
+ * unpinned release with the same `package.json` fields produce the same origin string.
+ */
+export interface ArtifactPin {
+  readonly name: string;
+  readonly version: string;
+  readonly integrity: string;
+}
+
+/**
+ * Whether a value is a complete {@link ArtifactPin} with a full sha512 integrity: `sha512-` and the
+ * 88-character base64 of a 64-byte digest, the form npm writes into `package-lock.json`
+ * (https://w3c.github.io/webappsec-subresource-integrity/#integrity-metadata-description).
+ */
+export function isArtifactPin(value: unknown): value is ArtifactPin {
+  if (value === null || typeof value !== 'object') return false;
+  const p = value as Record<string, unknown>;
+  return typeof p.name === 'string' && p.name.length > 0
+    && typeof p.version === 'string' && p.version.length > 0
+    && typeof p.integrity === 'string' && /^sha512-[A-Za-z0-9+/]{86}==$/.test(p.integrity);
+}
+
 /** One artifact, from one place, before anything has been checked about it. */
 export interface ArtifactCandidate {
-  /** The distributor, for corroboration counting: `npm`, `aztecscan`, … */
+  /** The distributor's name, for the record: `npm`, `aztecscan`, … */
   readonly distributor: string;
+  /**
+   * Where it came from, which is what binding and corroboration are decided on. `pinned-package`
+   * counts only with a {@link pin}; without one the candidate is treated as `other`.
+   */
+  readonly sourceType: ArtifactSourceType;
+  /** The lockfile pin, for a `pinned-package` candidate. */
+  readonly pin?: ArtifactPin;
   /** The exact provenance, for the record: `npm:@aztec/protocol-contracts@5.3.0-nightly.20260819`. */
   readonly origin: string;
   /** The parsed JSON, in whichever shape it arrived. */
@@ -158,6 +251,10 @@ export interface RejectedCandidate {
 /** A candidate that passed all three checks. */
 export interface VerifiedArtifact {
   readonly distributor: string;
+  readonly sourceType: ArtifactSourceType;
+  /** The lockfile pin when `sourceType` is `pinned-package`, otherwise `null`. */
+  readonly pin: ArtifactPin | null;
+  /** For people: the same for a pinned and an unpinned release. Never decides the binding. */
   readonly origin: string;
   readonly shape: ArtifactKeyShape;
   /** `computeArtifactHash` over the candidate — equal to the class's, or this object would not exist. */
@@ -173,29 +270,70 @@ export interface VerifiedArtifact {
   /**
    * A digest over exactly the two things `artifactHash` does NOT commit to.
    *
-   * This is the number corroboration is counted on, and it is deliberately NOT `artifactHash`:
-   * two artifacts with different `artifactHash`es can carry identical debug info, and two with the
-   * same `artifactHash` cannot carry different debug info without one of them being a forgery this
-   * module would not have accepted anyway.
+   * This is the number corroboration and conflicts are decided on, and it is deliberately NOT
+   * `artifactHash`: two artifacts with different `artifactHash`es can carry identical debug info,
+   * and two with the same `artifactHash` CAN carry different debug info, because `artifactHash`
+   * does not cover it. The second case is the one `debug-conflict` refuses.
    */
   readonly debugDigest: string;
 }
 
+/**
+ * A verified artifact with its debug information removed: what an `unbound` resolution carries.
+ *
+ * The bytecode, the artifact hash, the class id and the debug digest stay, because they are what
+ * was proved (the digest is how a conflict is reported). `debugInfo` and `files` are not present
+ * at all, so no consumer can read the debug symbols, the source texts or the function locations of
+ * a class whose debug information is not bound.
+ */
+export type BytecodeLevelArtifact = Omit<VerifiedArtifact, 'debugInfo' | 'files'>;
+
+/** The fields every resolved resolution carries, whatever its binding. */
+interface ResolvedFields {
+  readonly resolved: true;
+  readonly address: string;
+  readonly contractClassId: string;
+  readonly corroboration: SourceCorroboration;
+  /** Distinct distributor names whose verified artifacts share {@link VerifiedArtifact.debugDigest}. */
+  readonly agreeingDistributors: readonly string[];
+  /** Distinct source types whose verified artifacts share that digest; corroboration counts these. */
+  readonly agreeingSourceTypes: readonly ArtifactSourceType[];
+  readonly rejected: readonly RejectedCandidate[];
+  readonly reason: string;
+}
+
+/** A resolution whose debug information is bound, and is therefore carried and shown at source level. */
+export interface SourceLevelResolution extends ResolvedFields {
+  readonly artifact: VerifiedArtifact;
+  /** Every verified candidate, in the order the providers answered. */
+  readonly agreeing: readonly VerifiedArtifact[];
+  readonly binding: Exclude<ArtifactBinding, 'unbound'>;
+  readonly bindingRefusal: null;
+  /** For `pinned-package`, the lockfile pin the shown debug information is byte-identical to. */
+  readonly pin: ArtifactPin | null;
+}
+
+/**
+ * A resolution whose bytecode was proved and whose debug information is not bound.
+ *
+ * Its artifacts carry no debug information ({@link BytecodeLevelArtifact}): it is removed when
+ * {@link resolveContractArtifact} returns, so the class can only be shown at the bytecode level.
+ */
+export interface BytecodeLevelResolution extends ResolvedFields {
+  readonly artifact: BytecodeLevelArtifact;
+  /** Every verified candidate, in the order the providers answered, without debug information. */
+  readonly agreeing: readonly BytecodeLevelArtifact[];
+  readonly binding: 'unbound';
+  /** `debug-conflict` when verified candidates disagree on the debug digest, otherwise `null`. */
+  readonly bindingRefusal: BindingRefusal | null;
+  /** Always `null`: no pin binds this class's debug information. */
+  readonly pin: null;
+}
+
 /** A contract's artifact, resolved and proved, or not resolved and saying why. */
 export type ArtifactResolution =
-  | {
-      readonly resolved: true;
-      readonly address: string;
-      readonly contractClassId: string;
-      readonly artifact: VerifiedArtifact;
-      /** Every verified candidate, in the order the providers answered. */
-      readonly agreeing: readonly VerifiedArtifact[];
-      readonly corroboration: SourceCorroboration;
-      /** Distinct distributors whose verified artifacts share {@link VerifiedArtifact.debugDigest}. */
-      readonly agreeingDistributors: readonly string[];
-      readonly rejected: readonly RejectedCandidate[];
-      readonly reason: string;
-    }
+  | SourceLevelResolution
+  | BytecodeLevelResolution
   | {
       readonly resolved: false;
       readonly address: string;
@@ -406,8 +544,14 @@ export async function verifyCandidate(
     });
   }
 
+  const sourceType = sourceTypeOf(candidate);
+  const pin = sourceType === 'pinned-package' && isArtifactPin(candidate.pin)
+    ? { name: candidate.pin.name, version: candidate.pin.version, integrity: candidate.pin.integrity }
+    : null;
   return {
     distributor: candidate.distributor,
+    sourceType,
+    pin,
     origin: candidate.origin,
     shape,
     artifactHash,
@@ -422,17 +566,27 @@ export async function verifyCandidate(
 /**
  * The digest corroboration is counted on: exactly `debug_symbols` and `file_map`, and nothing else.
  *
- * The file entries are sorted by id and rendered as a triple so the digest is a function of the
- * CONTENT rather than of a JSON key order two producers need not share.
+ * `file_map` is all of each entry the resolver carries: the path, the source text AND the
+ * `function_locations`, which name the Noir frames a recording opens. Two candidates that differ
+ * only in function names therefore have different digests and refuse as `debug-conflict`.
+ *
+ * The file entries are sorted by id, and each file's function locations by `(start, name)`, and
+ * rendered as tuples, so the digest is a function of the CONTENT rather than of a JSON key order
+ * or a list order two producers need not share.
  */
 export function debugDigestOf(
   debugInfo: DebugInfoLike,
   files: ReadonlyMap<number, SourceFile>,
   crypto: Pick<ArtifactCrypto, 'sha256Hex'>,
 ): string {
+  const functionLocationsOf = (f: SourceFile): [number, string][] =>
+    (f.functionLocations ?? [])
+      .map((l): [number, string] => [l.start, l.name])
+      .sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
   const canonical = JSON.stringify({
     debugInfo,
-    files: [...files.entries()].sort((a, b) => a[0] - b[0]).map(([id, f]) => [id, f.path, f.source]),
+    files: [...files.entries()].sort((a, b) => a[0] - b[0])
+      .map(([id, f]) => [id, f.path, f.source, functionLocationsOf(f)]),
   });
   return crypto.sha256Hex(new TextEncoder().encode(canonical));
 }
@@ -443,14 +597,15 @@ export function debugDigestOf(
 
 export interface ResolveOptions {
   /**
-   * Refuse a resolution attested by only one distributor.
+   * Refuse a resolution whose debug digest is attested by only one source type.
    *
    * DEFAULT `false`, and the default is a decision rather than a convenience: as measured on
    * 2026-09-01 the only class any of this campaign's captured containers resolves — FeeJuice at
    * `0x…03`, class `0x1f85d8b9…` — is served by npm and by nothing else, so `true` would ship a
    * capability that resolves zero contracts. `false` resolves it AND makes the container say
-   * `corroboration=single-distributor` with the distributor named. The strict policy exists as
-   * code, is exercised by the arms run, and is one argument away for a caller who wants it.
+   * `corroboration=single-distributor` with the distributor named. Whether the debug information
+   * is SHOWN is decided by `binding`, not by this option: an `unbound` class resolves under either
+   * setting and stays at the bytecode level.
    */
   readonly requireCorroboration?: boolean;
 }
@@ -484,6 +639,7 @@ export async function resolveContractArtifact(
       // that another registry serves.
       candidates.push({
         distributor: 'provider-error',
+        sourceType: 'other',
         origin: `${(err as Error)?.name ?? 'Error'}: ${String((err as Error)?.message).slice(0, 160)}`,
         raw: null,
       });
@@ -514,15 +670,28 @@ export async function resolveContractArtifact(
     };
   }
 
-  // The winner is the first verified candidate; every verified candidate agrees on `artifactHash`
-  // by construction, so the choice cannot change the bytecode or the class id. It CAN change the
-  // debug map — see the digest below — which is why the chosen one is named in the reason.
-  const chosen = verified[0]!;
-  const agreeingDistributors = [
-    ...new Set(verified.filter(v => v.debugDigest === chosen.debugDigest).map(v => v.distributor)),
-  ].sort();
+  // THE BINDING, decided before anything is chosen, and from the whole set rather than its order.
+  //
+  // Every verified candidate agrees on `artifactHash` and the bytecode by construction, so which
+  // one is reported cannot change what the AVM runs. It CAN change the debug information, which is
+  // why disagreement refuses rather than picks: a class whose verified candidates carry more than
+  // one debug digest is `unbound` with `debug-conflict`, and the provider order plays no part.
+  const digests = new Set(verified.map(v => v.debugDigest));
+  const conflict = digests.size > 1;
+  // The reported artifact: a pinned-package candidate when there is one, then the lowest
+  // (debugDigest, origin). Neither depends on the order the providers answered in.
+  const chosen = [...verified].sort((a, b) =>
+    Number(b.sourceType === 'pinned-package') - Number(a.sourceType === 'pinned-package')
+    || a.debugDigest.localeCompare(b.debugDigest)
+    || a.origin.localeCompare(b.origin))[0]!;
+  const agreeing = conflict ? [] : verified;
+  const agreeingDistributors = [...new Set(agreeing.map(v => v.distributor))].sort();
+  const agreeingSourceTypes = [...new Set(agreeing.map(v => v.sourceType))].sort();
   const corroboration: SourceCorroboration =
-    agreeingDistributors.length >= 2 ? 'corroborated' : 'single-distributor';
+    agreeingSourceTypes.length >= 2 ? 'corroborated' : 'single-distributor';
+  const binding: ArtifactBinding =
+    !conflict && agreeingSourceTypes.includes('pinned-package') ? 'pinned-package' : 'unbound';
+  const bindingRefusal: BindingRefusal | null = conflict ? 'debug-conflict' : null;
 
   if (options.requireCorroboration === true && corroboration !== 'corroborated') {
     return {
@@ -533,34 +702,149 @@ export async function resolveContractArtifact(
       candidatesConsidered: candidates.length,
       reason:
         `class ${contractClass.id} WAS proved — ${verified.length} candidate(s) matched its `
-        + `artifactHash, its packedBytecode and its class id — but only `
-        + `${agreeingDistributors.length} distributor (${agreeingDistributors.join(', ')}) attests `
-        + 'its debug_symbols and file_map, and requireCorroboration was set. artifactHash does not '
-        + 'commit to either, so a single distributor\'s source text is unverified text, and this '
-        + 'caller asked not to claim source level over it.',
+        + `artifactHash, its packedBytecode and its class id — but its debug_symbols and file_map `
+        + (conflict
+          ? `differ between the verified candidates (${digests.size} digests), `
+          : `are attested by ${agreeingSourceTypes.length} source type `
+            + `(${agreeingSourceTypes.join(', ')}; distributors ${agreeingDistributors.join(', ')}), `)
+        + 'and requireCorroboration was set. artifactHash does not commit to either, and this '
+        + 'caller asked for two source types to agree.',
     };
   }
 
-  const others = verified.filter(v => v.debugDigest !== chosen.debugDigest);
-  return {
-    resolved: true,
-    address,
-    contractClassId: contractClass.id,
-    artifact: chosen,
-    agreeing: verified,
-    corroboration,
-    agreeingDistributors,
-    rejected,
-    reason:
+  const reason =
       `class ${contractClass.id} is proved by ${chosen.origin}: computeArtifactHash = `
       + `${chosen.artifactHash} equals the class's, public_dispatch is byte-equal to the class's `
       + `packedBytecode (${chosen.bytecode.length} bytes), and recomputing the class id from them `
       + `returns ${chosen.contractClassId}. artifactHash does NOT commit to debug_symbols or `
-      + `file_map, and those are attested by ${agreeingDistributors.length} distributor(s) `
-      + `(${agreeingDistributors.join(', ')}) at digest ${chosen.debugDigest.slice(0, 16)}`
-      + (others.length === 0
-        ? ''
-        : `; ${others.length} other verified candidate(s) carry a DIFFERENT debug digest and were `
-          + `not used: ${others.map(o => `${o.origin}=${o.debugDigest.slice(0, 16)}`).join(', ')}`),
+      + 'file_map; '
+      + (conflict
+        ? `the ${verified.length} verified candidates carry ${digests.size} different debug digests `
+          + `(${verified.map(v => `${v.origin}=${v.debugDigest.slice(0, 16)}`).join(', ')}), so the `
+          + 'debug information is not used: binding=unbound, refusal=debug-conflict'
+        : `they are attested at digest ${chosen.debugDigest.slice(0, 16)} by `
+          + `${agreeingSourceTypes.length} source type(s) (${agreeingSourceTypes.join(', ')}; `
+          + `distributors ${agreeingDistributors.join(', ')}): binding=${binding}`
+          + (binding === 'unbound' ? ', so the class is recorded at the bytecode level' : ''));
+  const common = {
+    resolved: true as const,
+    address,
+    contractClassId: contractClass.id,
+    corroboration,
+    agreeingDistributors,
+    agreeingSourceTypes,
+    rejected,
+    reason,
   };
+  if (binding !== 'unbound' && bindingRefusal === null) {
+    // `chosen` is a pinned-package candidate whenever the binding is pinned-package (see the sort
+    // above), so its pin is the one the shown debug information is byte-identical to.
+    return { ...common, artifact: chosen, agreeing: verified, binding, bindingRefusal, pin: chosen.pin };
+  }
+  // NOT SOURCE LEVEL: THE DEBUG INFORMATION IS REMOVED HERE, before any caller sees it. Only the
+  // proved bytecode-level facts leave this function, so no consumer can read the debug symbols,
+  // the source texts or the function locations of a class whose debug information is not bound,
+  // whether or not it goes through the binding-aware helpers below.
+  return {
+    ...common,
+    artifact: withoutDebugInformation(chosen),
+    agreeing: verified.map(withoutDebugInformation),
+    binding: 'unbound',
+    bindingRefusal,
+    pin: null,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a recording may use
+// ---------------------------------------------------------------------------------------------
+
+/** Whether this resolution's debug information may be recorded as source positions and published. */
+export function isSourceLevel(resolution: ArtifactResolution): resolution is SourceLevelResolution {
+  return resolution.resolved && SOURCE_LEVEL_BINDINGS.includes(resolution.binding)
+    && resolution.bindingRefusal === null;
+}
+
+/** A verified artifact without its debug information; see {@link BytecodeLevelArtifact}. */
+export function withoutDebugInformation(artifact: VerifiedArtifact): BytecodeLevelArtifact {
+  const { debugInfo: _debugInfo, files: _files, ...bytecodeLevel } = artifact;
+  return bytecodeLevel;
+}
+
+/**
+ * The resolutions whose `debug_symbols` and `file_map` a recording may use.
+ *
+ * THE ONE PLACE THE BINDING IS HONOURED AT RECORD TIME. The driver takes its session rung, its
+ * source maps (`recording.ts` `contractSourcesFor`) and its source bundles ({@link sourceBundlesFor})
+ * from this list, so an `unbound` class — an explorer's artifact alone, or a `debug-conflict` —
+ * keeps its proved bytecode and writes no source position.
+ */
+export function sourceLevelResolutions(
+  resolutions: readonly ArtifactResolution[],
+): SourceLevelResolution[] {
+  return resolutions.filter(isSourceLevel);
+}
+
+/** One contract class's published source, keyed by class id. */
+export interface SourceBundle {
+  readonly address: string;
+  /** The class id, which is the chain's code hash. */
+  readonly codeHash: string;
+  readonly artifactHash: string;
+  readonly origin: string;
+  readonly shape: ArtifactKeyShape;
+  readonly binding: ArtifactBinding;
+  /** The lockfile pin for `pinned-package`; see {@link ArtifactPin}. */
+  readonly pin: ArtifactPin | null;
+  readonly corroboration: SourceCorroboration;
+  readonly agreeingDistributors: readonly string[];
+  readonly agreeingSourceTypes: readonly ArtifactSourceType[];
+  readonly debugDigest: string;
+  /** `path -> content`, with the artifact's own paths, which are the strings the container interned. */
+  readonly files: Readonly<Record<string, string>>;
+}
+
+/**
+ * The source bundles a recording publishes: one per source-level class, none for an unbound one.
+ *
+ * **KEYED BY CLASS ID AND NOT BY ADDRESS**, because the class id is the chain's code hash: two
+ * instances of one class run the same bytecode and must not each publish a copy of its source.
+ * The paths are the artifact's own (absolute build paths out of upstream's CI) and are NOT
+ * rewritten, because they are the exact strings the container interned.
+ */
+export function sourceBundlesFor(resolutions: readonly ArtifactResolution[]): SourceBundle[] {
+  return sourceLevelResolutions(resolutions).map(r => ({
+    address: r.address,
+    codeHash: r.contractClassId,
+    artifactHash: r.artifact.artifactHash,
+    origin: r.artifact.origin,
+    shape: r.artifact.shape,
+    binding: r.binding,
+    pin: r.pin,
+    corroboration: r.corroboration,
+    agreeingDistributors: r.agreeingDistributors,
+    agreeingSourceTypes: r.agreeingSourceTypes,
+    debugDigest: r.artifact.debugDigest,
+    files: Object.fromEntries([...r.artifact.files.values()].map(f => [f.path, f.source])),
+  }));
+}
+
+/**
+ * One class's binding, as every record a recording writes states it: decided once, by
+ * {@link resolveContractArtifact}, and copied from the resolution, never re-derived.
+ */
+export interface ClassBinding {
+  readonly address: string;
+  readonly contractClassId: string;
+  readonly binding: ArtifactBinding;
+  readonly bindingRefusal: BindingRefusal | null;
+  readonly pin: ArtifactPin | null;
+}
+
+/** The binding of every resolved class, for the records that describe a class without its source. */
+export function classBindingsFor(resolutions: readonly ArtifactResolution[]): ClassBinding[] {
+  return resolutions.flatMap(r => (r.resolved
+    ? [{ address: r.address, contractClassId: r.contractClassId, binding: r.binding,
+      bindingRefusal: r.bindingRefusal, pin: r.pin }]
+    : []));
 }
