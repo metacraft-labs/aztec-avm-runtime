@@ -36,10 +36,16 @@
     "NO @aztec/aztec.js AND NO @aztec/pxe. A PXE is the private half's home and a replayed",
     "transaction has no private half; aztec.js would bring a wallet, a key store and a note",
     "database for a client that only reads. The one thing this package needs from that direction \u2014",
-    "`createAztecNodeClient` \u2014 is in @aztec/stdlib/interfaces/client, which is already here."
+    "`createAztecNodeClient` \u2014 is in @aztec/stdlib/interfaces/client, which is already here.",
+    "",
+    "@aztec-labs/constants IS DIRECT SINCE L6, for MAX_NOTE_HASHES_PER_TX and MAX_NULLIFIERS_PER_TX:",
+    "the per-transaction padding src/intra_block_prestate.ts places note hashes by and checks leaf",
+    "counts against. It was already installed, at the same version, as @aztec-labs/stdlib's own",
+    "dependency; importing it without declaring it would have leaned on npm's hoisting."
   ],
   "dependencies": {
     "@aztec-foundation/bb.js": "6.0.0",
+    "@aztec-labs/constants": "6.0.0",
     "@aztec-labs/foundation": "6.0.0",
     "@aztec-labs/protocol-contracts": "6.0.0",
     "@aztec-labs/stdlib": "6.0.0"

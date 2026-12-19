@@ -63,6 +63,7 @@ import {
   encodeRecordingInputs,
   encodeReplayInputs,
   fetchSettledTransaction,
+  fetchVerifiedIntraBlockBody,
   recordingIdFor,
   recordingPass,
   replaySettledTransaction,
@@ -483,6 +484,14 @@ const host = await createNodeAvmHost(modulePath);
 let outcome;
 try {
   outcome = await replaySettledTransaction(host, client, settled, encodeReplayInputs, {
+    // L6: A TRANSACTION AFTER THE FIRST IN ITS BLOCK READS THROUGH ITS INTRA-BLOCK OVERLAY, built
+    // from the block body and held against the node at both boundaries before the first round
+    // (`fetchVerifiedIntraBlockBody`; an inconsistent body refuses by name). ONLY for k > 0: at
+    // k = 0 the two extra calls would make every committed fixture, all index 0, a FixtureMiss.
+    // Inside the `try` so a refusal still writes the capture.
+    ...(settled.txIndexInBlock > 0
+      ? { intraBlock: { verified: await fetchVerifiedIntraBlockBody(client, settled) } }
+      : {}),
     // THE SAME CLIENT, THROUGH A SECOND NARROW VIEW. See `ContractDiscoverySource`: a transaction
     // that calls a contract it did not declare needs that contract resolved, and the alternative
     // to resolving it is the module aborting on `maybe_instance.has_value()`.
@@ -727,6 +736,13 @@ const report = {
   l2BlockNumber: settled.l2BlockNumber,
   preStateReadAt: settled.l2BlockNumber - 1,
   txIndexInBlock: settled.txIndexInBlock,
+  // L6: `applied` / `empty`, the predecessors, and how many seeded leaves a predecessor supplied.
+  intraBlock: {
+    overlay: outcome.intraBlock.overlay,
+    predecessors: outcome.intraBlock.predecessors.length,
+    leavesFromPredecessors: outcome.intraBlock.leaves.length,
+    boundaryConsistent: outcome.intraBlock.boundary?.consistent ?? null,
+  },
   contractReferenceBlock: settled.contracts[0]?.resolvedAsOf ?? null,
   rounds: outcome.rounds.length,
   seedSize: outcome.seedSize,
