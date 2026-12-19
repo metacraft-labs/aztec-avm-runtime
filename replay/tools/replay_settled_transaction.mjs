@@ -56,15 +56,20 @@ import {
   RUNG_BYTECODE_VALUE,
   RUNG_SOURCE_VALUE,
   buildSettledRecording,
+  classBindingsFor,
+  contractSourcesFor,
   createReplayNodeClient,
   encodeRecordingInputs,
   encodeReplayInputs,
   fetchSettledTransaction,
   fetchVerifiedIntraBlockBody,
+  isSourceLevel,
   recordingIdFor,
   recordingPass,
   replaySettledTransaction,
   resolveContractArtifact,
+  sourceBundlesFor,
+  sourceLevelResolutions,
 } from '../src/index.ts';
 import { CtWriter, ContractSourceMap, instantiateCtWriter, resolveTracingConfig,
   WRITER_PATH_B_NIM } from '../../ct-host/src/index.ts';
@@ -329,13 +334,19 @@ if (ctOut) {
     console.error(`replay: artifact ${contract.address.slice(0, 14)}… class `
       + `${contract.contractClassId.slice(0, 14)}… -> `
       + (resolution.resolved
-        ? `PROVED by ${resolution.artifact.origin} (${resolution.corroboration}, `
-          + `${resolution.artifact.files.size} source file(s))`
+        ? `PROVED by ${resolution.artifact.origin} (binding ${resolution.binding}`
+          + (resolution.bindingRefusal === null ? '' : `, ${resolution.bindingRefusal}`)
+          + (resolution.pin === null ? ''
+            : `, pin ${resolution.pin.name}@${resolution.pin.version} ${resolution.pin.integrity}`)
+          + `, ${resolution.corroboration})`
         : `NOT PROVED — ${resolution.candidatesConsidered} candidate(s), `
           + `${resolution.rejected.length} rejected`));
   }
 }
-const anythingResolved = artifactResolutions.some(r => r.resolved);
+// SOURCE LEVEL ONLY FOR A BOUND CLASS. A class whose bytecode was proved but whose debug
+// information is `unbound` (an explorer's artifact alone, or a `debug-conflict`) is recorded at the
+// bytecode level: it contributes nothing to the session rung, gets no source map and no bundle.
+const anythingResolved = sourceLevelResolutions(artifactResolutions).length > 0;
 
 let recording = null;
 if (ctOut) {
@@ -393,20 +404,10 @@ if (ctOut) {
   // THE MAPS ARE BUILT HERE, AFTER THE WRITER, BECAUSE `internPath` NEEDS AN OPEN SESSION. The
   // proof was done above with no writer at all, which is the split that matters: what is proved is
   // a fact about the chain, and what is interned is a fact about this container.
-  const sources = artifactResolutions.filter(r => r.resolved).map(r => ({
-    address: r.address,
-    map: new ContractSourceMap(
-      r.artifact.debugInfo,
-      r.artifact.bytecode.length,
-      r.artifact.files,
-      (p, ll) => writer.internPath(p, ll),
-    ),
-    proof: r.reason,
-    corroboration: r.corroboration,
-    origin: r.artifact.origin,
-  }));
+  const sources = contractSourcesFor(artifactResolutions, (debugInfo, bytecodeLength, files) =>
+    new ContractSourceMap(debugInfo, bytecodeLength, files, (p, ll) => writer.internPath(p, ll)));
   recording = buildSettledRecording(writer, settled, { ...outcome, steps: pass.steps }, pass.steps,
-    sources);
+    sources, classBindingsFor(artifactResolutions));
   await writeFile(ctOut, recording.container);
   console.error(`replay: wrote ${ctOut} — ${recording.bytes} bytes, ${recording.events} event(s), `
     + `${recording.steps} step(s), ${recording.callsOpened} frame(s), `
@@ -420,32 +421,11 @@ if (ctOut) {
 
   // ---- L5: THE SOURCE BUNDLE, KEYED BY CONTRACT CLASS ID ---------------------------------------
   //
-  // **THE KEY IS THE CLASS ID AND NOT THE ADDRESS**, because the class id IS the chain's code
-  // hash: two instances of one class run the same bytecode and must not each publish a copy of the
-  // same source, and one address whose class was updated must not have two versions of its source
-  // collapsed onto one key. `blocktracer`'s `CodeEdge` is documented as "versioned edge keyed by
-  // code hash, never a column" and this is the value that makes that true here.
-  //
-  // Written only for contracts whose artifact was PROVED. A bundle for an unproved contract would
-  // be source text the chain has not committed to, published beside a trace, which is the whole
-  // failure this milestone is built around.
+  // Written only for contracts whose debug information is BOUND (`sourceBundlesFor`, which keys by
+  // class id and keeps the artifact's own paths — see its doc). A bundle for an unbound class would
+  // be source text nothing has bound to the deployed code, published beside a trace.
   if (sourcesPath) {
-    const bundles = artifactResolutions.filter(r => r.resolved).map(r => ({
-      address: r.address,
-      codeHash: r.contractClassId,
-      artifactHash: r.artifact.artifactHash,
-      origin: r.artifact.origin,
-      shape: r.artifact.shape,
-      corroboration: r.corroboration,
-      agreeingDistributors: r.agreeingDistributors,
-      debugDigest: r.artifact.debugDigest,
-      // `path -> content`, the shape `writeSourceBundle`'s `sources` object wants. The paths are
-      // the artifact's own — absolute build paths out of upstream's CI, e.g.
-      // `/home/aztec-dev/aztec-packages/noir-projects/…/main.nr` — and they are NOT rewritten,
-      // because they are the exact strings this container interned and a bundle whose keys do not
-      // match the interned paths is a bundle the viewer cannot use.
-      files: Object.fromEntries([...r.artifact.files.values()].map(f => [f.path, f.source])),
-    }));
+    const bundles = sourceBundlesFor(artifactResolutions);
     await writeFile(sourcesPath, `${JSON.stringify({
       txHash: settled.txHash,
       sourceLevel: recording.sourceLevel,
@@ -540,9 +520,16 @@ const report = {
       address: r.address, contractClassId: r.contractClassId, resolved: true,
       origin: r.artifact.origin, shape: r.artifact.shape,
       artifactHash: r.artifact.artifactHash, debugDigest: r.artifact.debugDigest,
-      sourceFiles: r.artifact.files.size, corroboration: r.corroboration,
-      agreeingDistributors: r.agreeingDistributors,
-      sources: [...r.artifact.files.values()].map(f => ({ path: f.path, bytes: f.source.length })),
+      // The binding and, for pinned-package, the lockfile pin: the resolver's one decision for
+      // this class. `origin` above is descriptive and the same for a pinned and an unpinned release.
+      binding: r.binding, bindingRefusal: r.bindingRefusal, pin: r.pin,
+      corroboration: r.corroboration,
+      agreeingDistributors: r.agreeingDistributors, agreeingSourceTypes: r.agreeingSourceTypes,
+      // The source files only for a bound class: an unbound one is recorded at the bytecode level.
+      ...(!isSourceLevel(r) ? {} : {
+        sourceFiles: r.artifact.files.size,
+        sources: [...r.artifact.files.values()].map(f => ({ path: f.path, bytes: f.source.length })),
+      }),
       reason: r.reason,
       rejected: r.rejected.map(x => ({ origin: x.origin, fault: x.fault })),
     }

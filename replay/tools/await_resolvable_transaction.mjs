@@ -46,7 +46,7 @@ import { join, resolve } from 'node:path';
 import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
-import { createReplayNodeClient, fetchSettledTransaction, resolveContractArtifact }
+import { createReplayNodeClient, fetchSettledTransaction, isSourceLevel, resolveContractArtifact }
   from '../src/index.ts';
 import { artifactCrypto, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
@@ -130,7 +130,9 @@ while (found === null && Date.now() - startedAt < deadlineMinutes * 60_000) {
       if (!contract.resolved || contract.contractClass === undefined) continue;
       const resolution = await resolveContractArtifact(contract.address,
         contractClassPublicLike(contract.contractClass), providers, artifactCrypto);
-      if (resolution.resolved) proved.push(resolution);
+      // A subject has to record at source level, so only a class whose debug information is bound
+      // counts; an `unbound` one is proved at the bytecode level only.
+      if (isSourceLevel(resolution)) proved.push(resolution);
       else unproved.push(`${contract.contractClassId.slice(0, 14)}…`);
     }
     // EVERY contract must be proved, not merely one: `SettledRecording.sourceLevel` is a
@@ -159,7 +161,7 @@ if (found === null) {
 }
 
 note(`FOUND ${found.hash} in block ${found.blockNumber}: `
-  + found.proved.map(p => `${p.address.slice(0, 12)}… <- ${p.artifact.origin} (${p.corroboration})`).join('; '));
+  + found.proved.map(p => `${p.address.slice(0, 12)}… <- ${p.artifact.origin} (${p.binding}, ${p.corroboration})`).join('; '));
 
 // Hand off to the driver rather than re-implementing it. The recording this produces has to be the
 // one the shipped path produces or the demonstration is of this file instead of of that one.

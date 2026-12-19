@@ -45,6 +45,7 @@ if (!RUNTIME_ROOT) {
     + '(verification/lib_historical_replay.sh sets it)');
 }
 const runtime = (rel) => import(pathToFileURL(join(RUNTIME_ROOT, rel)).href);
+const replay = await runtime('replay/src/index.ts');
 const {
   RUNG_BYTECODE_VALUE,
   buildSettledRecording,
@@ -53,7 +54,23 @@ const {
   resolveContractArtifact,
   reviveBuffers,
   verifyCandidate,
-} = await runtime('replay/src/index.ts');
+} = replay;
+
+// A RESOLUTION'S DEBUG INFORMATION IS READ ONLY THROUGH THE RUNTIME'S BINDING-AWARE HELPER.
+//
+// A runtime with the binding (it exports `ARTIFACT_BINDINGS`) must export `sourceLevelResolutions`,
+// and only a resolution it keeps is read for debug information; an unbound one is measured at the
+// bytecode level. A runtime that predates the binding (the pinned v5 runtime the Live-Chain-Replay
+// floors execute, lib_historical_replay.sh) has neither: its resolutions carry no binding and are
+// read as that runtime itself recorded them. `bindingAware` in the output says which case ran.
+const BINDING_AWARE = Array.isArray(replay.ARTIFACT_BINDINGS);
+if (BINDING_AWARE && typeof replay.sourceLevelResolutions !== 'function') {
+  throw new Error('the replay runtime declares ARTIFACT_BINDINGS and exports no sourceLevelResolutions');
+}
+/** The resolution, when its debug information may be read; otherwise `null`. */
+const sourceLevel = (resolution) => (BINDING_AWARE
+  ? replay.sourceLevelResolutions([resolution])[0] ?? null
+  : (resolution.resolved ? resolution : null));
 const { packageArtifactProvider } = await runtime('replay/src/artifact_providers.ts');
 const { ContractSourceMap, rungFor } = await runtime('ct-host/src/source_map.ts');
 const { artifactCrypto, installedProtocolContracts } = await runtime('replay/tools/artifact_sources.mjs');
@@ -76,6 +93,7 @@ const installed = installedProtocolContracts();
 const feeJuiceRaw = installed.artifacts.FeeJuice;
 const out = {
   fixture: FIXTURE,
+  bindingAware: BINDING_AWARE,
   installedPackage: `${installed.packageName}@${installed.version}`,
   installedArtifacts: Object.keys(installed.artifacts),
 };
@@ -159,9 +177,15 @@ const staticProvider = (candidates) => async () => candidates;
     [packageArtifactProvider([installed])],
     artifactCrypto,
   );
-  out.subject = { resolved: resolution.resolved, reason: resolution.reason };
-  if (resolution.resolved) {
-    const a = resolution.artifact;
+  const bound = sourceLevel(resolution);
+  out.subject = {
+    resolved: resolution.resolved,
+    binding: resolution.resolved ? resolution.binding ?? null : null,
+    sourceLevel: bound !== null,
+    reason: resolution.reason,
+  };
+  if (bound !== null) {
+    const a = bound.artifact;
     const verdict = rungFor(a.debugInfo, a.bytecode.length, a.files);
     const paths = [];
     const map = new ContractSourceMap(a.debugInfo, a.bytecode.length, a.files,
@@ -181,8 +205,8 @@ const staticProvider = (candidates) => async () => candidates;
       bytecodeBytes: a.bytecode.length,
       chainBytecodeBytes: Buffer.from(feeJuiceClass.packedBytecode, 'base64').length,
       sourceFiles: a.files.size,
-      corroboration: resolution.corroboration,
-      agreeingDistributors: resolution.agreeingDistributors,
+      corroboration: bound.corroboration,
+      agreeingDistributors: bound.agreeingDistributors,
       rung: verdict.rung,
       mappedPcs: verdict.mappedPcs,
       pcRange: verdict.pcRange,

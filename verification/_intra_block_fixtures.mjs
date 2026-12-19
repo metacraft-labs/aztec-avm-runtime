@@ -5,6 +5,8 @@
 //   verify_intra_block_overlay_inconsistency_refuses.mjs
 //   verify_note_hash_read_refuses_not_absent.mjs
 //   verify_note_hash_placement_and_own_index.mjs
+// and, for `harness` and `mod` only (none of the chain or AVM stand-ins below),
+//   verify_aztec_debug_info_binding.mjs
 //
 // WHY THESE CHECKS USE A HAND-BUILT CHAIN AND A FAKE AVM, AND WHAT THAT DOES AND DOES NOT PROVE.
 // The workspace rule is that every mock is justified where it is used, so here it is once for all

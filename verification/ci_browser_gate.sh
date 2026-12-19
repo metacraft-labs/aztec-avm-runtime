@@ -445,8 +445,12 @@ rm -f "$WF_BROKEN"
 # other way round.
 assert_eq "the same scanner still sees thirteen steps in the reverted copy" "13" \
   "$(printf '%s\n' "$STEP_TOKENS_BROKEN" | grep -c . || true)"
+# The window moved again when `noir-call-frames` pinned setup-dev-env by commit and took its
+# token from the job token on pull requests: its step no longer matches the literal block the
+# mutation rewrites, so the last three matching occurrences are differential-oracle,
+# form-a-external-transactions and browser-gate. Its own token is still asserted above.
 assert_eq "…and names exactly the three jobs whose token the mutation removed" \
-  "browser-gate form-a-external-transactions noir-call-frames" \
+  "browser-gate differential-oracle form-a-external-transactions" \
   "$(printf '%s\n' "$STEP_TOKENS_BROKEN" | awk '$4 != "yes" { print $1 }' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ *$//')"
 
 echo "== 5. no check in the gate can report success without having run"

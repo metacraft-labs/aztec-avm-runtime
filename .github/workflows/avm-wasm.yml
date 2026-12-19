@@ -2854,6 +2854,9 @@ jobs:
 
   noir-call-frames:
     name: Noir call frames — the tree the recorder writes, and the subtrees a view folds
+    # A self-hosted runner runs only this repository's own code: a pull request from a fork
+    # never reaches it. Pushes, the schedule and manual runs are unaffected.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, ephemeral, incus]
     # THE CHEAPEST JOB IN THIS FILE, ON PURPOSE. It builds no wasm, launches no browser and reaches
     # no network at run time. `test_noir_frames_open_at_function_boundaries` drives
@@ -2885,8 +2888,16 @@ jobs:
     # is GitHub's to report, not this comment's: `verify_upstream_world_state_reference_gate_green`
     # (verify-m8) compares this file's claim with the run history and fails when the two disagree.
     timeout-minutes: 30
+    # The job only reads the repository; the token GitHub mints for it gets nothing more.
+    permissions:
+      contents: read
     steps:
+      # The CI App's key is used only by runs of code already on a branch (push, manual
+      # dispatch). A pull request's run, and the weekly one, use the read-only job token
+      # instead: every repository this job fetches (its flake inputs, the dev-environment
+      # action and its pinned tools) is public, so nothing on that path needs the App.
       - name: Preflight — is the secrets context populated at all?
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
           CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
           APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
@@ -2911,6 +2922,7 @@ jobs:
 
       - name: Generate CI token
         id: app-token
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
@@ -2925,12 +2937,13 @@ jobs:
           path: aztec-avm-runtime
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        # Pinned by commit: metacraft-github-actions dev at 24155c68.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          gh-token: ${{ steps.app-token.outputs.token || github.token }}
+          app-id: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.CI_TOKEN_PROVIDER_APP_ID || '' }}
+          app-private-key: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY || '' }}
 
       - name: Assert the gate's inputs are present
         shell: bash
@@ -2987,12 +3000,22 @@ jobs:
         shell: bash
         run: dev-exec just verify-noir-frames 2>&1 | tee verify-noir-frames.log
 
+      # The contract debug-information binding check. Offline, like the rest of this job: it reads
+      # the FeeJuice artifact from replay/'s own install (the `npm ci` step above), drives the
+      # working tree's resolver and recorder with a stand-in explorer answer and a stand-in writer,
+      # and builds nothing. It is in this job because this job already installs replay/.
+      - name: Contract debug information is shown only when bound
+        working-directory: aztec-avm-runtime
+        shell: bash
+        run: dev-exec just verify-l5-debug-binding 2>&1 | tee verify-l5-debug-binding.log
+
       - name: Collect transcripts
         if: always()
         run: |
           set -uo pipefail
           mkdir -p artifacts
           cp aztec-avm-runtime/verify-noir-frames.log artifacts/ 2>/dev/null || true
+          cp aztec-avm-runtime/verify-l5-debug-binding.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/typecheck-*.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/materialize-historical-replay.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/npm-ci-orchestration.log artifacts/ 2>/dev/null || true

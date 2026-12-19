@@ -70,7 +70,7 @@ export const artifactCrypto = stdlibArtifactCrypto({
  * failure it produces — "the package has 6 artifacts and 3 of them are broken" — reads like a
  * finding about npm.
  */
-export function readPackageArtifacts(packageRoot, packageName) {
+export function readPackageArtifacts(packageRoot, packageName, { pin } = {}) {
   const dir = join(packageRoot, 'artifacts');
   if (!existsSync(dir)) {
     throw new Error(`${packageName}: no artifacts/ under ${packageRoot}. This package release does `
@@ -88,7 +88,86 @@ export function readPackageArtifacts(packageRoot, packageName) {
       + 'source that offers nothing is indistinguishable from one that was never asked, and a '
       + 'resolver over zero candidates reports "unresolved" for a reason that is about this tool.');
   }
-  return { packageName, version, artifacts };
+  return pin === undefined ? { packageName, version, artifacts } : { packageName, version, artifacts, pin };
+}
+
+const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SHA512_INTEGRITY = /^sha512-[A-Za-z0-9+/]+={0,2}$/;
+const NPM_REGISTRY = 'https://registry.npmjs.org';
+
+/**
+ * Whether the package installed at `packageRoot` is the release this repository's lockfile pins by
+ * integrity hash. Returns `{ pinned: true, name, version, integrity, lockfile }` or
+ * `{ pinned: false, reason }`; it never throws for a missing or mismatched entry, because the answer
+ * "not pinned" is what makes the package's candidates `other` rather than `pinned-package`.
+ *
+ * All four must hold:
+ *   1. `replay/package.json` declares the package at an EXACT version (no range);
+ *   2. `replay/package-lock.json` has an entry `node_modules/<name>` at that version, with a sha512
+ *      `integrity`, resolved from the npm registry's tarball for that release (not a `file:`, git or
+ *      linked source, which an exact version in the manifest does not rule out on its own);
+ *   3. the installed `package.json` has that name and version;
+ *   4. npm's record of the installed tree, `node_modules/.package-lock.json`, has the same entry
+ *      with the same `resolved` and `integrity`. npm writes it when it extracts the tree, and it verifies each
+ *      downloaded tarball against the lockfile's `integrity` before extracting it
+ *      (https://docs.npmjs.com/cli/v10/configuring-npm/package-lock-json#packages).
+ *
+ * What this does NOT do: re-hash the extracted files. A tarball's integrity covers the tarball, not
+ * the files unpacked from it, and npm keeps no per-file digest to compare them with. So a file edited
+ * in `node_modules/` after `npm ci` is not detected here; `npm ci` again restores it.
+ */
+export function lockfilePinOf(packageRoot, packageName, {
+  lockfilePath = join(HERE, '..', 'package-lock.json'),
+  manifestPath = join(HERE, '..', 'package.json'),
+} = {}) {
+  const refuse = (reason) => ({ pinned: false, reason: `${packageName}: ${reason}` });
+  const readJson = (path) => {
+    try {
+      return JSON.parse(readFileSync(path, 'utf8'));
+    } catch (err) {
+      return { __unreadable: `${path}: ${err?.message ?? err}` };
+    }
+  };
+  const manifest = readJson(manifestPath);
+  if (manifest.__unreadable) return refuse(`the manifest is unreadable (${manifest.__unreadable})`);
+  const declared = manifest.dependencies?.[packageName] ?? manifest.devDependencies?.[packageName]
+    ?? manifest.optionalDependencies?.[packageName];
+  if (typeof declared !== 'string' || !EXACT_VERSION.test(declared)) {
+    return refuse(`${manifestPath} does not declare an exact version (found ${JSON.stringify(declared)})`);
+  }
+  const lock = readJson(lockfilePath);
+  if (lock.__unreadable) return refuse(`the lockfile is unreadable (${lock.__unreadable})`);
+  const key = `node_modules/${packageName}`;
+  const locked = lock.packages?.[key];
+  if (locked === undefined) return refuse(`${lockfilePath} has no entry ${key}`);
+  if (locked.version !== declared) {
+    return refuse(`${lockfilePath} locks ${locked.version} and the manifest declares ${declared}`);
+  }
+  if (typeof locked.integrity !== 'string' || !SHA512_INTEGRITY.test(locked.integrity)) {
+    return refuse(`${lockfilePath} records no sha512 integrity for ${key}`);
+  }
+  // The registry's tarball URL for exactly this release: `<registry>/<name>/-/<basename>-<version>.tgz`.
+  const tarball = `${NPM_REGISTRY}/${packageName}/-/${packageName.split('/').at(-1)}-${declared}.tgz`;
+  if (locked.link === true || locked.resolved !== tarball) {
+    return refuse(`${lockfilePath} resolves ${key} from ${JSON.stringify(locked.resolved)}, not ${tarball}`);
+  }
+  const installed = readJson(join(packageRoot, 'package.json'));
+  if (installed.__unreadable) return refuse(`the installed package is unreadable (${installed.__unreadable})`);
+  if (installed.name !== packageName || installed.version !== declared) {
+    return refuse(`the installed package is ${installed.name}@${installed.version}, not ${packageName}@${declared}`);
+  }
+  // `packageRoot` is `<node_modules>/<name>`, and a scoped name has two segments.
+  const nodeModules = join(packageRoot, ...packageName.split('/').map(() => '..'));
+  const record = readJson(join(nodeModules, '.package-lock.json'));
+  if (record.__unreadable) return refuse(`npm's record of the install is unreadable (${record.__unreadable})`);
+  const extracted = record.packages?.[key];
+  if (extracted?.integrity !== locked.integrity || extracted?.version !== declared
+    || extracted?.resolved !== locked.resolved || extracted?.link === true) {
+    return refuse(`the installed tree was extracted from ${extracted?.version}/${extracted?.integrity} `
+      + `(${extracted?.resolved}), not the locked ${declared}/${locked.integrity} (${locked.resolved}): `
+      + 'the integrity or the source does not match');
+  }
+  return { pinned: true, name: packageName, version: declared, integrity: locked.integrity, lockfile: lockfilePath };
 }
 
 /**
@@ -103,12 +182,19 @@ export function readPackageArtifacts(packageRoot, packageName) {
  */
 export const PROTOCOL_CONTRACTS_PACKAGE = '@aztec-labs/protocol-contracts';
 
-/** The installed `@aztec-labs/protocol-contracts`, resolved from this file rather than from `cwd`. */
+/**
+ * The installed `@aztec-labs/protocol-contracts`, resolved from this file rather than from `cwd`.
+ *
+ * Carries a `pin` only when {@link lockfilePinOf} establishes that the install is the release the
+ * lockfile pins; otherwise its candidates are of source type `other` and resolve `unbound`.
+ */
 export function installedProtocolContracts() {
-  return readPackageArtifacts(
-    join(HERE, '..', 'node_modules', ...PROTOCOL_CONTRACTS_PACKAGE.split('/')),
-    PROTOCOL_CONTRACTS_PACKAGE,
-  );
+  const packageRoot = join(HERE, '..', 'node_modules', ...PROTOCOL_CONTRACTS_PACKAGE.split('/'));
+  const evidence = lockfilePinOf(packageRoot, PROTOCOL_CONTRACTS_PACKAGE);
+  return readPackageArtifacts(packageRoot, PROTOCOL_CONTRACTS_PACKAGE, evidence.pinned
+    ? { pin: { name: evidence.name, version: evidence.version, integrity: evidence.integrity,
+      lockfile: evidence.lockfile } }
+    : {});
 }
 
 /**
@@ -131,13 +217,16 @@ export function contractClassPublicLike(contractClass) {
 /**
  * The provider list a live-chain recording uses, and why it is exactly these two.
  *
- * 1. **The installed `@aztec-labs/protocol-contracts`.** Offline, and the only source that serves
+ * 1. **The installed `@aztec-labs/protocol-contracts`**, of source type `pinned-package` when the
+ *    lockfile pins it ({@link installedProtocolContracts}). `extraReleases` carry no pin unless the
+ *    caller supplies one, so their candidates are `other`. Offline, and the only source that serves
  *    the FeeJuice class deployed at `0x…03` — Aztecscan's `/l2/artifacts/0x1a57ff2a…` answered 404
  *    on both of its deployments on 2026-09-01, because a protocol contract is deployed at genesis
  *    and never registered through `ContractClassRegistry`, so the explorer has no class row for it.
- * 2. **Aztecscan, when a chain is named.** The only source for a THIRD-PARTY class, and the one
- *    whose `snake_case` artifacts verified exactly when driven over its three testnet `Train`
- *    classes. It is a candidate generator and not an authority — see the provider's own doc.
+ * 2. **Aztecscan, when a chain is named**, of source type `explorer`: a class it alone serves is
+ *    proved at the bytecode level and recorded without source positions. The only source for a
+ *    THIRD-PARTY class, and the one whose `snake_case` artifacts verified exactly when driven over
+ *    its three testnet `Train` classes. It is a candidate generator and not an authority — see the provider's own doc.
  *
  * `chain` may be omitted, and then the resolver is offline and says so by having asked one source.
  */
