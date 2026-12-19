@@ -199,7 +199,7 @@ export function emptyL1ToL2Seed(): L1ToL2Seed {
  * Seeds every confirmed leaf into a fresh instance, in ascending index order (the module refuses an
  * index below the tree's size, so the order is a requirement and not a nicety).
  */
-export function applyL1ToL2Seed(instance: L1ToL2MessageCapableInstance, seed: L1ToL2Seed): void {
+export function applyL1ToL2Seed(instance: Pick<L1ToL2MessageCapableInstance, 'seedL1ToL2Message'>, seed: L1ToL2Seed): void {
   const ordered = [...seed.values()].sort((a, b) => (a.leafIndex < b.leafIndex ? -1 : a.leafIndex > b.leafIndex ? 1 : 0));
   for (const s of ordered) instance.seedL1ToL2Message(s.leafIndex, Fr.fromHexString(s.msgHash));
 }

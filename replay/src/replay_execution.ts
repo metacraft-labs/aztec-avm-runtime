@@ -71,6 +71,13 @@ import {
 } from './intra_block_prestate.ts';
 import { MerkleTreeId } from '@aztec-labs/stdlib/trees';
 import { AztecAddress } from '@aztec-labs/stdlib/aztec-address';
+import {
+  applyL1ToL2Seed,
+  checkConvergedL1ToL2Reads,
+  confirmL1ToL2MessageReads,
+  decodeL1ToL2MessageReads,
+  type L1ToL2MessageWitnessSource,
+} from './l1_to_l2_message_seed.ts';
 
 /**
  * THE SEAM CONTRACT DISCOVERY REACHES, DECLARED RATHER THAN WIDENED INTO AN EXISTING ONE.
@@ -123,6 +130,15 @@ export interface ReplayAvmInstance {
    * placeable, never an "absent" answer.
    */
   placeNoteHash?(index: number, noteHash: Fr): void;
+  /**
+   * The module's L1-to-L2 message checks from the LAST simulation: `(leafIndex, msgHash, exists)`
+   * records, from the L1-to-L2 overlay's `avm_l1_to_l2_message_reads`. OPTIONAL: a host over an
+   * older module has neither this nor `seedL1ToL2Message`, and a transaction that read the tree is
+   * then refused as `L1ToL2MessageReadUnanswerable`. Returns `null` when the module lacks the export.
+   */
+  l1ToL2MessageReads?(): readonly unknown[] | null;
+  /** Place one confirmed L1-to-L2 message leaf. Called in ascending index order. */
+  seedL1ToL2Message?(leafIndex: bigint, msgHash: Fr): void;
   /** The four resident tree roots, as the module has them AFTER seeding. */
   treeRoots(): Record<string, unknown>;
   /** Upstream's msgpack input in, upstream's decoded result out. Throws on a module refusal. */
@@ -377,6 +393,13 @@ export type ReplayOptions = {
    * inconsistent overlay is refused before any outcome exists.
    */
   readonly intraBlock?: IntraBlockReplayInput;
+  /**
+   * WHERE AN L1-TO-L2 MESSAGE READ IS CONFIRMED: `getL1ToL2MessageMembershipWitness`, already on the
+   * permitted node surface. Asked at the SETTLING block, because messages are inserted at the start
+   * of a block and the tree does not change inside it. Without it a read is never confirmed, and a
+   * converged run that read the tree is refused as `L1ToL2MessageReadUnanswerable`, as before.
+   */
+  readonly l1ToL2MessageSource?: L1ToL2MessageWitnessSource;
 };
 
 /** The verified body, and the two controls that are modes of the subject rather than of the body. */
@@ -433,7 +456,8 @@ export const DEFAULT_MAX_ROUNDS = 12;
  *   * an overlay whose body is not this transaction's, or that holds its own effects —
  *     `IntraBlockOverlayInconsistent`, before the first round;
  *   * a converged run that read a note hash the overlay cannot place — `NoteHashReadUnanswerable`;
- *   * a converged run that read the L1->L2 message tree — `L1ToL2MessageReadUnanswerable`;
+ *   * an L1->L2 message read the node does not confirm at the settling block — `L1ToL2MessageNotConfirmed`;
+ *   * a converged run with an L1->L2 read it did not confirm and seed — `L1ToL2MessageReadUnanswerable`;
  *   * a loop that did not settle — `HydrationDidNotConverge`. The last round's outcome IS an
  *     execution and it IS well-formed, which is precisely why it must not be returned.
  */
@@ -564,6 +588,9 @@ async function hydrateAndReplay(
 
     const answered = await answerQueries(source, parent, queries, seed, excluded, view);
     const placedNoteHashes = outcome === undefined ? 0 : placeOverlayNoteHashes(view, instance, outcome.result, seed, settled);
+    const confirmedL1ToL2 = outcome === undefined
+      ? 0
+      : await confirmRoundL1ToL2Reads(options.l1ToL2MessageSource, instance, settled, seed);
 
     // UNDECLARED CALLEES, FOUND FROM WHAT THE ROUND ALREADY HAS. See
     // `discoverContractsFromSeed`: this is the difference between a replay that executes and one
@@ -590,7 +617,7 @@ async function hydrateAndReplay(
     // seeded opening position reads as no progress at all.
     // A DISCOVERED CONTRACT IS PROGRESS. It changes what the next round executes just as surely as
     // a seeded leaf does, and without this the loop can stop on the round that found one.
-    const progress = answered.added + discovered.added + placedNoteHashes
+    const progress = answered.added + discovered.added + placedNoteHashes + confirmedL1ToL2
       + (round === 1 ? seedSize(seed).nullifiers + seedSize(seed).publicData : 0);
 
     if (round > 1 && progress === 0 && outcome !== undefined) {
@@ -603,14 +630,15 @@ async function hydrateAndReplay(
     }
 
     if (round > 1 && progress === 0 && outcome !== undefined) {
-      // THE CONVERGED RUN READ A TREE ROUTE 3 CANNOT SEED. `UNANSWERABLE_TREES` promises a refusal
-      // by name for this, and this is where it is kept: the outcome below would be an execution
-      // whose L1TOL2MSGEXISTS read answered "absent" off an empty tree, whatever the chain held.
-      // Checked on the converged run only, because that is the run that would be reported.
-      const l1ToL2Reads = l1ToL2MessageReadsFrom(outcome.result);
-      if (l1ToL2Reads.length > 0) {
-        throw new L1ToL2MessageReadUnanswerable(settled.txHash, settled.l2BlockNumber, l1ToL2Reads);
-      }
+      // THE CONVERGED RUN'S L1->L2 READS. Every read the hints report must have a module record,
+      // and every record must be a leaf this loop confirmed against the node and seeded, answered
+      // `true`. Anything else is `L1ToL2MessageReadUnanswerable`: an older module without records,
+      // a read the records miss, or a loop that converged without deciding one. Without this the
+      // outcome below would be an execution whose L1TOL2MSGEXISTS answered "absent" off an empty
+      // tree, whatever the chain held. Checked on the converged run only, because that is the run
+      // that would be reported.
+      checkConvergedL1ToL2Reads(settled, outcome.result, instance.l1ToL2MessageReads?.() ?? null,
+        seed.l1ToL2Messages);
       return finish(instance, outcome, settled, rounds, seed, parent);
     }
     if (round > 1 && progress === 0 && outcome === undefined) {
@@ -631,6 +659,25 @@ async function hydrateAndReplay(
   // well-formed execution against a partially hydrated tree, which is the artefact this campaign
   // ships by accident when it ships one.
   void lastInstance; void lastOutcome;
+}
+
+/**
+ * Confirms the round's L1->L2 reads that the seed does not hold yet; returns how many leaves it
+ * added. Nothing is confirmed without a witness source or a host that can both report and seed: the
+ * converged-round check then refuses by name. A read the node does not confirm throws
+ * `L1ToL2MessageNotConfirmed` here, at the round that made it.
+ */
+async function confirmRoundL1ToL2Reads(
+  source: L1ToL2MessageWitnessSource | undefined,
+  instance: ReplayAvmInstance,
+  settled: SettledTransaction,
+  seed: ResidentSeed,
+): Promise<number> {
+  if (source === undefined || typeof instance.seedL1ToL2Message !== 'function') return 0;
+  const raw = instance.l1ToL2MessageReads?.() ?? null;
+  if (raw === null || raw.length === 0) return 0;
+  return confirmL1ToL2MessageReads(source, BlockNumber(settled.l2BlockNumber), settled,
+    decodeL1ToL2MessageReads(raw), seed.l1ToL2Messages);
 }
 
 function finish(
@@ -698,6 +745,14 @@ export async function applySeed(
     throw new Error(`applySeed: the seed holds ${noteHashes.length} placed note hash(es) and this host cannot place one`);
   }
   for (const [index, noteHash] of noteHashes) instance.placeNoteHash!(index, noteHash);
+  if (seed.l1ToL2Messages.size > 0) {
+    if (typeof instance.seedL1ToL2Message !== 'function') {
+      // Unreachable through the loop, which seeds none for such a host; kept so a seed carried to
+      // a DIFFERENT host (the recording pass) cannot silently drop leaves.
+      throw new Error(`applySeed: the seed holds ${seed.l1ToL2Messages.size} L1->L2 message(s) and this host cannot place one`);
+    }
+    applyL1ToL2Seed({ seedL1ToL2Message: (i, h) => instance.seedL1ToL2Message!(i, h) }, seed.l1ToL2Messages);
+  }
 }
 
 /**

@@ -190,6 +190,26 @@ export {
   type VerifiedIntraBlockBody,
 } from './intra_block_prestate.ts';
 
+// ---- L1-to-L2 message reads --------------------------------------------------------------
+
+export {
+  applyL1ToL2Seed,
+  checkConvergedL1ToL2Reads,
+  confirmL1ToL2MessageReads,
+  decodeL1ToL2MessageReads,
+  emptyL1ToL2Seed,
+  hintedL1ToL2Indexes,
+  L1ToL2MessageNotConfirmed,
+  L1ToL2MessageReadsMalformed,
+  NOT_CONFIRMED_REASONS,
+  type L1ToL2MessageCapableInstance,
+  type L1ToL2MessageRead,
+  type L1ToL2MessageWitnessSource,
+  type L1ToL2Seed,
+  type NotConfirmedReason,
+  type SeededL1ToL2Message,
+} from './l1_to_l2_message_seed.ts';
+
 // ---- L3 ------------------------------------------------------------------------------------
 
 export {
