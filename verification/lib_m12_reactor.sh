@@ -264,7 +264,7 @@ export M12_PATCH_9 M12_TREE_NAME M12_WASM_BUILD M12_NATIVE_BUILD M12_HOST
 L7_V6_PATCH_1="$REPO_ROOT/verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch"
 L7_V6_PATCH_2="$REPO_ROOT/verification/l7-v6/0002-test-vm2-L1-to-L2-message-reads-on-the-hint-collecti.patch"
 L7_V6_PATCH_3="$REPO_ROOT/verification/l7-v6/0003-fix-vm2-report-L1-to-L2-message-reads-on-the-hint-co.patch"
-L7_V6_THROUGH="${L7_V6_THROUGH:-2}"
+L7_V6_THROUGH="${L7_V6_THROUGH:-3}"
 export L7_V6_PATCH_1 L7_V6_PATCH_2 L7_V6_PATCH_3 L7_V6_THROUGH
 
 # ---------------------------------------------------------------------------
