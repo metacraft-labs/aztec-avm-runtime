@@ -19,6 +19,7 @@
 # and, added with the fix it guards (the hydration bound, 12 -> 64, 2026-12-19):
 #
 #   test_hydration_bound_lets_a_long_run_converge  replay/src/replay_execution.ts      verify-replay-working-tree
+#   test_bytecode_commitment_computed_once_per_replay  replay/src/replay_execution.ts  verify-replay-working-tree
 #
 # Every gate here runs its checks from a loop as `verification/<check>.sh`, and these three are
 # `.mjs`, so no loop picked them up and no recipe named them. The third had a second gap on top of
@@ -106,6 +107,7 @@ OWNED = [
     ("test_replay_driver_names_a_signal_death", "verify-l2-signal-death", "verify-replay-working-tree"),
     ("test_wasi_fast_call_gc_is_not_a_sigsegv", "verify-node-wasi-fast-call-gc", "verify-m17"),
     ("test_hydration_bound_lets_a_long_run_converge", "verify-l2-hydration-bound", "verify-replay-working-tree"),
+    ("test_bytecode_commitment_computed_once_per_replay", "verify-l2-commitment-memo", "verify-replay-working-tree"),
     ("test_l1_to_l2_message_seed_decides_by_node", "verify-l2-l1-to-l2-seed", "verify-replay-working-tree"),
 ]
 REFUSAL_TEST, REFUSAL_RECIPE, REPLAY_GATE = OWNED[0]

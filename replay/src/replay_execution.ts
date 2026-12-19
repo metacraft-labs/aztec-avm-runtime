@@ -1127,9 +1127,36 @@ import { siloNullifier } from '@aztec-labs/stdlib/hash';
 import { ProtocolContractAddress } from '@aztec-labs/protocol-contracts';
 import { Fr as FrValue } from '@aztec-labs/foundation/curves/bn254';
 
-function bytecodeCommitment(packedBytecode: Buffer): Promise<Fr> {
-  return computePublicBytecodeCommitment(packedBytecode);
+/**
+ * A commitment per bytecode OBJECT, computed once and reused.
+ *
+ * `applySeed` registers every contract class on every fresh instance, so every hydration round
+ * recomputed every class's commitment. That is a Poseidon2 hash over the whole packed bytecode,
+ * and it was the largest and fastest-growing part of a round. Measured on mainnet tx 0x2b99566f…
+ * (blocktracer, 2026-12-19): the seeding step went from 0.3 s with 2 contracts to 10.3 s with 9.
+ * The commitment is a pure function of the bytes, and a replay keeps the same `packedBytecode`
+ * object for a class across all its rounds. So this is keyed on the object (a WeakMap: nothing
+ * outlives the replay that holds the buffer), never on a hash or an id, and a different buffer is
+ * always computed afresh.
+ */
+export function memoizeBytecodeCommitment(
+  compute: (packedBytecode: Buffer) => Promise<Fr>,
+): (packedBytecode: Buffer) => Promise<Fr> {
+  const memo = new WeakMap<Buffer, Promise<Fr>>();
+  return (packedBytecode) => {
+    let commitment = memo.get(packedBytecode);
+    if (commitment === undefined) {
+      commitment = compute(packedBytecode);
+      memo.set(packedBytecode, commitment);
+      // A failed computation is not remembered: the next round asks again.
+      commitment.catch(() => memo.delete(packedBytecode));
+    }
+    return commitment;
+  };
 }
+
+const bytecodeCommitment = memoizeBytecodeCommitment(
+  (packedBytecode) => computePublicBytecodeCommitment(packedBytecode));
 
 /** How the AVM decides a contract exists: its address, siloed by the instance registry. */
 export function deploymentNullifier(address: string): Promise<Fr> {
