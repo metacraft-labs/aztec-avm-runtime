@@ -143,7 +143,8 @@ const json = argv.includes('--json');
 // keyless `TxFileStore`: the node supplies everything about the block, the store supplies the body,
 // located from the published network config and the node's own `getNodeInfo`, and every body is
 // verified (its label, its data's recomputed hash and its calldata hashes) or REFUSED BY NAME. The
-// whole mechanism, and the reasons for each part of it, live in `body_store.mjs`.
+// whole mechanism, and the reasons for each part of it, live in `body_store.mjs`, which
+// `replay_block.mjs --body-store` uses too: one code path for both drivers.
 const bodyStoreArg = arg('body-store');
 const bodyFile = arg('body-file');
 

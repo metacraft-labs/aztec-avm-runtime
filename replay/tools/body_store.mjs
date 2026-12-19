@@ -1,6 +1,8 @@
-// body_store.mjs — the keyless TxFileStore join for a driver that reads below the finalized tip:
-// `replay_settled_transaction.mjs --body-store` (one transaction). ONE code path, so every driver
-// that reads a body from the store verifies it the same way and refuses it under the same name.
+// body_store.mjs — the keyless TxFileStore join, shared by the two drivers that read below the
+// finalized tip: `replay_settled_transaction.mjs --body-store` (one transaction) and
+// `replay_block.mjs --body-store` (every transaction of a block). ONE code path, so a body the
+// block driver accepts is a body the single-transaction driver would have accepted, and a body one
+// of them refuses the other refuses under the same name.
 //
 // ---- HOW A TRANSACTION BELOW THE FINALIZED TIP IS STILL REPLAYABLE ------------------------------
 //
@@ -358,5 +360,72 @@ export function bodyStoreFetch(inner, answer) {
     const byId = new Map(collected.map(r => [r?.id, r]));
     const ordered = requests.map(r => byId.get(r?.id)).filter(r => r !== undefined);
     return { response: isBatch ? ordered : ordered[0], headers };
+  };
+}
+
+/**
+ * The block driver's prefetch: every body of a block, fetched and verified BEFORE the block pass,
+ * so that a body the store refuses is a NAMED per-transaction refusal (`BodyStoreRefused`) rather
+ * than a transport failure. A throw inside a `JsonRpcFetch` reaches the caller as
+ * `NodeUnreachable` (node_client.ts wraps every fetch failure), which would name the wrong thing.
+ *
+ * Returns `served` (hash -> `getTxByHash` result, for `bodyStoreFetch`'s `answer`), `refused`
+ * (hash -> the `BodyStoreRefused`), and `absent` (hashes the store answered 404 for; the node is
+ * asked, and its null is the engine's own `SettledTransactionNotFound`).
+ */
+export async function prefetchBlockBodies(txHashes, fetchBody, options = {}) {
+  const served = new Map();
+  const refused = new Map();
+  const absent = [];
+  // A GET that throws (DNS, TLS, a reset) is a fact about the run for THIS body, named as
+  // `unavailable`, not a reason to lose the whole block. The verification path is not wrapped: a
+  // fault there is this tool's, and it propagates.
+  const guarded = async (key) => {
+    try { return await fetchBody(key); } catch (err) {
+      if (err instanceof BodyStoreRefused) throw err;
+      throw new BodyStoreRefused('unavailable',
+        `the store GET for ${key} failed before any answer: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+  for (const hash of txHashes) {
+    const key = hash.toLowerCase();
+    try {
+      const result = await resolveBody(key, guarded, options);
+      if (result === undefined) absent.push(key); else served.set(key, result);
+    } catch (err) {
+      if (!(err instanceof BodyStoreRefused)) throw err;
+      refused.set(key, err);
+    }
+  }
+  return { served, refused, absent };
+}
+
+/**
+ * The block driver's store join: a client whose `getTxByHash` is answered from bodies PREFETCHED
+ * and verified by `prefetch(hashes)`, and from the node for everything else.
+ *
+ * `makeClient(fetchImpl)` builds the client over the shim (`createReplayNodeClient({ url,
+ * fetchImpl })` in the driver); `inner` is the node transport the shim forwards to. A body the
+ * store answered 404 for is forwarded without a second GET. A hash nobody prefetched is resolved
+ * live through the same `resolveBody`, so nothing reaches the AVM unverified even off the
+ * prefetch path.
+ */
+export function createBlockBodyCache({ inner, makeClient, fetchBody, log = console.error, prefix = 'replay' }) {
+  const served = new Map();
+  const absent = new Set();
+  const answer = async (key) => {
+    if (served.has(key)) return served.get(key);
+    if (absent.has(key)) return undefined;
+    return resolveBody(key, fetchBody, { log, prefix });
+  };
+  const client = makeClient(bodyStoreFetch(inner, answer));
+  return {
+    client,
+    async prefetch(hashes) {
+      const result = await prefetchBlockBodies(hashes, fetchBody, { log, prefix });
+      for (const [k, v] of result.served) served.set(k, v);
+      for (const k of result.absent) absent.add(k);
+      return result;
+    },
   };
 }

@@ -7,8 +7,8 @@
 //
 // Usage:
 //   node --experimental-wasm-exnref tools/replay_block.mjs --url <rpc> --module <avm.wasm>
-//        (--block N | --blocks <file, one number per line>)
-//        [--control overlay-off|drop-predecessor|perturb|reorder|leak-own] [--json]
+//        (--block N | --blocks <file, one number per line, `#` comments allowed>)
+//        [--body-store auto|<base>] [--control overlay-off|drop-predecessor|perturb|reorder|leak-own] [--json]
 //
 // --control applies ONE of L6's controls to every transaction at k > 0 (k = 0 is replayed as is).
 // The body controls must be refused as `IntraBlockOverlayInconsistent` before any replay; `leak-own`
@@ -16,10 +16,17 @@
 // read a predecessor's write (`intraBlock.readsPredecessorEffects` on the row). A control that has
 // nothing to perturb is a `replay-intra-block-control-not-applicable` row, never a pass.
 //
-// NOT YET TAKEN, AND REFUSED BY NAME RATHER THAN IGNORED: `--body-store` and `--ct-dir`. The keyless
-// body store and the .ct writer live in `replay_settled_transaction.mjs` and are not factored out
-// for a second driver; a run below the finalized tip therefore reports `below-finalized` rows, and
-// no container is written. `run_intra_block_live.sh` states both as NOT COVERED.
+// --body-store auto|<base>: for every block AT OR BELOW THE FINALIZED TIP, each transaction body
+// of the block is fetched from Aztec's published keyless TxFileStore and verified (its label, its
+// recomputed hash, its calldata binding) before the block is replayed, through the SAME code as
+// `replay_settled_transaction.mjs --body-store` (`body_store.mjs`). A body that fails is that
+// transaction's named refusal (`body-store-refused`); one the store has no object for is asked of
+// the node, whose null is `SettledTransactionNotFound`. Without it, such a block's rows are
+// `below-finalized`. Blocks above the finalized tip never touch the store.
+//
+// NOT YET TAKEN, AND REFUSED BY NAME RATHER THAN IGNORED: `--body-file` and `--ct-dir`. The .ct
+// writer lives in `replay_settled_transaction.mjs` and is not factored out for a second driver, so
+// no container is written; `run_intra_block_live.sh` states that as NOT COVERED.
 //
 // Exit 0 when every named block was processed (whatever its rows say — the assertions are the
 // caller's), 2 on bad arguments, 1 when a block could not be read at all.
@@ -28,24 +35,30 @@ import './runtime_crash_guard.mjs';
 
 import { readFile } from 'node:fs/promises';
 
+import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+
 import {
   INTRA_BLOCK_CONTROLS,
   createReplayNodeClient,
-  encodeReplayInputs,
   readReplayableWindow,
-  replayBlockPass,
 } from '../src/index.ts';
 import { createNodeAvmHost } from './node_avm_host.ts';
+import { createBlockBodyCache, createBodyFetcher } from './body_store.mjs';
+import { replayBlocks } from './block_replay.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 && i + 1 < argv.length ? argv[i + 1] : d; };
 const die = (msg) => { console.error(`replay-block: ${msg}`); process.exit(2); };
 
-for (const unsupported of ['body-store', 'body-file', 'ct-dir']) {
+for (const unsupported of ['body-file', 'ct-dir']) {
   if (argv.includes(`--${unsupported}`)) {
     die(`--${unsupported} is not taken by this driver yet (it lives in replay_settled_transaction.mjs `
       + 'and is not factored out). Refusing rather than running without it.');
   }
+}
+const bodyStoreArg = arg('body-store');
+if (argv.includes('--body-store') && (bodyStoreArg === undefined || bodyStoreArg.startsWith('--'))) {
+  die('--body-store takes `auto` or a store base URL');
 }
 const url = arg('url');
 const modulePath = arg('module', process.env.AVM_WASM_PATH);
@@ -61,7 +74,8 @@ const blocks = [];
 if (arg('block') !== undefined) blocks.push(Number(arg('block')));
 if (arg('blocks') !== undefined) {
   for (const line of (await readFile(arg('blocks'), 'utf8')).split('\n')) {
-    if (line.trim() !== '') blocks.push(Number(line.trim()));
+    const text = line.replace(/#.*$/, '').trim();
+    if (text !== '') blocks.push(Number(text));
   }
 }
 if (blocks.length === 0 || blocks.some((b) => !Number.isInteger(b) || b < 1)) {
@@ -72,32 +86,25 @@ const client = createReplayNodeClient({ url });
 const host = await createNodeAvmHost(modulePath);
 const window = await readReplayableWindow(client);
 
-const passes = [];
-let unreadable = 0;
-for (const n of blocks) {
-  const full = await client.getBlock(n, { includeTransactions: true });
-  if (full === undefined || full === null || full.body?.txEffects === undefined) {
-    console.error(`replay-block: block ${n}: getBlock(${n}, { includeTransactions: true }) returned no body`);
-    passes.push({ blockNumber: n, unreadable: true });
-    unreadable += 1;
-    continue;
-  }
-  const pass = await replayBlockPass(client, host, client, encodeReplayInputs, {
-    blockNumber: n,
-    effects: full.body.txEffects,
-    blockState: full.header.state,
-    finalized: window.finalized,
-    ...(control === undefined ? {} : { control }),
-    onOutcome: (o) => console.error(`replay-block: ${n}[${o.txIndexInBlock}] ${o.txHash.slice(0, 18)}… `
-      + `${o.kind.toUpperCase()}${o.refusalKind ? ` ${o.refusalKind}` : ''}`
-      + `${o.reproduced === undefined ? '' : ` reproduced=${o.reproduced}`}`),
-  });
-  console.error(`replay-block: block ${n}: boundary ${pass.block.boundary.status}, `
-    + `${pass.block.checkedByC1}/${pass.block.transactions} link(s) checked by C1`);
-  passes.push({ blockNumber: n, block: pass.block, outcomes: pass.outcomes });
-}
+/** Every body-store GET this run made, and what each one was (body_store.mjs). */
+const bodyStoreCalls = { gets: 0, verified: 0, outcomes: [] };
+const bodyStore = bodyStoreArg === undefined ? undefined : createBlockBodyCache({
+  inner: defaultFetch,
+  makeClient: (fetchImpl) => createReplayNodeClient({ url, fetchImpl }),
+  fetchBody: createBodyFetcher({
+    getNodeInfo: () => client.getNodeInfo(), bodyStore: bodyStoreArg, calls: bodyStoreCalls,
+    prefix: 'replay-block',
+  }),
+  prefix: 'replay-block',
+});
 
-const report = { url, control: control ?? null, window, blocks: passes };
+const { passes, unreadable } = await replayBlocks({
+  client, host, blocks, window, ...(control === undefined ? {} : { control }),
+  ...(bodyStore === undefined ? {} : { bodyStore }),
+});
+
+const report = { url, control: control ?? null, window, bodyStore: bodyStoreArg === undefined ? null : bodyStoreCalls,
+  blocks: passes };
 const replacer = (_k, v) => (typeof v === 'bigint' ? v.toString() : v);
 if (json) {
   console.log(JSON.stringify(report, replacer, 2));

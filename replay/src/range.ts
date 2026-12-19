@@ -48,8 +48,14 @@ import type { BlockNumber } from '@aztec-labs/foundation/branded-types';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
 import type { ReplayNodeClient } from './node_client.ts';
-import { fetchIntraBlockBody, fetchSettledTransaction, type SettledTransaction } from './settled_transaction.ts';
 import {
+  fetchIntraBlockBody,
+  fetchSettledTransaction,
+  publicCallTargets,
+  type SettledTransaction,
+} from './settled_transaction.ts';
+import {
+  deploymentNullifier,
   replaySettledTransaction,
   type IntraBlockReplayInput,
   type ReplayAvmHost,
@@ -154,6 +160,17 @@ export type TransactionOutcome = {
     readonly leavesFromPredecessors: number;
     readonly readsPredecessorEffects: boolean;
   };
+  /**
+   * L6 (implementation finding 5): the contracts this transaction calls AND deploys — those whose
+   * deployment nullifier (`deploymentNullifier`) is among the transaction's OWN nullifiers: its
+   * declared public call targets, plus the contracts the hydration loop discovered for a `replayed`
+   * row. Non-empty `contracts` is a deploy-and-call subject, which the heavy run reports in its own
+   * row, never folded into the totals. PRESENT ONCE THE TRANSACTION'S BODY WAS READ (with
+   * `contracts: []` when it deploys nothing it calls); ABSENT on a row refused before that
+   * (below-finalized, a failed C2, a body the store refused, a body the node did not serve), which
+   * therefore cannot be classified and is counted as such.
+   */
+  readonly deployAndCall?: { readonly contracts: readonly string[] };
 };
 
 /**
@@ -335,6 +352,14 @@ export type BlockPassOptions = {
    * mismatch wherever the replay read a predecessor's write. k = 0 is replayed unperturbed.
    */
   readonly control?: IntraBlockControl;
+  /**
+   * Transactions whose BODY was refused before the pass, by transaction hash (lowercase): each is a
+   * `failed` row carrying that refusal's own kind, before any fetch or replay of it. The block
+   * driver's `--body-store` prefetch fills it with `BodyStoreRefused` (a body whose label, data hash
+   * or calldata binding does not verify). The block's effects, and so every later overlay, are
+   * unaffected: they come from the block body, not from transaction bodies.
+   */
+  readonly bodyRefusals?: ReadonlyMap<string, unknown>;
 };
 
 /**
@@ -419,15 +444,35 @@ export async function replayBlockPass(
       continue;
     }
 
+    const bodyRefusal = options.bodyRefusals?.get(base.txHash.toLowerCase());
+    if (bodyRefusal !== undefined) { refused(bodyRefusal); continue; }
+
+    // Finding 5's row: does this transaction deploy a contract it calls? Known once its BODY is in
+    // hand, which is the first call `fetchSettledTransaction` makes; the body is observed on its
+    // way through (no extra node call), so a row refused later — contract resolution, the replay —
+    // still carries the tag. A `replayed` row adds what the hydration loop discovered, below.
+    const ownNullifiers = options.effects[index]!.nullifiers;
+    let declaredDeployAndCall: string[] = [];
+    let bodyRead = false;
+    const tagged = (contracts: readonly string[]) => (bodyRead ? { deployAndCall: { contracts } } : {});
+    const refusedAfterFetch = (err: unknown) => record({ ...base, kind: 'failed', replayedRevertCode: undefined,
+      reproduced: undefined, instructionsExecuted: undefined, refusalKind: kindOf(err), detail: messageOf(err),
+      ...tagged(declaredDeployAndCall) });
+
     let settled: SettledTransaction;
     try {
-      settled = await fetchSettledTransaction(client, TxHash.fromString(base.txHash), { pinToSettlingBlock: true });
-    } catch (err) { refused(err); continue; }
+      settled = await fetchSettledTransaction(observingBody(client, async (tx) => {
+        declaredDeployAndCall = await deployedAndCalled(ownNullifiers,
+          publicCallTargets(tx).map((a) => a.toString()));
+        bodyRead = true;
+      }), TxHash.fromString(base.txHash), { pinToSettlingBlock: true });
+    } catch (err) { refusedAfterFetch(err); continue; }
 
     if (!settled.publicHalf.present) {
       record({ ...base, kind: 'no-public-half', replayedRevertCode: undefined, reproduced: undefined,
         instructionsExecuted: undefined, refusalKind: undefined,
-        detail: `${settled.publicHalf.reason} Its effects still feed every later transaction's overlay.` });
+        detail: `${settled.publicHalf.reason} Its effects still feed every later transaction's overlay.`,
+        ...tagged(declaredDeployAndCall) });
       continue;
     }
 
@@ -435,7 +480,7 @@ export async function replayBlockPass(
     try {
       intraBlock = verified === undefined ? undefined
         : await controlledInput(client, verified, body!, index, index === 0 ? undefined : options.control);
-    } catch (err) { refused(err); continue; }
+    } catch (err) { refusedAfterFetch(err); continue; }
 
     let outcome: ReplayOutcome;
     try {
@@ -443,7 +488,7 @@ export async function replayBlockPass(
         { l1ToL2MessageSource: client, ...(intraBlock === undefined ? {} : { intraBlock }) });
     } catch (err) {
       // ISOLATED: the block continues. The row says which transaction and why.
-      refused(err);
+      refusedAfterFetch(err);
       continue;
     }
 
@@ -458,7 +503,9 @@ export async function replayBlockPass(
         overlay: outcome.intraBlock.overlay,
         leavesFromPredecessors: outcome.intraBlock.leaves.length,
         readsPredecessorEffects: reads.slots.length + reads.nullifiers.length > 0,
-      } });
+      },
+      ...tagged(await deployedAndCalled(ownNullifiers,
+        [...settled.contracts.map((c) => c.address.toString()), ...outcome.seed.contracts.keys()])) });
   }
 
   const checkedByC1 = outcomes.filter((o) => o.kind === 'replayed' && o.reproduced === true).length;
@@ -495,6 +542,46 @@ async function controlledInput(
     default:
       return { verified: await verifyIntraBlockBody(client, perturbBodyForControls(body, index, control)) };
   }
+}
+
+/**
+ * `client`, with `fetchSettledTx`'s answer handed to `observe` before it is returned. Every other
+ * member is the client's own, bound to it. The call is made exactly once, as without the wrapper.
+ */
+function observingBody(
+  client: ReplayNodeClient,
+  observe: (tx: Awaited<ReturnType<ReplayNodeClient['fetchSettledTx']>>) => Promise<void>,
+): ReplayNodeClient {
+  return new Proxy(client, {
+    get(target, prop, receiver) {
+      if (prop === 'fetchSettledTx') {
+        return async (txHash: TxHash) => {
+          const tx = await target.fetchSettledTx(txHash);
+          await observe(tx);
+          return tx;
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+/**
+ * The contracts among `called` whose deployment nullifier is one of `ownNullifiers`: the ones this
+ * transaction deploys AND calls. Lowercase, deduplicated, in first-seen order.
+ */
+async function deployedAndCalled(
+  ownNullifiers: readonly { toString(): string }[],
+  called: readonly string[],
+): Promise<string[]> {
+  const own = new Set(ownNullifiers.map((n) => n.toString().toLowerCase()));
+  if (own.size === 0) return [];
+  const out: string[] = [];
+  for (const address of new Set(called.map((a) => a.toLowerCase()))) {
+    if (own.has((await deploymentNullifier(address)).toString().toLowerCase())) out.push(address);
+  }
+  return out;
 }
 
 /** A thrown value's own discriminant, never a message parsed for one. */
