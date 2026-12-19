@@ -1134,6 +1134,13 @@ test-locked-bb:
 # patch's sha256 and the codetracer-pm commit five come from, the fork commit, the prepared tree's
 # hash), the digests and both tree hashes are recomputed here without a build, and only the publish
 # tree reads the anchor. The second line runs three negative controls. Light: no build, no checkout.
+# Every package path replay/tools/build_browser_bundle.mjs spells out names a package replay's
+# package-lock.json installs (and exists, when replay/node_modules does). The old @aztec/ scope made
+# the bundle refuse to start after a successful npm ci. Second line: the negative control.
+test-replay-bundle-paths:
+    @verification/test_replay_bundle_paths_are_installed.sh
+    @verification/test_replay_bundle_paths_are_installed.sh --mutate
+
 verify-v6-publish-anchor:
     @verification/verify_v6_publish_anchor.sh
     @verification/verify_v6_publish_anchor.sh --mutate

@@ -68,8 +68,8 @@ const ESBUILD = [
 ].find(existsSync);
 if (!ESBUILD) fail('no esbuild in spike/ or diffsim/ node_modules. Remedy: npm ci in one of them.');
 
-if (!existsSync(path.join(REPLAY, 'node_modules/@aztec/stdlib'))) {
-  fail(`replay's @aztec packages are not installed. Remedy: cd ${REPLAY} && npm ci`);
+if (!existsSync(path.join(REPLAY, 'node_modules/@aztec-labs/stdlib'))) {
+  fail(`replay's @aztec-labs packages are not installed. Remedy: cd ${REPLAY} && npm ci`);
 }
 
 // Asserted present rather than assumed: a missing alias target makes esbuild resolve the BUILTIN
@@ -116,9 +116,9 @@ const SHIMS = {
   // both point at REPLAY's install, so there is still exactly one `Fr` class in the graph, which
   // `verify_browser_replay_dd9_clean` asserts.
   '@aztec-labs/foundation/curves/bn254':
-    path.join(REPLAY, 'node_modules/@aztec/foundation/dest/curves/bn254/index.js'),
+    path.join(REPLAY, 'node_modules/@aztec-labs/foundation/dest/curves/bn254/index.js'),
   '@aztec-labs/foundation/serialize':
-    path.join(REPLAY, 'node_modules/@aztec/foundation/dest/serialize/index.js'),
+    path.join(REPLAY, 'node_modules/@aztec-labs/foundation/dest/serialize/index.js'),
 };
 for (const [name, file] of Object.entries(SHIMS)) {
   if (!existsSync(file)) fail(`the shim for '${name}' does not exist: ${file}`);
