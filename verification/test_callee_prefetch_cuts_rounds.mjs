@@ -20,7 +20,8 @@
 //      prefetched and its nullifier is not seeded;
 //   5. each candidate's deployment record is asked for at most once over the whole run;
 //   6. SAFETY: a deployed contract that is prefetched but never called leaves the outcome exactly as
-//      it is without it (and it WAS prefetched, so the arm is not vacuous);
+//      it is without it, and is NOT in the reported seed (the recording's contracts and artifacts);
+//      it WAS prefetched, so the arm is not vacuous;
 //   7. SAFETY: a candidate whose deployment nullifier exists but whose returned instance is another
 //      address's is not admitted.
 import assert from 'node:assert/strict';
@@ -192,10 +193,19 @@ await arm('6. SAFETY: a prefetched contract the transaction never calls leaves t
   const extra = await run([...CALLEES, EXTRA], CALLEES);
   const pre = extra.seen.flatMap((r) => r.prefetchedContracts ?? []).map((a) => a.toLowerCase());
   assert.ok(pre.includes(EXTRA), 'the never-called contract was not prefetched: the arm would test nothing');
-  const view = (o) => JSON.stringify({ revertCode: o.revertCode, rounds: o.rounds.length,
+  // Not the round count: dropping the uncalled contract costs one more round by design.
+  const view = (o) => JSON.stringify({ revertCode: o.revertCode,
     instructions: o.instructionsExecuted, result: o.result, steps: o.steps, verdict: o.verdict },
     (_, v) => (typeof v === 'bigint' ? v.toString() : v));
   assert.equal(view(extra.outcome), view(plain.outcome));
+  // ...AND IT IS NOT IN THE REPORTED SEED, which is what the recording registers and lists as its
+  // artifacts. (Measured: before this rule a never-called prefetched contract changed a mainnet
+  // recording, 0x1c2efabe… at block 85,446, by being listed and registered.)
+  const contracts = (o) => [...o.seed.contracts.keys()].sort().join();
+  const nullifiers = (o) => [...o.seed.nullifiers.keys()].sort().join();
+  assert.ok(!extra.outcome.seed.contracts.has(EXTRA), 'the never-called contract is still registered in the reported seed');
+  assert.equal(contracts(extra.outcome), contracts(plain.outcome), 'the reported seed registers different contracts');
+  assert.equal(nullifiers(extra.outcome), nullifiers(plain.outcome), 'the reported seed holds different nullifiers');
 });
 
 await arm('7. SAFETY: a deployed address whose returned instance is another contract is not admitted', async () => {

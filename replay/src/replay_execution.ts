@@ -576,6 +576,10 @@ async function hydrateAndReplay(
   const seed = emptySeed();
   const rounds: HydrationRound[] = [];
   const triedCandidates = new Set<string>();
+  // Prefetched contracts the AVM never asks about are dropped before the outcome is reported (see
+  // `dropUncalledPrefetches`); these two remember what was prefetched and what the AVM asked.
+  const prefetchedNullifier = new Map<string, string | null>();
+  const askedNullifiers = new Set<string>();
   let lastInstance: ReplayAvmInstance | undefined;
   let lastOutcome: { revertCode: number; result: Record<string, unknown> } | undefined;
 
@@ -630,7 +634,9 @@ async function hydrateAndReplay(
     // (`prefetchCandidateContracts`), so a transaction calling N contracts does not take N rounds.
     const prefetched = options.discovery === undefined || options.prefetchCallees === false
       ? { added: 0, addresses: [] as string[] }
-      : await prefetchCandidateContracts(options.discovery, source, parent, settled, seed, triedCandidates);
+      : await prefetchCandidateContracts(options.discovery, source, parent, settled, seed, triedCandidates,
+        prefetchedNullifier);
+    for (const q of queries) if (q.treeId === MerkleTreeId.NULLIFIER_TREE) askedNullifiers.add(q.value.toLowerCase());
 
     const record: HydrationRound = {
       round, queries: queries.length, added: answered.added,
@@ -671,6 +677,15 @@ async function hydrateAndReplay(
       // that would be reported.
       checkConvergedL1ToL2Reads(settled, outcome.result, instance.l1ToL2MessageReads?.() ?? null,
         seed.l1ToL2Messages);
+      // A PREFETCHED CONTRACT THE TRANSACTION NEVER CALLED IS NOT PART OF ITS REPLAY. It changed
+      // nothing that executed, but it would be registered in the recording and listed among its
+      // artifacts. So it is dropped, and the run is taken once more without it, which is the run
+      // that is reported. That round cannot add it back: each prefetch candidate is tried once.
+      if (await dropUncalledPrefetches(seed, prefetchedNullifier, askedNullifiers) > 0) {
+        lastInstance = instance;
+        lastOutcome = outcome;
+        continue;
+      }
       return finish(instance, outcome, settled, rounds, seed, parent);
     }
     if (round > 1 && progress === 0 && outcome === undefined) {
@@ -1042,6 +1057,7 @@ async function prefetchCandidateContracts(
   settled: SettledTransaction,
   seed: ResidentSeed,
   tried: Set<string>,
+  prefetched: Map<string, string | null>,
 ): Promise<{ added: number; addresses: string[] }> {
   const already = new Set<string>(settled.contracts.map((c) => c.address.toLowerCase()));
   for (const key of seed.contracts.keys()) already.add(key);
@@ -1079,13 +1095,45 @@ async function prefetchCandidateContracts(
     const instanceAddress = resolution.instance?.address?.toString().toLowerCase();
     if (instanceAddress !== key) continue;
     seed.contracts.set(key, resolution);
+    // The nullifier key is remembered only when THIS pass seeded it, so dropping the contract
+    // later never removes a leaf the AVM's own queries put there.
+    let seededHere: string | null = null;
     if (!seed.nullifiers.has(d.key)) {
       seed.nullifiers.set(d.key, d.nullifier);
       seed.seeded.push({ tree: 'nullifier', nullifier: d.nullifier, fromBlock: parent });
+      seededHere = d.key;
     }
+    prefetched.set(key, seededHere);
     addresses.push(resolution.address);
   }
   return { added: addresses.length, addresses };
+}
+
+/**
+ * Drop every prefetched contract whose deployment nullifier the AVM never asked about, and the
+ * nullifier leaf the prefetch seeded for it. The AVM checks a contract's deployment nullifier
+ * whenever execution reaches it, so a contract that was called was asked about and is kept. Returns
+ * how many were dropped.
+ */
+async function dropUncalledPrefetches(
+  seed: ResidentSeed,
+  prefetched: Map<string, string | null>,
+  asked: ReadonlySet<string>,
+): Promise<number> {
+  let dropped = 0;
+  for (const [address, seededKey] of [...prefetched]) {
+    const key = (await deploymentNullifier(address)).toString().toLowerCase();
+    if (asked.has(key)) continue;
+    seed.contracts.delete(address);
+    if (seededKey !== null) {
+      seed.nullifiers.delete(seededKey);
+      const at = seed.seeded.findIndex((l) => l.tree === 'nullifier' && l.nullifier.toString().toLowerCase() === seededKey);
+      if (at >= 0) seed.seeded.splice(at, 1);
+    }
+    prefetched.delete(address);
+    dropped += 1;
+  }
+  return dropped;
 }
 
 export async function discoverContractsFromSeed(
