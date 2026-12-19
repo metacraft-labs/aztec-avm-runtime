@@ -55,6 +55,28 @@ commit and its own lockfile and `verification/lib_historical_replay.sh` proves o
 that commit is not a cadence bump either — it changes which runtime the floors certify, and needs the
 operator.
 
+## The published module has its own base, `cpp_v6_publish`
+
+`anchors.cpp` (233d8e0993) is the base of every prepared tree, of the vm2 suites and of
+`reference/`. The live chains run protocol v6, and a module built on a V2 tree cannot resolve a live
+contract (contract addresses derive with `DOM_SEP__CONTRACT_ADDRESS_V3` in v6). So the ONE tree the
+node-host job publishes `avm.wasm` from, M12's (`verification/lib_m12_reactor.sh` `m12_tree`), is
+built on `anchors.cpp_v6_publish` (0219f11d81, tag v6.0.0), and nothing else is. Moving `cpp` to v6
+would re-certify every check that reads it; this anchor does not.
+
+Every input of that tree is pinned in the anchor's entry, and `m12_tree` refuses by name when one
+does not match: the base; each of the twelve patches by sha256 in application order, with the
+codetracer-pm commit five of them are read from (`patch_source`; never the moving `latest`); the
+fork commit whose flake is the build toolchain (`fork`; `m6_in_devshell` runs `nix develop` in the
+fork); and the prepared tree's git tree hash, through 0003 and through 0002 for the RED arm
+(`prepared_tree`), checked after every prepare. `verification/verify_v6_publish_anchor.sh` (`just
+verify-v6-publish-anchor`) recomputes the digests and both tree hashes without a build, and checks
+that only the publish tree reads the anchor. Its consumers are `m12_tree` and, through it,
+`verification/test_l7_v6_sim_tests.sh`.
+
+A change to any published input is a change to this entry: new digests, and new tree hashes from
+the same `git read-tree` + `git apply --cached` computation the check repeats.
+
 ## Single source, and what that honestly means
 
 `pins.json` is the only file that **declares** a pin. Three other kinds of file **contain** pin

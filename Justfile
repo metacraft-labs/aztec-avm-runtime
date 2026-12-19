@@ -1130,6 +1130,14 @@ test-locked-bb:
 # path all run; a dead transport is still `replay-node-unreachable`. The second line re-runs the
 # test against copies of the replay with one piece disabled each; every one must make it fail.
 # Light: no network, no build. Linux dev shell (it needs AZTEC_LOCKED_BB).
+# The published avm.wasm's tree has pinned inputs (pins.json, the publish anchor: the v6 base, each
+# patch's sha256 and the codetracer-pm commit five come from, the fork commit, the prepared tree's
+# hash), the digests and both tree hashes are recomputed here without a build, and only the publish
+# tree reads the anchor. The second line runs three negative controls. Light: no build, no checkout.
+verify-v6-publish-anchor:
+    @verification/verify_v6_publish_anchor.sh
+    @verification/verify_v6_publish_anchor.sh --mutate
+
 test-replay-foreign-bb:
     @verification/test_replay_refuses_a_foreign_bb.sh
     @verification/test_replay_refuses_a_foreign_bb.sh --mutate

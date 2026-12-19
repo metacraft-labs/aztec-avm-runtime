@@ -268,10 +268,61 @@ L7_V6_THROUGH="${L7_V6_THROUGH:-3}"
 export L7_V6_PATCH_1 L7_V6_PATCH_2 L7_V6_PATCH_3 L7_V6_THROUGH
 
 # ---------------------------------------------------------------------------
+# THE PUBLISHED TREE'S INPUTS, ALL PINNED: pins.json anchors.cpp_v6_publish.
+#
+# The node-host job publishes avm.wasm from THIS tree, so every input of it is pinned and checked
+# here rather than taken from whatever a checkout happens to hold: the base (v6, 0219f11d81, NOT
+# `cpp`, which stays the v5 base of every other prepared tree), each patch by sha256 in application
+# order (five come from codetracer-pm's upstream-bugs/, the rest from this repository), the fork
+# commit whose flake is the build toolchain, and the prepared tree's git tree hash.
+# m12_publish_pin <field> prints one field: base | fork | tree <through> | patches (path sha256 lines).
+# verify_v6_publish_anchor.sh checks that nothing else in the repository reads this anchor.
+# ---------------------------------------------------------------------------
+m12_publish_pin() {
+  python3 -c '
+import json, sys
+a = json.load(open(sys.argv[1], encoding="utf-8"))["anchors"]["cpp_v6_publish"]
+what = sys.argv[2]
+if what == "base":
+    print(a["commit"])
+elif what == "fork":
+    print(a["fork"]["commit"])
+elif what == "tree":
+    print(a["prepared_tree"]["through_000%s" % sys.argv[3]])
+elif what == "patches":
+    for p in a["patches"]:
+        print(p["path"], p["sha256"])
+else:
+    sys.exit("m12_publish_pin: unknown field %r" % what)
+' "$REPO_ROOT/pins.json" "$@"
+}
+
+# m12_require_pinned_inputs <patch files...> -- die by name unless the fork checkout is at the pinned
+# commit and every patch file has the pinned sha256, in the pinned order.
+m12_require_pinned_inputs() {
+  local want_fork have_fork pins i=0 f want have line
+  want_fork="$(m12_publish_pin fork)" || die "pins.json has no anchors.cpp_v6_publish.fork"
+  have_fork="$(git -C "$FORK_ROOT" rev-parse HEAD 2>/dev/null)"
+  [ "$have_fork" = "$want_fork" ] || die "PUBLISH_FORK_NOT_PINNED: the fork at $FORK_ROOT is at ${have_fork:-nothing}, but the published tree's toolchain is pinned to $want_fork (pins.json anchors.cpp_v6_publish.fork). Check that commit out in the fork."
+  pins="$(m12_publish_pin patches)" || die "pins.json has no anchors.cpp_v6_publish.patches"
+  [ "$#" -le "$(printf '%s\n' "$pins" | grep -c .)" ] \
+    || die "PUBLISH_PATCH_NOT_PINNED: the tree applies $# patches, pins.json pins only $(printf '%s\n' "$pins" | grep -c .) (a red arm applies a pinned prefix, never more)"
+  for f in "$@"; do
+    i=$((i + 1))
+    line="$(printf '%s\n' "$pins" | sed -n "${i}p")"
+    want="${line##* }"
+    have="$(sha256sum "$f" | cut -d' ' -f1)"
+    [ -n "$want" ] && [ "$have" = "$want" ] || die "PUBLISH_PATCH_NOT_PINNED: patch $i ($f) has sha256 $have, pinned ${want:-nothing} (${line% *})"
+  done
+}
+
+# ---------------------------------------------------------------------------
 # m12_tree -> the prepared worktree, or die.
 #
-# 233d8e0993 + the four series patches + the observer patch + M7's, M8's, M9's and M12's overlays,
-# in that order, by `git am` with no -3: each must apply to what precedes it exactly.
+# anchors.cpp_v6_publish (0219f11d81) + the four series patches + the observer patch + M7's, M8's,
+# M9's and M12's overlays + the L1-to-L2 overlay's 0001..000<L7_V6_THROUGH>, in that order, by
+# `git am` with no -3: each must apply to what precedes it exactly. Every input is checked against
+# its pin first, and the prepared tree's hash after. Exports M12_BASE_REV and M12_PATCH_COUNT.
 # ---------------------------------------------------------------------------
 m12_tree() {
   m9_require_patches
@@ -285,12 +336,22 @@ m12_tree() {
   esac
   local p
   for p in "${l7[@]}"; do [ -f "$p" ] || die "an L1-to-L2 overlay patch is missing: $p"; done
-  M12_TREE=$(m6_prepare_tree "$M12_TREE_NAME" \
-    "$M6_PATCH_1" "$M6_PATCH_2" "$M6_PATCH_3" "$M6_PATCH_4" \
+  local -a stack=("$M6_PATCH_1" "$M6_PATCH_2" "$M6_PATCH_3" "$M6_PATCH_4" \
     "$M9_OBSERVER_PATCH" "$M7_PATCH_5" "$M8_PATCH_6" "$M9_PATCH_7" "$M12_PATCH_9" "${l7[@]}")
+  m12_require_pinned_inputs "${stack[@]}"
+  M12_BASE_REV="$(m12_publish_pin base)" || die "pins.json has no anchors.cpp_v6_publish"
+  M12_PATCH_COUNT=${#stack[@]}
+  export M12_BASE_REV M12_PATCH_COUNT
+  # The prepare runs on the PUBLISH base. M6_BASE_REV is assigned for this one call only; every other
+  # prepared tree keeps `cpp`.
+  M12_TREE=$(M6_BASE_REV="$M12_BASE_REV" m6_prepare_tree "$M12_TREE_NAME" "${stack[@]}")
   # A command substitution swallows `die`, so the tree can come back empty and every later
   # `git -C ""` would run in the CALLER's repository. M6 was bitten by exactly this.
   m6_tree_or_die M12_TREE
+  local want_tree have_tree
+  want_tree="$(m12_publish_pin tree "$L7_V6_THROUGH")" || die "pins.json pins no prepared tree for L7_V6_THROUGH=$L7_V6_THROUGH"
+  have_tree="$(git -C "$M12_TREE" rev-parse 'HEAD^{tree}' 2>/dev/null)"
+  [ "$have_tree" = "$want_tree" ] || die "PUBLISH_TREE_MISMATCH: the prepared tree $M12_TREE is git tree ${have_tree:-nothing}, pinned $want_tree (pins.json anchors.cpp_v6_publish.prepared_tree.through_000$L7_V6_THROUGH)"
   export M12_TREE
   printf '%s\n' "$M12_TREE"
 }

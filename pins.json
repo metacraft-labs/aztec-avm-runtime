@@ -18,6 +18,95 @@
       "branch_at_pin": "next",
       "what": "The C++ anchor. Base for every prepared upstream patch (M3, M4, M5, M9, M10), for the AVM_WASM build (M6), and for all reference material under reference/ except historical-protocol-specs/."
     },
+    "cpp_v6_publish": {
+      "repo": "AztecProtocol/aztec-packages",
+      "commit": "0219f11d8133970df3974fe5ae65e006bf8c193a",
+      "short": "0219f11d81",
+      "date": "2026-10-20",
+      "branch_at_pin": "tag v6.0.0",
+      "what": "The base of the PUBLISHED avm.wasm's tree, and of nothing else. The live chains run protocol v6 (contract addresses derive with DOM_SEP__CONTRACT_ADDRESS_V3), so the module the follower runs must be built on a v6 tree, while `cpp` (233d8e0993, a V2 tree) stays the base of every other prepared tree, of the vm2 suites and of reference/. Kept separate so the v5-anchored checks are not re-certified by a move they did not ask for (decision 2026-12-19, provisional pending audit). Every input of the published tree is pinned here: the base, each patch by sha256 in application order, the fork whose dev shell is the build toolchain, and the prepared tree's expected git tree hash.",
+      "consumers": [
+        "verification/lib_m12_reactor.sh m12_tree (the M12 tree the node-host job publishes avm.wasm from, and every check that prepares it)",
+        "verification/test_l7_v6_sim_tests.sh (through m12_tree)"
+      ],
+      "patch_source": {
+        "repo": "metacraft-labs/codetracer-pm",
+        "commit": "a7607eb1ddb88c73282fb05b1c7ed79f0a1102f9",
+        "why": "The five patches whose source is codetracer-pm are read from its upstream-bugs/ at THIS commit, not from the moving branch 'latest' (they are byte-identical at ac5c2030, latest on 2026-12-19). The sha256 of each is pinned below, so a checkout at another commit is accepted only if it holds the same bytes."
+      },
+      "patches": [
+        {
+          "source": "codetracer-pm",
+          "path": "upstream-bugs/aztec-merkle-tree-lmdb-split/0001-refactor-crypto-split-crypto_merkle_tree-from-its-LMD.patch",
+          "sha256": "bfd037ec86aa28811ad4a6649472e093643541781987a0d34a9c1983ce163d96"
+        },
+        {
+          "source": "codetracer-pm",
+          "path": "upstream-bugs/aztec-wasi-sdk-33/0001-build-move-the-wasm-toolchain-from-wasi-sdk-27-to-33.patch",
+          "sha256": "d755f6da0d1b3c15488ff2c05ea2a1e50af86b359c222a90b5e2e46c0b9628f4"
+        },
+        {
+          "source": "codetracer-pm",
+          "path": "upstream-bugs/aztec-bytecode-size-shift-32bit/0001-fix-vm2-widen-before-shifting-in-compute_public_bytec.patch",
+          "sha256": "421287487bbf5492f0e1c0356fa0b0e4570d8db810bb1b51eb0b0e6005d11d19"
+        },
+        {
+          "source": "codetracer-pm",
+          "path": "upstream-bugs/aztec-avm-wasm-cmake/0001-build-wasm-optional-AVM_WASM-and-separate-the-AVM-mod.patch",
+          "sha256": "c21f25531872db40930e9369a60ccaafc7d0db073e1bb0c8efda66a3b9ac01db"
+        },
+        {
+          "source": "codetracer-pm",
+          "path": "upstream-bugs/aztec-execution-observer-hook/0001-feat-vm2-per-instruction-observation-hook-for-the-fas.patch",
+          "sha256": "01f441b79e8721f7513e0d2bc3307a8a65c3e65050a61bc1d47de57258d8154d"
+        },
+        {
+          "source": "this repository",
+          "path": "verification/m7/0001-test-vm2-AVM_SIM_TESTS-the-simulation-side-test-suit.patch",
+          "sha256": "4475d39c080ef27df4e89abaffb4ec989bca19d2a55f1617381a9671beb63986"
+        },
+        {
+          "source": "this repository",
+          "path": "verification/m8/0001-test-vm2-AVM_DIFFERENTIAL-a-native-versus-wasm-diffe.patch",
+          "sha256": "e1fb5bb78c899fec9c763db4aae10e0b64348805b951cebb8da35a1fef74016f"
+        },
+        {
+          "source": "this repository",
+          "path": "verification/m9/0001-test-vm2-step-records-the-upstream-ExecutionEvent-sea.patch",
+          "sha256": "321a1ff6e8000a5f4cde650e18edca86b7730b6e371365ebe596598e94898265"
+        },
+        {
+          "source": "this repository",
+          "path": "verification/m12/0001-test-vm2-AVM_REACTOR-a-standalone-avm.wasm-reactor-a.patch",
+          "sha256": "8c17b50f544ced31ace8d57baf9d1e002e8cb87cd032d2f8fea8fce62a943631"
+        },
+        {
+          "source": "this repository",
+          "path": "verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch",
+          "sha256": "e3b569bcb5f1832094cc0b94bbf5738976a8d8dc49fd897151d7e337c2a6be63"
+        },
+        {
+          "source": "this repository",
+          "path": "verification/l7-v6/0002-test-vm2-L1-to-L2-message-reads-on-the-hint-collecti.patch",
+          "sha256": "74628359ed639eca2172231363586c72034316484738b57c9a0265f2bc4bc5d9"
+        },
+        {
+          "source": "this repository",
+          "path": "verification/l7-v6/0003-fix-vm2-report-L1-to-L2-message-reads-on-the-hint-co.patch",
+          "sha256": "9c91fdad716b429c4b7d4e402c3115b529ca5d10ce23013e6479ade1b7af0c90"
+        }
+      ],
+      "fork": {
+        "repo": "metacraft-labs/aztec-packages",
+        "commit": "68e3265edec08567f358c0cf1469af44dc782d05",
+        "why": "m6_in_devshell runs `nix develop` in FORK_ROOT, so the fork checkout's own flake is the build toolchain (wasi-sdk 33, cmake, clang). It must be at this commit; the branch aztec-avm-runtime-v6 pointed here on 2026-12-19, and it built avm-wasm-0f2fb11e and avm-wasm-4db9abfd."
+      },
+      "prepared_tree": {
+        "through_0003": "677e54172e0dad7675e0cd0f9681551e0588309e",
+        "through_0002": "a96794a7e54541cb8da5ed32c4fea9de38d93769",
+        "how": "git tree hash (HEAD^{tree}) of the base with the patches above applied in order; through_0002 is the RED arm (L7_V6_THROUGH=2). Computed 2026-12-19 with `git read-tree <base>` into a scratch index and `git apply --cached` of each patch, which is the tree `git am` produces; m12_tree verifies it after every prepare."
+      }
+    },
     "ts": {
       "repo": "AztecProtocol/aztec-packages",
       "commit": "3a68d68ac29aaf04fc6251c80a8eb874043cb260",

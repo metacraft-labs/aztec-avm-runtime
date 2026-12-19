@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# verify_v6_publish_anchor — the published avm.wasm's tree has pinned inputs, and only that tree
+# reads them.
+#
+# pins.json anchors.cpp_v6_publish pins every input of the tree the node-host job publishes avm.wasm
+# from (lib_m12_reactor.sh m12_tree): the v6 base 0219f11d81, each patch by sha256 in application
+# order with the codetracer-pm commit five of them come from, the fork commit whose flake is the
+# build toolchain, and the prepared tree's git tree hash (through 0003, and through 0002 for the
+# RED arm). m12_tree enforces them at prepare time. This check holds the PINS themselves to account,
+# without a build and without a checkout:
+#
+#   1. SCOPE. The anchor is a second C++ base beside `cpp`, and it must not become a general one:
+#      only pins.json, lib_m12_reactor.sh (m12_tree, the publish tree), this check and PINS.md name
+#      it, no PROVENANCE.md row cites it, and m12_publish_pin is called only from lib_m12_reactor.sh.
+#      test_l7_v6_sim_tests.sh consumes it through m12_tree.
+#   2. DIGESTS. Every pinned patch has its pinned sha256: this repository's from the working tree,
+#      codetracer-pm's read out of its object store AT THE PINNED COMMIT (git show), so neither a
+#      moving branch nor a dirty checkout can stand in for it.
+#   3. TREES. Both pinned tree hashes are recomputed from the base: `git read-tree <base>` into a
+#      scratch index, then `git apply --cached` of each patch in order, which is the tree `git am`
+#      produces. Nothing is checked out; the fork's object store is only read.
+#   4. NEGATIVE CONTROLS (--mutate): copies of pins.json with one digest changed, with one tree hash
+#      changed, and a copy of the repository listing with one more file naming the anchor, must each
+#      make this check fail.
+#
+# Light: no build, no checkout, no network. It needs the fork (FORK_ROOT) and codetracer-pm
+# (checked out as codetracer-specs or codetracer-pm beside this repository) to hold the pinned
+# commits; it refuses by name when they do not.
+#
+# Run: just verify-v6-publish-anchor   (the recipe also runs --mutate)
+# Usage: verify_v6_publish_anchor.sh [--mutate] [--pins <pins.json>] [--extra-consumer <path>]
+set -uo pipefail
+TEST_NAME="verify_v6_publish_anchor"
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+
+PINS="$REPO_ROOT/pins.json"
+EXTRA=""
+MUTATE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mutate) MUTATE=1 ;;
+    --pins) PINS="$2"; shift ;;
+    --extra-consumer) EXTRA="$2"; shift ;;
+    *) die "unknown argument: $1" ;;
+  esac
+  shift
+done
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/v6-publish.XXXXXX")"
+trap 'rm -rf "$SCRATCH"' EXIT
+
+if [ "$MUTATE" = 1 ]; then
+  echo "== 4. NEGATIVE CONTROLS: each must make this check fail"
+  # The unmutated check must PASS first, or a control that "fails the check" proves nothing.
+  if bash "${BASH_SOURCE[0]}" >"$SCRATCH/baseline.out" 2>&1; then
+    pass "the unmutated check passes"
+  else
+    fail "the unmutated check FAILS, so the controls below would prove nothing: $(grep -m1 FAIL "$SCRATCH/baseline.out")"
+  fi
+  control() { # <label> <args...>
+    local label="$1"; shift
+    if bash "${BASH_SOURCE[0]}" "$@" >"$SCRATCH/$label.out" 2>&1; then
+      fail "control '$label' still PASSES"
+    else
+      pass "control '$label' makes the check fail"
+    fi
+  }
+  mutated_pins() { # <label> <python expression over a = anchors.cpp_v6_publish>
+    python3 - "$REPO_ROOT/pins.json" "$SCRATCH/$1.json" "$2" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+a = d["anchors"]["cpp_v6_publish"]
+exec(sys.argv[3])
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PY
+  }
+  mutated_pins digest 'a["patches"][4]["sha256"] = "0" * 64' || die "could not write the digest control"
+  control digest --pins "$SCRATCH/digest.json"
+  mutated_pins tree 'a["prepared_tree"]["through_0003"] = "0" * 40' || die "could not write the tree control"
+  control tree --pins "$SCRATCH/tree.json"
+  control consumer --extra-consumer "verification/lib_l2_replay.sh"
+  finish
+  exit
+fi
+
+read_pins() {
+  python3 - "$PINS" <<'PY'
+import json, sys
+a = json.load(open(sys.argv[1], encoding="utf-8"))["anchors"]["cpp_v6_publish"]
+print("BASE", a["commit"])
+print("FORK", a["fork"]["commit"])
+print("SOURCE", a["patch_source"]["commit"])
+print("T3", a["prepared_tree"]["through_0003"])
+print("T2", a["prepared_tree"]["through_0002"])
+for p in a["patches"]:
+    print("PATCH", "spec" if p["source"] == "codetracer-pm" else "local", p["path"], p["sha256"])
+PY
+}
+INFO="$(read_pins)" || die "pins.json has no complete anchors.cpp_v6_publish"
+field() { printf '%s\n' "$INFO" | sed -n "s/^$1 //p"; }
+BASE="$(field BASE)"; FORK_PIN="$(field FORK)"; SOURCE="$(field SOURCE)"
+
+echo "== 1. scope: only the publish tree reads the anchor"
+NAMERS="$(git -C "$REPO_ROOT" grep -l 'cpp_v6_publish' -- . | LC_ALL=C sort)"
+[ -n "$EXTRA" ] && NAMERS="$(printf '%s\n%s\n' "$NAMERS" "$EXTRA" | LC_ALL=C sort -u)"
+ALLOWED="PINS.md
+pins.json
+verification/lib_m12_reactor.sh
+verification/verify_v6_publish_anchor.sh"
+UNEXPECTED="$(comm -23 <(printf '%s\n' "$NAMERS") <(printf '%s\n' "$ALLOWED"))"
+assert_eq "no file outside the allowed four names anchors.cpp_v6_publish" "" "$UNEXPECTED"
+assert_contains "lib_m12_reactor.sh does read it" "verification/lib_m12_reactor.sh" "$NAMERS"
+CALLERS="$(git -C "$REPO_ROOT" grep -l 'm12_publish_pin' -- . | grep -v '^verification/verify_v6_publish_anchor.sh$' | LC_ALL=C sort)"
+assert_eq "m12_publish_pin is called only from lib_m12_reactor.sh" "verification/lib_m12_reactor.sh" "$CALLERS"
+assert_eq "no PROVENANCE.md row cites the publish anchor" 0 "$(grep -c 'cpp_v6_publish' "$REPO_ROOT/PROVENANCE.md" 2>/dev/null || true)"
+
+echo "== 2. every pinned patch has its pinned digest"
+SPECS=""
+for d in "$WORKSPACE_ROOT/codetracer-specs" "$WORKSPACE_ROOT/codetracer-pm"; do
+  git -C "$d" cat-file -e "$SOURCE^{commit}" 2>/dev/null && { SPECS="$d"; break; }
+done
+[ -n "$SPECS" ] || die "neither codetracer-specs nor codetracer-pm beside this repository holds the pinned patch-source commit $SOURCE (fetch it)"
+git -C "$FORK_ROOT" cat-file -e "$BASE^{commit}" 2>/dev/null || die "the fork at $FORK_ROOT does not hold the publish base $BASE"
+git -C "$FORK_ROOT" cat-file -e "$FORK_PIN^{commit}" 2>/dev/null || die "the fork at $FORK_ROOT does not hold the pinned fork commit $FORK_PIN (fetch it)"
+note "patch source $SPECS at $SOURCE; fork $FORK_ROOT (pinned $FORK_PIN, base $BASE)"
+i=0
+while read -r kind path want; do
+  i=$((i + 1)); f="$SCRATCH/$(printf '%02d' "$i").patch"
+  if [ "$kind" = spec ]; then
+    git -C "$SPECS" show "$SOURCE:$path" >"$f" 2>/dev/null || { fail "patch $i ($path) is not in codetracer-pm at $SOURCE"; continue; }
+  else
+    cp "$REPO_ROOT/$path" "$f" 2>/dev/null || { fail "patch $i ($path) is not in this repository"; continue; }
+  fi
+  assert_eq "patch $i ($(basename "$(dirname "$path")")/$(basename "$path" | cut -c1-40)…) has its pinned sha256" "$want" "$(sha256sum "$f" | cut -d' ' -f1)"
+done < <(field PATCH)
+N=$i
+assert_eq "twelve patches are pinned (nine M12 + three L1-to-L2)" 12 "$N"
+
+echo "== 3. the pinned trees are what the pinned patches give on the pinned base"
+export GIT_INDEX_FILE="$SCRATCH/index"
+git -C "$FORK_ROOT" read-tree "$BASE" || die "git read-tree $BASE failed"
+TREE2=""
+for j in $(seq 1 "$N"); do
+  git -C "$FORK_ROOT" apply --cached "$SCRATCH/$(printf '%02d' "$j").patch" 2>"$SCRATCH/apply.err" \
+    || { fail "patch $j does not apply to what precedes it: $(head -1 "$SCRATCH/apply.err")"; break; }
+  [ "$j" = $((N - 1)) ] && TREE2="$(git -C "$FORK_ROOT" write-tree)"
+done
+TREE3="$(git -C "$FORK_ROOT" write-tree)"
+unset GIT_INDEX_FILE
+assert_eq "through 0002 (the RED arm's tree)" "$(field T2)" "$TREE2"
+assert_eq "through 0003 (the published tree)" "$(field T3)" "$TREE3"
+
+finish

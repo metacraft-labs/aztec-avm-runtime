@@ -53,8 +53,8 @@ note "work directory: $M12_WORK"
 m12_tree >/dev/null
 note "tree: $M12_TREE ($(git -C "$M12_TREE" rev-parse --short HEAD))"
 
-assert_eq "the tree is $M6_BASE_REV + exactly nine patches" \
-  9 "$(git -C "$M12_TREE" rev-list --count "$M6_BASE_REV..HEAD")"
+assert_eq "the tree is $M12_BASE_REV (the publish base) + exactly $M12_PATCH_COUNT patches" \
+  "$M12_PATCH_COUNT" "$(git -C "$M12_TREE" rev-list --count "$M12_BASE_REV..HEAD")"
 assert_file "M12's overlay patch is the artefact under test" "$M12_PATCH_9"
 
 # The option's DEFAULT comes from the patch, not from a cache. Asserting what the thing SETS,
