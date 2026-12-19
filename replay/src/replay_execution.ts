@@ -391,6 +391,12 @@ export type ReplayOptions = {
    */
   readonly prefetchCallees?: boolean;
   /**
+   * The first round that prefetches (default `PREFETCH_FROM_ROUND`). A transaction that converges
+   * before it is replayed exactly as without the prefetch; one still discovering callees by then is
+   * the case the prefetch is for.
+   */
+  readonly prefetchFromRound?: number;
+  /**
    * L6: THE BLOCK BODY THE INTRA-BLOCK OVERLAY IS BUILT FROM. Required for a transaction at index
    * k > 0 — without it the replay refuses as `IntraBlockPredecessorsUnavailable` — and optional at
    * k = 0, whose overlay is empty but whose body still tells which contracts a SUCCESSOR deployed.
@@ -470,6 +476,16 @@ export type ReplayOutcome = {
  * and the state a transaction can read is finite.
  */
 export const DEFAULT_MAX_ROUNDS = 64;
+
+/**
+ * PREFETCH ONLY WHEN DISCOVERY HAS PROVED SEQUENTIAL. Most transactions converge in 2–4 rounds, and
+ * for them a prefetch costs rounds instead of saving them: a never-called candidate is dropped, and
+ * the seed is reordered, each with one more full run (`dropUncalledPrefetches`,
+ * `reorderSeedAsDiscovered`). Measured on mainnet 0x1c2efabe… (block 85,446): 4 rounds without the
+ * prefetch, 6 with it from round 1, identical recordings. From round 3 on, such rows never prefetch,
+ * while a row that needed 22 rounds still collapses to a handful.
+ */
+export const PREFETCH_FROM_ROUND = 3;
 
 /**
  * Re-execute a settled transaction against the state it saw.
@@ -580,6 +596,8 @@ async function hydrateAndReplay(
   // `dropUncalledPrefetches`); these two remember what was prefetched and what the AVM asked.
   const prefetchedNullifier = new Map<string, string | null>();
   const askedNullifiers = new Set<string>();
+  let openingNullifiers: readonly string[] = [];
+  let reordered = false;
   let lastInstance: ReplayAvmInstance | undefined;
   let lastOutcome: { revertCode: number; result: Record<string, unknown> } | undefined;
 
@@ -614,6 +632,7 @@ async function hydrateAndReplay(
       // write set was necessarily reachable, and M29 established that the AVM decides a contract
       // EXISTS by looking for its address nullifier.
       await seedOpeningPosition(source, parent, settled, seed, excluded.nullifiers, view);
+      openingNullifiers = [...seed.nullifiers.keys()];
     }
 
     const answered = await answerQueries(source, parent, queries, seed, excluded, view);
@@ -633,6 +652,7 @@ async function hydrateAndReplay(
     // ...AND EVERY OTHER ONE ALREADY IN VIEW, admitted by the chain's deployment record
     // (`prefetchCandidateContracts`), so a transaction calling N contracts does not take N rounds.
     const prefetched = options.discovery === undefined || options.prefetchCallees === false
+      || round < (options.prefetchFromRound ?? PREFETCH_FROM_ROUND)
       ? { added: 0, addresses: [] as string[] }
       : await prefetchCandidateContracts(options.discovery, source, parent, settled, seed, triedCandidates,
         prefetchedNullifier);
@@ -685,6 +705,21 @@ async function hydrateAndReplay(
         lastInstance = instance;
         lastOutcome = outcome;
         continue;
+      }
+      // AND THE SEED IS PUT BACK IN THE ORDER DISCOVERY ALONE WOULD HAVE BUILT IT. The nullifier tree
+      // is an indexed tree: the order leaves are inserted fixes their indices, and the recording
+      // carries them. Without the prefetch, each callee's deployment nullifier is seeded in the round
+      // execution first reaches it, which is execution order; the prefetch seeds them in candidate
+      // order. Measured: same execution, 2,715 recording bytes different (mainnet 0x1c2efabe…). So
+      // when the prefetch contributed anything, the seed is reordered (opening seed first, then
+      // by first appearance in this converged run's queries) and the run is taken once more.
+      if (prefetchedNullifier.size > 0 && !reordered) {
+        reordered = true;
+        if (await reorderSeedAsDiscovered(seed, openingNullifiers, queries)) {
+          lastInstance = instance;
+          lastOutcome = outcome;
+          continue;
+        }
       }
       return finish(instance, outcome, settled, rounds, seed, parent);
     }
@@ -1134,6 +1169,54 @@ async function dropUncalledPrefetches(
     dropped += 1;
   }
   return dropped;
+}
+
+/**
+ * Reorder the seed's nullifiers, and its discovered contracts, into the order a run without the
+ * prefetch inserts them: the opening seed first (as it was), then by first appearance in `queries`
+ * (the converged run's own reads, in execution order), then anything else as it was. Contracts
+ * follow their deployment nullifier's position. Returns whether anything moved.
+ */
+async function reorderSeedAsDiscovered(
+  seed: ResidentSeed,
+  opening: readonly string[],
+  queries: readonly WorldStateQuery[],
+): Promise<boolean> {
+  const rank = new Map<string, number>();
+  opening.forEach((k, i) => rank.set(k, i));
+  let next = opening.length;
+  for (const q of queries) {
+    if (q.treeId !== MerkleTreeId.NULLIFIER_TREE) continue;
+    const k = q.value.toLowerCase();
+    if (!rank.has(k)) rank.set(k, next++);
+  }
+  const order = (keys: string[], keyOf: (k: string) => string) => {
+    const at = new Map(keys.map((k, i) => [k, i]));
+    return [...keys].sort((a, b) => {
+      const ra = rank.get(keyOf(a)) ?? Number.MAX_SAFE_INTEGER;
+      const rb = rank.get(keyOf(b)) ?? Number.MAX_SAFE_INTEGER;
+      return ra !== rb ? ra - rb : at.get(a)! - at.get(b)!;
+    });
+  };
+  const nKeys = [...seed.nullifiers.keys()];
+  const nSorted = order(nKeys, (k) => k);
+  const cKeys = [...seed.contracts.keys()];
+  const nfOf = new Map<string, string>();
+  for (const a of cKeys) nfOf.set(a, (await deploymentNullifier(a)).toString().toLowerCase());
+  const cSorted = order(cKeys, (a) => nfOf.get(a)!);
+  const moved = nSorted.some((k, i) => k !== nKeys[i]) || cSorted.some((k, i) => k !== cKeys[i]);
+  if (!moved) return false;
+  const nEntries = nSorted.map((k) => [k, seed.nullifiers.get(k)!] as const);
+  seed.nullifiers.clear();
+  for (const [k, v] of nEntries) seed.nullifiers.set(k, v);
+  const cEntries = cSorted.map((k) => [k, seed.contracts.get(k)!] as const);
+  seed.contracts.clear();
+  for (const [k, v] of cEntries) seed.contracts.set(k, v);
+  const pos = new Map(nSorted.map((k, i) => [k, i]));
+  seed.seeded.sort((a, b) => (a.tree === 'nullifier' && b.tree === 'nullifier')
+    ? (pos.get(a.nullifier.toString().toLowerCase()) ?? 0) - (pos.get(b.nullifier.toString().toLowerCase()) ?? 0)
+    : 0);
+  return true;
 }
 
 export async function discoverContractsFromSeed(

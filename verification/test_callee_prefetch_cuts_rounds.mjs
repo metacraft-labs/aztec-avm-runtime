@@ -23,7 +23,11 @@
 //      it is without it, and is NOT in the reported seed (the recording's contracts and artifacts);
 //      it WAS prefetched, so the arm is not vacuous;
 //   7. SAFETY: a candidate whose deployment nullifier exists but whose returned instance is another
-//      address's is not admitted.
+//      address's is not admitted;
+//   8. by default (prefetch from round 3) the 20-callee case still converges in a handful of rounds;
+//   9. by default a transaction that converges before round 3 is replayed exactly as without it;
+//  10. the reported seed's order is the order a run without the prefetch builds, even when execution
+//      reaches the callees out of candidate order (the indexed tree's leaf indices are recorded).
 import assert from 'node:assert/strict';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -135,7 +139,8 @@ const hostCalling = (order) => ({
     };
   },
 });
-const run = async (calldata, order, options = {}) => {
+// The mechanics arms prefetch from round 1; arms 8–10 use the default (`PREFETCH_FROM_ROUND`).
+const run = async (calldata, order, options = { prefetchFromRound: 1 }) => {
   witnessAsks.clear();
   const seen = [];
   const outcome = await replaySettledTransaction(hostCalling(order), source, makeSettled(calldata),
@@ -159,7 +164,7 @@ await arm('1. round 1 registers the undeclared callees the AVM has not reached y
 });
 
 await arm('2. control: with prefetchCallees: false it takes one round per callee (21)', async () => {
-  const { outcome, seen } = await run(CALLEES, CALLEES, { prefetchCallees: false });
+  const { outcome, seen } = await run(CALLEES, CALLEES, { prefetchCallees: false, prefetchFromRound: 1 });
   assert.equal(outcome.rounds.length, CALLEES.length + 1, `took ${outcome.rounds.length} rounds`);
   assert.ok(seen.every((r) => r.prefetchedContracts === undefined), 'something was prefetched with the prefetch off');
 });
@@ -212,6 +217,30 @@ await arm('7. SAFETY: a deployed address whose returned instance is another cont
   const { seen } = await run([...CALLEES, MISMATCH], CALLEES);
   const all = seen.flatMap((r) => [...(r.prefetchedContracts ?? []), ...(r.discoveredContracts ?? [])]).map((a) => a.toLowerCase());
   assert.ok(!all.includes(MISMATCH), 'an instance that is not the candidate\'s own was registered under its address');
+});
+
+const seedOrder = (o) => JSON.stringify({ n: [...o.seed.nullifiers.keys()], c: [...o.seed.contracts.keys()] });
+
+await arm('8. default (prefetch from round 3): 20 callees converge in a handful of rounds, not 21', async () => {
+  const { outcome } = await run(CALLEES, CALLEES, {});
+  assert.ok(outcome.rounds.length <= 6, `took ${outcome.rounds.length} rounds`);
+});
+
+await arm('9. default: a transaction that converges before round 3 is replayed exactly as without the prefetch', async () => {
+  const few = CALLEES.slice(0, 1);
+  const on = await run(CALLEES, few, {});
+  const off = await run(CALLEES, few, { prefetchCallees: false });
+  assert.equal(on.outcome.rounds.length, off.outcome.rounds.length);
+  assert.ok(on.seen.every((r) => r.prefetchedContracts === undefined), 'something was prefetched before round 3');
+  assert.equal(seedOrder(on.outcome), seedOrder(off.outcome));
+});
+
+await arm('10. the reported seed is in the order a run without the prefetch builds (callees reached out of candidate order)', async () => {
+  const reached = [...CALLEES].reverse();              // execution reaches them in reverse candidate order
+  const on = await run(CALLEES, reached, {});
+  const off = await run(CALLEES, reached, { prefetchCallees: false });
+  assert.ok(on.seen.some((r) => (r.prefetchedContracts ?? []).length > 0), 'nothing was prefetched: the arm would test nothing');
+  assert.equal(seedOrder(on.outcome), seedOrder(off.outcome));
 });
 
 console.log(failed === 0 ? 'test_callee_prefetch_cuts_rounds: all arms pass'
