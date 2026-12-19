@@ -1744,12 +1744,25 @@ jobs:
         shell: bash
         run: dev-exec just verify-m17 2>&1 | tee verify-m17.log
 
+      # MEASUREMENT BRANCH (experiment/v6-avm-wasm-l7): the L1-to-L2 overlay's seven C++ tests, on
+      # the SAME tree the module above was built from, in a separate build directory so the
+      # module's bytes are not touched. Runs even when the M17 checks fail, because on this branch
+      # they fail by expectation (two more exports than M12 pins) while the module is what matters.
+      - name: Run the L1-to-L2 overlay's C++ tests on the module's tree
+        if: always()
+        working-directory: aztec-avm-runtime
+        env:
+          M17_WORK: ${{ github.workspace }}/m17-work
+        shell: bash
+        run: dev-exec bash verification/test_l7_v6_sim_tests.sh 2>&1 | tee l7-v6-sim-tests.log
+
       - name: Collect the transcripts and the engine probes
         if: always()
         run: |
           set -uo pipefail
           mkdir -p artifacts-m17
           cp aztec-avm-runtime/verify-m17.log artifacts-m17/ 2>/dev/null || true
+          cp aztec-avm-runtime/l7-v6-sim-tests.log "${{ github.workspace }}"/m17-work/l7-v6-sim-tests.out artifacts-m17/ 2>/dev/null || true
           for f in "${{ github.workspace }}"/m17-work/node-host.* \
                    "${{ github.workspace }}"/m17-work/engine-*.txt \
                    "${{ github.workspace }}"/m17-work/reuse-sites.txt \

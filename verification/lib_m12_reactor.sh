@@ -245,6 +245,15 @@ M12_OUR_ONLY_TYPE=AvmReactorError
 
 export M12_PATCH_9 M12_TREE_NAME M12_WASM_BUILD M12_NATIVE_BUILD M12_HOST
 
+# MEASUREMENT BRANCH (experiment/v6-avm-wasm-l7): the L1-to-L2 overlay, ported to the v6 tree, as a
+# TENTH patch on M12's nine. It records each L1TOL2MSGEXISTS check (leaf index, message hash,
+# answer) and adds a seed export for the resident L1-to-L2 tree; the added lines are identical to
+# verification/l7/0001-*.patch, which applies on the 233d8e0993 anchor's thirteen-patch tree. The
+# module this tree builds has two more exports than M12's, so M12's and M17's export-count checks
+# are expected to fail here, exactly as the previous anchor's expectations fail on this branch.
+L7_V6_PATCH="$REPO_ROOT/verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch"
+export L7_V6_PATCH
+
 # ---------------------------------------------------------------------------
 # m12_tree -> the prepared worktree, or die.
 #
@@ -254,9 +263,10 @@ export M12_PATCH_9 M12_TREE_NAME M12_WASM_BUILD M12_NATIVE_BUILD M12_HOST
 m12_tree() {
   m9_require_patches
   [ -f "$M12_PATCH_9" ] || die "M12's overlay patch is missing: $M12_PATCH_9"
+  [ -f "$L7_V6_PATCH" ] || die "the L1-to-L2 overlay patch is missing: $L7_V6_PATCH"
   M12_TREE=$(m6_prepare_tree "$M12_TREE_NAME" \
     "$M6_PATCH_1" "$M6_PATCH_2" "$M6_PATCH_3" "$M6_PATCH_4" \
-    "$M9_OBSERVER_PATCH" "$M7_PATCH_5" "$M8_PATCH_6" "$M9_PATCH_7" "$M12_PATCH_9")
+    "$M9_OBSERVER_PATCH" "$M7_PATCH_5" "$M8_PATCH_6" "$M9_PATCH_7" "$M12_PATCH_9" "$L7_V6_PATCH")
   # A command substitution swallows `die`, so the tree can come back empty and every later
   # `git -C ""` would run in the CALLER's repository. M6 was bitten by exactly this.
   m6_tree_or_die M12_TREE
