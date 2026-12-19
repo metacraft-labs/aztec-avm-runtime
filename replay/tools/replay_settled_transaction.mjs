@@ -484,6 +484,9 @@ const host = await createNodeAvmHost(modulePath);
 let outcome;
 try {
   outcome = await replaySettledTransaction(host, client, settled, encodeReplayInputs, {
+    // L1->L2 MESSAGE READS are confirmed against the same client, at the settling block
+    // (`l1_to_l2_message_seed.ts`); a read it does not confirm is refused by name.
+    l1ToL2MessageSource: client,
     // L6: A TRANSACTION AFTER THE FIRST IN ITS BLOCK READS THROUGH ITS INTRA-BLOCK OVERLAY, built
     // from the block body and held against the node at both boundaries before the first round
     // (`fetchVerifiedIntraBlockBody`; an inconsistent body refuses by name). ONLY for k > 0: at
@@ -716,6 +719,7 @@ if (capturePath) {
       // control fails for two reasons at once — the wrong block AND an unregistered callee — and
       // "the control failed" would stop being evidence about the block.
       discovery: client,
+      l1ToL2MessageSource: client,
       preStateBlockForControls: 'settling-block',
       onRound: (r) => console.error(
         `replay: [control] round ${r.round} — ${r.queries} reported, ${r.added} seeded`),

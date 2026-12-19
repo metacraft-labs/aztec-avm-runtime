@@ -82,6 +82,7 @@ import { MerkleTreeId } from '@aztec-labs/stdlib/trees';
 
 import type { PrestateView } from './intra_block_prestate.ts';
 import type { MembershipWitnessSource } from './membership_witness_source.ts';
+import type { L1ToL2Seed } from './l1_to_l2_message_seed.ts';
 import type { ContractResolution } from './settled_transaction.ts';
 
 // ---------------------------------------------------------------------------------------------
@@ -459,6 +460,12 @@ export type ResidentSeed = {
    * a note-hash leaf takes it — see `ReplayAvmInstance.placeNoteHash`.
    */
   readonly noteHashes: Map<number, Fr>;
+  /**
+   * L1-TO-L2 MESSAGES PLACED AT THE INDEX A READ TESTED, keyed by `index:hash`. Each one was
+   * confirmed against the node at the settling block (`l1_to_l2_message_seed.ts`) before it got
+   * here, and only a host with `seedL1ToL2Message` takes it.
+   */
+  readonly l1ToL2Messages: L1ToL2Seed;
   readonly seeded: SeededLeaf[];
   readonly skipped: SkippedQuery[];
 };
@@ -466,7 +473,7 @@ export type ResidentSeed = {
 export function emptySeed(): ResidentSeed {
   return {
     nullifiers: new Map(), publicData: new Map(), contracts: new Map(), noteHashes: new Map(),
-    seeded: [], skipped: [],
+    l1ToL2Messages: new Map(), seeded: [], skipped: [],
   };
 }
 
