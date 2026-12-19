@@ -3209,6 +3209,7 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #   just verify-l6-body-store        verify_block_body_store_verifies_each_body
 #   just verify-l6-deploy-and-call   verify_deploy_and_call_row_is_separate
 #   just verify-l6-live-run-script   verify_intra_block_live_run_selects_and_exits
+#   just verify-l5-debug-binding     verify_aztec_debug_info_binding
 #   just verify-replay-working-tree  all of them, in order
 #
 # THE THREE L6 CHECKS (2026-12-19, proposed milestone L6 "Intra-Block Prestate") run the working
@@ -3227,6 +3228,12 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 # selector over a stub node, the keyless body store over a stub store and a stub node (each body
 # verified, or refused by name), the deploy-and-call row, and the run script's block choice and exit codes
 # with a fake `node` standing in for its drivers. No module, no network.
+#
+# THE DEBUG-BINDING CHECK (2026-12-19) resolves the installed FeeJuice artifact against the class it
+# registers and drives the working tree's resolver, providers and recorder seam: source-level debug
+# information only for a `pinned-package` (or `rebuilt`) binding, `debug-conflict` refusing in either
+# provider order, corroboration counted by source type. An explorer's answer comes from a stand-in
+# fetch and the ct writer is a stand-in that records positions, so no network and no module.
 #
 # NOT A FLOOR. The Live-Chain-Replay floors execute the pinned historical runtime over the committed
 # v5 corpus (DRIFT.md D36), and neither of these is in one. These two execute the WORKING TREE's
@@ -3340,6 +3347,18 @@ verify-l6-note-hash-placement:
     fi
     node verification/verify_note_hash_placement_and_own_index.mjs
 
+# An Aztec class's debug information is shown at source level only when it is bound (pinned package
+# or rebuild); conflicts refuse, corroboration counts source types. Working tree, offline.
+verify-l5-debug-binding:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l5-debug-binding: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_aztec_debug_info_binding.mjs
+
 # L6 v3: the history selector finds multi-transaction blocks below the window, within --max-scan.
 verify-l6-history-selector:
     #!/usr/bin/env bash
@@ -3402,7 +3421,8 @@ verify-replay-working-tree:
       verify-l6-history-selector \
       verify-l6-body-store \
       verify-l6-deploy-and-call \
-      verify-l6-live-run-script
+      verify-l6-live-run-script \
+      verify-l5-debug-binding
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1

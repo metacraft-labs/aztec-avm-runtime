@@ -66,6 +66,19 @@ export function stdlibArtifactCrypto(bindings: StdlibBindings): ArtifactCrypto {
 // Provider 1: a package's artifacts, already read
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * The evidence that a package release is the one this repository's lockfile pins.
+ *
+ * Established by `replay/tools/artifact_sources.mjs` `lockfilePinOf`, which reads the lockfile;
+ * this directory may not read a file (see the header).
+ */
+export interface PackagePin {
+  /** The lockfile the pin was read from. */
+  readonly lockfile: string;
+  /** The `integrity` the lockfile records for the release, e.g. `sha512-…`. */
+  readonly integrity: string;
+}
+
 /** One package release's artifacts, as `{ <contract name>: <parsed JSON> }`. */
 export interface PackageArtifacts {
   /** `@aztec-labs/protocol-contracts` */
@@ -73,6 +86,12 @@ export interface PackageArtifacts {
   /** `5.3.0-nightly.20260819` — RECORDED, NEVER TRUSTED. See `artifact_resolution.ts`'s header. */
   readonly version: string;
   readonly artifacts: Readonly<Record<string, unknown>>;
+  /**
+   * Present only when the release is pinned by this repository's lockfile. Its candidates are then
+   * of source type `pinned-package`; without it they are `other`, so their debug information is
+   * not shown at source level.
+   */
+  readonly pin?: PackagePin;
 }
 
 /**
@@ -102,6 +121,7 @@ export function packageArtifactProvider(
         if (length !== null && length !== wanted) continue;
         out.push({
           distributor: 'npm',
+          sourceType: release.pin === undefined ? 'other' : 'pinned-package',
           origin: `npm:${release.packageName}@${release.version} ${name}`,
           raw,
         });
@@ -144,6 +164,8 @@ function publicDispatchLength(raw: unknown): number | null {
  *     and "this URL is wrong" are different findings and the second one is a bug in us;
  *   * third-party artifacts come back `snake_case`, protocol artifacts `camelCase` — the two shapes
  *     `verifyCandidate` handles;
+ *   * its candidates are of source type `explorer`, so on their own they resolve `unbound`: the
+ *     bytecode is proved and the debug information is not shown (`artifact_resolution.ts`'s header);
  *   * **an explorer artifact is a CANDIDATE and not an answer.** Aztecscan's own verification
  *     compares packed public bytecode; it never checks `artifactHash`. Of the six artifacts it
  *     served on testnet at that date, the three `snake_case` ones verified exactly and the three
@@ -176,6 +198,7 @@ export function aztecscanArtifactProvider(options: {
     const raw: unknown = await response.json();
     return [{
       distributor: 'aztecscan',
+      sourceType: 'explorer',
       origin: `aztecscan:${options.baseUrl} /l2/artifacts/${contractClass.artifactHash}`,
       raw,
     }];

@@ -112,11 +112,16 @@
 // the state matched.
 
 import type { ExecutionStep } from '../../node-host/src/steps.ts';
-import type { ContractSourceMap } from '../../ct-host/src/source_map.ts';
+import type { ContractSourceMap, DebugInfoLike, SourceFile } from '../../ct-host/src/source_map.ts';
 import { NoirFrameTracker } from '../../ct-host/src/noir_frames.ts';
 import type { StepPosition } from '../../ct-host/src/abi.ts';
 
-import type { SourceCorroboration } from './artifact_resolution.ts';
+import {
+  sourceLevelResolutions,
+  type ArtifactBinding,
+  type ArtifactResolution,
+  type SourceCorroboration,
+} from './artifact_resolution.ts';
 import { PINNED_PROTOCOL_VERSION } from './pinned_protocol_version.ts';
 import type { SettledTransaction } from './settled_transaction.ts';
 import type { ReplayOutcome } from './replay_execution.ts';
@@ -298,10 +303,39 @@ export interface ResolvedContractSource {
   readonly map: ContractSourceMap;
   /** `artifact_resolution.ts`'s `reason` — the three checks and what they compared. */
   readonly proof: string;
-  /** Whether one distributor attests the source text, or two. See `SOURCE_CORROBORATION`. */
+  /** Whether one source type attests the source text, or two. See `SOURCE_CORROBORATION`. */
   readonly corroboration: SourceCorroboration;
+  /** What the debug information is bound to: always a source-level binding here. */
+  readonly binding: ArtifactBinding;
   /** `npm:@aztec/protocol-contracts@… FeeJuice`, for the provenance record. */
   readonly origin: string;
+}
+
+/**
+ * The source maps a recording is built with: one per class whose debug information is bound.
+ *
+ * An `unbound` class (an explorer's artifact alone, or a `debug-conflict`) gets NO map, so its steps
+ * carry no source position and its rung stays at the bytecode level; its bytecode is still proved.
+ * `makeMap` builds the map over the artifact's own `debug_symbols` and `file_map`, interning into
+ * the session's writer; it is injected because the map needs an open writer and this module does
+ * not construct one.
+ */
+export function contractSourcesFor(
+  resolutions: readonly ArtifactResolution[],
+  makeMap: (
+    debugInfo: DebugInfoLike,
+    bytecodeLength: number,
+    files: ReadonlyMap<number, SourceFile>,
+  ) => ContractSourceMap,
+): ResolvedContractSource[] {
+  return sourceLevelResolutions(resolutions).map(r => ({
+    address: r.address,
+    map: makeMap(r.artifact.debugInfo, r.artifact.bytecode.length, r.artifact.files),
+    proof: r.reason,
+    corroboration: r.corroboration,
+    binding: r.binding,
+    origin: r.artifact.origin,
+  }));
 }
 
 /** What the recording declared for one contract, measured rather than assumed. */
@@ -475,7 +509,8 @@ export function buildSettledRecording(
       reason =
         `all ${row.steps} executed step(s) of this contract resolved to a (path, line, column). `
         + `The artifact was PROVED off-chain: ${source.proof}. Its own verdict: `
-        + `${source.map.verdict.reason}. Source text attested by: ${source.corroboration}.`;
+        + `${source.map.verdict.reason}. Source text attested by: ${source.corroboration}, `
+        + `binding=${source.binding}.`;
     } else if (row.positioned > 0) {
       rung = RUNG_FUNCTION_VALUE;
       reason =
@@ -717,16 +752,19 @@ export function buildSettledRecording(
         return source === undefined
           ? `${c.address} rung=${c.rung} artifact=NONE-PROVED`
           : `${c.address} rung=${c.rung} artifact=${source.origin} `
-            + `corroboration=${source.corroboration} `
+            + `corroboration=${source.corroboration} binding=${source.binding} `
             + `steps=${c.positioned}/${c.steps}`;
       }),
       'NOTE: artifactHash commits to the contract\'s function trees and metadata — the preimage is '
         + 'private_functions_artifact_tree_root, utility_functions_artifact_tree_root and '
         + 'artifact_metadata — and it does NOT commit to debug_symbols or file_map. So the '
         + 'BYTECODE above is proved byte-equal to the class\'s packedBytecode and the class id '
-        + 'recomputes, while the SOURCE TEXT is attested only by the named distributor(s). '
-        + 'corroboration=corroborated means two independent distributors served the same '
-        + 'debug_symbols and file_map; corroboration=single-distributor means one did.',
+        + 'recomputes, while the SOURCE TEXT is attested only by the named source. '
+        + 'binding=pinned-package means the debug information is byte-identical to a package '
+        + 'release this producer\'s lockfile pins by integrity hash; a class whose debug '
+        + 'information is not bound is recorded at the bytecode level and has no artifact here. '
+        + 'corroboration=corroborated means two source types (a pinned package and an explorer) '
+        + 'served the same debug_symbols and file_map; corroboration=single-distributor means one did.',
     ].join(' || '));
 
   const closed = writer.close();
