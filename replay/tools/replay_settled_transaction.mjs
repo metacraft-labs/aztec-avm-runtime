@@ -49,10 +49,7 @@ import './runtime_crash_guard.mjs';
 
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { Barretenberg, BarretenbergSync } from '@aztec-foundation/bb.js';
-import { jsonStringify } from '@aztec-labs/foundation/json-rpc';
 import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
-import { Tx } from '@aztec-labs/stdlib/tx';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
 import {
@@ -75,6 +72,13 @@ import { artifactCrypto, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
 import { COMPONENTS_VERSION_FIELDS } from '../src/pinned_protocol_version.ts';
 import { createNodeAvmHost } from './node_avm_host.ts';
+import {
+  bodyStoreFetch,
+  chainNameFor,
+  createBodyFetcher,
+  initializeReplayCrypto,
+  resolveBody,
+} from './body_store.mjs';
 import {
   SETTLED_FIXTURE_FORMAT,
   fixtureFetch,
@@ -134,41 +138,14 @@ const json = argv.includes('--json');
 
 // ---- THE BODY STORE: HOW A TRANSACTION BELOW THE FINALIZED TIP IS STILL REPLAYABLE -------------
 //
-// `getTxByHash` SERVES FROM THE MEMPOOL AND THE MEMPOOL DELETES AT THE FINALIZED TIP. That is
-// `settled_transaction.ts`'s measured horizon, and it is the ONLY thing that stopped this driver
-// from being pointed at a historical transaction: every other call a replay makes — `getTxEffect`,
-// `getBlockData`, `getContract`, `getContractClass`, `getPublicDataWitness`,
-// `getNullifierMembershipWitness` — reads the ARCHIVE and prunes never.
-//
-// Aztec publishes the bodies its node-internal `TxFileStore` holds, keyless over HTTPS, one
-// content-addressed `.bin` per transaction hash. So the horizon is closed by a JOIN and not by an
-// archive node: the node supplies everything about the block, the store supplies the body.
-//
-// NOTHING HERE IS PASTED. The base URL is read from `txCollectionFileStoreUrls` in
-// `AztecProtocol/networks`' `network_config.json`; the path segment beneath it is
-// `aztec-<l1ChainId>-<rollupVersion>-<rollupAddress>`, DERIVED FROM THE NODE'S OWN `getNodeInfo`.
-// A location computed from the deployment the hash came from cannot silently drift onto a
-// different deployment, which a pasted constant can and would not announce.
-//
-// AND THE PAYLOAD SELF-VERIFIES TWICE, because `Tx.toBuffer()` serialises `txHash` first:
-//
-//   1. the leading 32 bytes must BE the key that was requested; and
-//   2. `tx.getTxHash()`, RECOMPUTED from the deserialised data, must be that key as well.
-//
-// (1) alone proves only that the object is labelled with the key. (2) proves the bytes under the
-// label hash to it, which is what makes a single untrusted source usable at all. A response that
-// fails either is REFUSED BY NAME rather than replayed — a body that is not this transaction's
-// would produce a confident wrong trace, which is the whole class of defect this campaign exists
-// to prevent.
-//
-// THE SHIM SITS UNDER `recordingFetch`, NOT OVER IT. The synthesised answer is therefore recorded
-// into `--capture`'s fixture like any other, so a fixture captured this way plays back offline with
-// no store and no network — and upstream's own zod validates the synthesised `Tx` on every
-// playback, which is why it is serialised through `jsonStringify` rather than hand-built.
+// `getTxByHash` serves from the mempool, which deletes at the finalized tip; every other call a
+// replay makes reads the archive. `--body-store` closes that horizon by joining Aztec's published
+// keyless `TxFileStore`: the node supplies everything about the block, the store supplies the body,
+// located from the published network config and the node's own `getNodeInfo`, and every body is
+// verified (its label, its data's recomputed hash and its calldata hashes) or REFUSED BY NAME. The
+// whole mechanism, and the reasons for each part of it, live in `body_store.mjs`.
 const bodyStoreArg = arg('body-store');
 const bodyFile = arg('body-file');
-const NETWORK_CONFIG_URL =
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json';
 
 /** Every node call this run made, counted — see `--json`'s `nodeCalls`. */
 const nodeCalls = { httpPosts: 0, rpcRequests: 0, byMethod: {} };
@@ -187,192 +164,6 @@ function countingFetch(inner) {
       }
     }
     return inner(host, body, extraHeaders, noRetry, config);
-  };
-}
-
-class BodyStoreRefused extends Error {
-  constructor(outcome, reason) {
-    super(`body store: ${outcome} — ${reason}`);
-    this.name = 'BodyStoreRefused';
-    this.kind = 'body-store-refused';
-    this.outcome = outcome;
-  }
-}
-
-/**
- * Which published network a node belongs to, FROM THE NODE'S OWN ANSWER.
- *
- * This used to be `url.includes('testnet') ? 'testnet' : 'mainnet'` — the store
- * base guessed from the spelling of the RPC URL while the store PATH beside it
- * was already derived from `getNodeInfo`. Two answers to one question, and only
- * one of them asked the node.
- *
- * It is wrong for every URL that does not happen to contain the word. Measured
- * against a node serving the RETIRED testnet rollup from a published snapshot
- * at `http://127.0.0.1:8099`:
- *
- *   replay: body store https://aztec-labs-snapshots.com/MAINNET/txs/
- *                      aztec-11155111-1821665230-0xd73a91…/txs/
- *
- * — the mainnet base joined to a Sepolia path, which 404s on every body, and
- * then reports `SettledTransactionNotFound`, which reads as "the chain does not
- * have this transaction" rather than "this tool looked in the wrong place".
- *
- * `l1ChainId` is the fact. 1 is Ethereum and 11155111 is Sepolia, and the
- * published config is keyed by the names below. AN UNKNOWN CHAIN ID IS REFUSED
- * rather than defaulted: defaulting is what produced the wrong answer above,
- * and a third network would inherit it silently.
- */
-const NETWORK_BY_L1_CHAIN_ID = { 1: 'mainnet', 11155111: 'testnet' };
-
-function networkFor(nodeInfo) {
-  const id = Number(nodeInfo?.l1ChainId);
-  const network = NETWORK_BY_L1_CHAIN_ID[id];
-  if (!network) {
-    throw new BodyStoreRefused('unavailable',
-      `the node reports l1ChainId ${nodeInfo?.l1ChainId}, which this tool has no published `
-      + `network name for (it knows ${Object.entries(NETWORK_BY_L1_CHAIN_ID)
-          .map(([k, v]) => `${k}=${v}`).join(', ')}). Pass --body-store <base> explicitly. `
-      + 'Guessing would send every body request to another network\'s store, which answers 404 '
-      + 'and reads as a missing transaction.');
-  }
-  return network;
-}
-
-/**
- * `aztec-mainnet` / `aztec-testnet`, from the node rather than from the URL.
- *
- * The two call sites this replaces both sat beside the fact they were guessing:
- * the capture provenance wrote `chain: url.includes('testnet') ? …` on the line
- * ABOVE `l1ChainId: nodeInfo.l1ChainId`. A local node, a proxy, or any host
- * without the word "testnet" in it was labelled `aztec-mainnet`, and that label
- * is what the artifact resolver uses to pick an explorer.
- */
-function chainNameFor(nodeInfo) {
-  return `aztec-${networkFor(nodeInfo)}`;
-}
-
-/** `aztec-<l1ChainId>-<rollupVersion>-<rollupAddress>`, from the node's own answer. */
-function storePathFor(nodeInfo) {
-  return `aztec-${nodeInfo.l1ChainId}-${nodeInfo.rollupVersion}-`
-    + `${nodeInfo.l1ContractAddresses.rollupAddress.toString()}`;
-}
-
-/** The store base for a network, out of the published config. Never a constant. */
-async function storeBaseFor(network) {
-  const res = await fetch(NETWORK_CONFIG_URL);
-  if (!res.ok) {
-    throw new BodyStoreRefused('unavailable',
-      `${NETWORK_CONFIG_URL} answered HTTP ${res.status}, so the store location is not known. `
-      + 'This tool will not invent one.');
-  }
-  const config = await res.json();
-  const bases = config?.[network]?.txCollectionFileStoreUrls;
-  if (!Array.isArray(bases) || bases.length === 0) {
-    throw new BodyStoreRefused('unavailable',
-      `the published network config declares no txCollectionFileStoreUrls for "${network}".`);
-  }
-  // The two-independent-sources rule is UNMET here and is recorded as unmet rather than relaxed.
-  return { base: bases[0], sources: bases.length };
-}
-
-async function initializeReplayCrypto() {
-  // Tx parsing decompresses points synchronously; transaction hashing uses the
-  // async singleton. Neither operation proves or verifies a proof, so the
-  // upstream hash-only option avoids fetching an unused proving CRS when the
-  // native backend is unavailable and Barretenberg falls back to WASM.
-  await BarretenbergSync.initSingleton();
-  await Barretenberg.initSingleton({ skipSrsInit: true });
-}
-
-/**
- * Turn a body's bytes into the `getTxByHash` RESULT the client expects, verifying twice.
- *
- * Returns the JSON upstream's `Tx.schema` parses — produced by `jsonStringify(tx)` so that the
- * synthesised answer is byte-for-byte the shape the node would have sent.
- */
-async function txResultFromBody(txHash, bytes) {
-  const want = txHash.toLowerCase();
-  if (bytes.length < 32) {
-    throw new BodyStoreRefused('truncated',
-      `${bytes.length} bytes cannot carry the 32-byte key a body serialises first.`);
-  }
-  const saw = `0x${Buffer.from(bytes.subarray(0, 32)).toString('hex')}`;
-  if (saw !== want) {
-    throw new BodyStoreRefused('mismatched',
-      `the leading 32 bytes are ${saw}, not the requested ${want}. This is some other `
-      + "transaction's body and replaying it would produce a confident wrong trace.");
-  }
-  await initializeReplayCrypto();
-  const tx = Tx.fromBuffer(Buffer.from(bytes));
-  const recomputed = (await tx.getTxHash()).toString().toLowerCase();
-  if (recomputed !== want) {
-    throw new BodyStoreRefused('hash-recomputation-failed',
-      `the payload is LABELLED ${want} but its data hashes to ${recomputed}. The label is not `
-      + 'the bytes, and only the recomputation can tell.');
-  }
-  return JSON.parse(jsonStringify(tx));
-}
-
-/**
- * A `JsonRpcFetch` that answers `getTxByHash` from the body store and forwards everything else.
- *
- * `fetchBody(hash)` returns `{status, bytes}`. A 404 is PASSED THROUGH to the node rather than
- * turned into an error, so the engine's own `SettledTransactionNotFound` still names `getTxByHash`
- * — "the store has a hole" and "this tool broke" are different sentences.
- */
-function bodyStoreFetch(inner, fetchBody) {
-  return async (host, body, extraHeaders, noRetry, config) => {
-    const isBatch = Array.isArray(body);
-    const requests = isBatch ? body : body === undefined ? [] : [body];
-    const served = new Map();
-    const forward = [];
-    for (const req of requests) {
-      const method = typeof req?.method === 'string' ? req.method : '';
-      // THE PARAM IS NOT A STRING YET. `fetchImpl` is handed the request as JS OBJECTS — upstream's
-      // client serialises with `jsonStringify` inside `defaultFetch`, AFTER this seam — so
-      // `params[0]` here is a live `TxHash`, not the `0x…` the wire carries. Reading it as a string
-      // silently matches nothing, which is a shim that looks installed and intercepts nothing.
-      const raw = Array.isArray(req?.params) ? req.params[0] : undefined;
-      const asText = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
-      const key = /^0x[0-9a-f]{64}$/i.test(asText) ? asText.toLowerCase() : undefined;
-      if (/getTxByHash$/i.test(method) && key !== undefined) {
-        const { status, bytes } = await fetchBody(key);
-        if (status === 200) {
-          served.set(req.id, await txResultFromBody(key, bytes));
-          continue;
-        }
-        if (status === 404) {
-          console.error(`replay: body store has NO object for ${key} (404) — asking the node, `
-            + 'which is expected to answer null below the finalized tip');
-        } else {
-          throw new BodyStoreRefused('unavailable',
-            `the store answered HTTP ${status} for ${key}. Nothing is known about whether it `
-            + 'holds this body; this is a fact about the run, not about the corpus.');
-        }
-      }
-      forward.push(req);
-    }
-    if (served.size === 0) {
-      return inner(host, body, extraHeaders, noRetry, config);
-    }
-    const collected = [];
-    let headers = new Headers();
-    if (forward.length > 0) {
-      const answer = await inner(host, isBatch ? forward : forward[0], extraHeaders, noRetry,
-        config);
-      headers = answer.headers ?? headers;
-      const rs = Array.isArray(answer.response)
-        ? answer.response
-        : answer.response === undefined ? [] : [answer.response];
-      collected.push(...rs);
-    }
-    for (const [id, result] of served) {
-      collected.push({ jsonrpc: '2.0', id, result });
-    }
-    const byId = new Map(collected.map(r => [r?.id, r]));
-    const ordered = requests.map(r => byId.get(r?.id)).filter(r => r !== undefined);
-    return { response: isBatch ? ordered : ordered[0], headers };
   };
 }
 
@@ -402,48 +193,17 @@ if (fixturePath) {
     process.exit(2);
   }
   sink = { calls: [], batchHeaders: {}, headerNames: COMPONENTS_VERSION_FIELDS.map(f => `x-aztec-${f.toLowerCase()}`) };
-  // THE STORE LOCATION IS RESOLVED LAZILY, AND THAT IS THE POINT: it is derived from
-  // `getNodeInfo`, which means it needs the client that is being built here. Resolving it on first
-  // use is what makes the derivation possible at all without a second, unguarded wire path — the
-  // `getNodeInfo` call goes through this same counted client and lands in the capture like any
-  // other.
-  let storeLocation = null;
-  const fetchBody = async (hash) => {
-    if (bodyFile) {
-      const bytes = await readFile(bodyFile);
-      bodyStoreCalls.outcomes.push({ hash, source: bodyFile, outcome: 'local-file',
-        bytes: bytes.length });
-      return { status: 200, bytes };
-    }
-    if (storeLocation === null) {
-      // ONE `getNodeInfo`, and BOTH halves of the location come out of it — the
-      // base (via its l1ChainId) and the path. They used to come from different
-      // sources, which is how a mainnet base was joined to a Sepolia path.
-      const nodeInfo = await client.getNodeInfo();
-      const resolved = bodyStoreArg === 'auto'
-        ? await storeBaseFor(networkFor(nodeInfo))
-        : { base: bodyStoreArg, sources: 1 };
-      storeLocation = { ...resolved, path: storePathFor(nodeInfo) };
-      console.error(`replay: body store ${storeLocation.base}/${storeLocation.path}/txs/ `
-        + `(${storeLocation.sources} published source(s)`
-        + `${storeLocation.sources < 2 ? ', so the two-source rule is UNMET and recorded as unmet' : ''})`);
-    }
-    const target = `${storeLocation.base}/${storeLocation.path}/txs/${hash}.bin`;
-    bodyStoreCalls.gets += 1;
-    const res = await fetch(target);
-    const bytes = res.ok ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0);
-    bodyStoreCalls.outcomes.push({ hash, url: target, status: res.status, bytes: bytes.length });
-    if (res.status === 200) {
-      bodyStoreCalls.verified += 1;
-      console.error(`replay: body store GET ${target} -> 200, ${bytes.length} bytes`);
-    }
-    return { status: res.status, bytes };
-  };
+  // The store location is resolved lazily from `getNodeInfo` through THIS client, so that call
+  // lands in the capture like any other (body_store.mjs, `createBodyFetcher`).
+  const fetchBody = createBodyFetcher({
+    getNodeInfo: () => client.getNodeInfo(), bodyStore: bodyStoreArg, bodyFile, calls: bodyStoreCalls,
+  });
   const counted = countingFetch(defaultFetch);
   client = createReplayNodeClient({
     url,
     fetchImpl: recordingFetch(
-      bodyStoreArg || bodyFile ? bodyStoreFetch(counted, fetchBody) : counted, sink),
+      bodyStoreArg || bodyFile
+        ? bodyStoreFetch(counted, (key) => resolveBody(key, fetchBody)) : counted, sink),
   });
   txHash = arg('tx');
   if (!txHash) {

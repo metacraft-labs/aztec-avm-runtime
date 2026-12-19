@@ -3203,6 +3203,7 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #   just verify-l6-overlay-refusals      verify_intra_block_overlay_inconsistency_refuses
 #   just verify-l6-note-hash-refusal     verify_note_hash_read_refuses_not_absent
 #   just verify-l2-l1-to-l2-seed     test_l1_to_l2_message_seed_decides_by_node
+#   just verify-l2-body-store-binding  verify_body_store_payload_binding
 #   just verify-replay-working-tree  all of them, in order
 #
 # THE THREE L6 CHECKS (2026-12-19, proposed milestone L6 "Intra-Block Prestate") run the working
@@ -3262,6 +3263,18 @@ verify-l2-l1-to-l2-seed:
     fi
     node verification/test_l1_to_l2_message_seed_decides_by_node.mjs
 
+# Each body the single-transaction driver reads from the body store is verified against its
+# recomputed transaction hash and its calldata hashes, or refused by name. Working tree.
+verify-l2-body-store-binding:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-body-store-binding: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_body_store_payload_binding.mjs
+
 # A replay driver killed by a signal still names the death: RuntimeCrashed, exit 128 + signo. Working tree.
 verify-l2-signal-death:
     @node verification/test_replay_driver_names_a_signal_death.mjs
@@ -3311,7 +3324,8 @@ verify-replay-working-tree:
       verify-l6-overlay-construction \
       verify-l6-overlay-refusals \
       verify-l6-note-hash-refusal \
-      verify-l2-l1-to-l2-seed
+      verify-l2-l1-to-l2-seed \
+      verify-l2-body-store-binding
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
