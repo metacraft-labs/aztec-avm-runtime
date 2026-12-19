@@ -2418,6 +2418,13 @@ verify-m26:
 avm-wasm-build-m27:
     @verification/build_avm_wasm_m27.sh
 
+# L1-to-L2 message reads: M27's thirteen overlays plus verification/l7/0001-*.patch, which records
+# each L1TOL2MSGEXISTS check (index, hash, answer) and adds a seed export for the resident L1-to-L2
+# tree. Builds under $L7_WORK (default ~/.cache/aztec-l7-l1-to-l2) and runs the overlay's seven C++
+# tests under V8. HEAVY: run it on a build host under heavy-slot.
+avm-wasm-build-l7:
+    @verification/build_avm_wasm_l7.sh
+
 # Build the browser bundles. FAILS if a chunk exceeds its recorded gzipped budget.
 browser-build:
     @node browser/build.mjs
@@ -3194,6 +3201,7 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #   just verify-l6-overlay-construction  verify_intra_block_overlay_construction
 #   just verify-l6-overlay-refusals      verify_intra_block_overlay_inconsistency_refuses
 #   just verify-l6-note-hash-refusal     verify_note_hash_read_refuses_not_absent
+#   just verify-l2-l1-to-l2-seed     test_l1_to_l2_message_seed_decides_by_node
 #   just verify-replay-working-tree  all of them, in order
 #
 # THE THREE L6 CHECKS (2026-12-19, proposed milestone L6 "Intra-Block Prestate") run the working
@@ -3228,6 +3236,18 @@ verify-l2-l1-to-l2-refusal:
       exit 2
     fi
     node verification/test_l1_to_l2_message_read_refuses_by_name.mjs
+
+# An L1->L2 message read is seeded only when the node confirms the tested hash at the tested index at
+# the settling block, and refused by name otherwise (replay/src/l1_to_l2_message_seed.ts). Working tree.
+verify-l2-l1-to-l2-seed:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-l1-to-l2-seed: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_message_seed_decides_by_node.mjs
 
 # A replay driver killed by a signal still names the death: RuntimeCrashed, exit 128 + signo. Working tree.
 verify-l2-signal-death:
@@ -3276,7 +3296,8 @@ verify-replay-working-tree:
       verify-l2-signal-death \
       verify-l6-overlay-construction \
       verify-l6-overlay-refusals \
-      verify-l6-note-hash-refusal
+      verify-l6-note-hash-refusal \
+      verify-l2-l1-to-l2-seed
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
