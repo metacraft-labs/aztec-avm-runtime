@@ -523,6 +523,12 @@ export type HydrationRound = {
    */
   readonly discoveredContracts?: readonly string[];
   /**
+   * The undeclared callees this round PREFETCHED: address-shaped values already in the seed or the
+   * calldata that the chain shows deployed before the settling block, registered before the AVM
+   * reached them. Present only when the round prefetched one. See `prefetchCandidateContracts`.
+   */
+  readonly prefetchedContracts?: readonly string[];
+  /**
    * Present when discovery could not ASK — a fixture that predates it, or a source that refused.
    * "Discovered nothing" and "could not ask" are different facts, and a reader of a replay that
    * then aborts on `maybe_instance.has_value()` needs to know which of the two this round was.

@@ -386,6 +386,11 @@ export type ReplayOptions = {
    */
   readonly discovery?: ContractDiscoverySource;
   /**
+   * Prefetch undeclared callees (`prefetchCandidateContracts`). On unless set to `false`, and it does
+   * nothing without `discovery`. `false` is the control: one callee per round, as before.
+   */
+  readonly prefetchCallees?: boolean;
+  /**
    * L6: THE BLOCK BODY THE INTRA-BLOCK OVERLAY IS BUILT FROM. Required for a transaction at index
    * k > 0 — without it the replay refuses as `IntraBlockPredecessorsUnavailable` — and optional at
    * k = 0, whose overlay is empty but whose body still tells which contracts a SUCCESSOR deployed.
@@ -570,6 +575,7 @@ async function hydrateAndReplay(
 
   const seed = emptySeed();
   const rounds: HydrationRound[] = [];
+  const triedCandidates = new Set<string>();
   let lastInstance: ReplayAvmInstance | undefined;
   let lastOutcome: { revertCode: number; result: Record<string, unknown> } | undefined;
 
@@ -620,11 +626,17 @@ async function hydrateAndReplay(
     const discovered = options.discovery === undefined
       ? { added: 0, addresses: [] as string[], unreachable: undefined as string | undefined }
       : await discoverContractsFromSeed(options.discovery, settled, seed, queries);
+    // ...AND EVERY OTHER ONE ALREADY IN VIEW, admitted by the chain's deployment record
+    // (`prefetchCandidateContracts`), so a transaction calling N contracts does not take N rounds.
+    const prefetched = options.discovery === undefined || options.prefetchCallees === false
+      ? { added: 0, addresses: [] as string[] }
+      : await prefetchCandidateContracts(options.discovery, source, parent, settled, seed, triedCandidates);
 
     const record: HydrationRound = {
       round, queries: queries.length, added: answered.added,
       seeded: answered.seeded, skipped: answered.skipped,
       ...(discovered.added === 0 ? {} : { discoveredContracts: discovered.addresses }),
+      ...(prefetched.added === 0 ? {} : { prefetchedContracts: prefetched.addresses }),
       ...(discovered.unreachable === undefined ? {} : { discoveryUnreachable: discovered.unreachable }),
       ...(refusal === undefined ? {} : { refusal }),
       ...(round === 1 ? { openingSeed: seedSize(seed) } : {}),
@@ -637,7 +649,7 @@ async function hydrateAndReplay(
     // seeded opening position reads as no progress at all.
     // A DISCOVERED CONTRACT IS PROGRESS. It changes what the next round executes just as surely as
     // a seeded leaf does, and without this the loop can stop on the round that found one.
-    const progress = answered.added + discovered.added + placedNoteHashes + confirmedL1ToL2
+    const progress = answered.added + discovered.added + prefetched.added + placedNoteHashes + confirmedL1ToL2
       + (round === 1 ? seedSize(seed).nullifiers + seedSize(seed).publicData : 0);
 
     if (round > 1 && progress === 0 && outcome !== undefined) {
@@ -973,6 +985,104 @@ export async function recordingPass(
  * candidate the node cannot serve is simply a field that was not a contract address after all, and
  * refusing on it would turn every coincidence into a dead replay.
  */
+/**
+ * Every value the replay holds that is shaped like a contract address: the seeded public-data
+ * VALUES and every field of the transaction's public calldata. A cheap filter, never the test that
+ * admits a contract — `discoverContractsFromSeed` admits by nullifier match, and
+ * `prefetchCandidateContracts` by the chain's own deployment record.
+ */
+function addressCandidates(settled: SettledTransaction, seed: ResidentSeed): Set<string> {
+  const candidates = new Set<string>();
+  const offer = (field: { toString(): string } | undefined | null) => {
+    if (field === undefined || field === null) return;
+    const text = field.toString().toLowerCase();
+    // Zero is the module's own "no contract" sentinel — it reports `Contract 0x0 is not deployed`
+    // on a failed call — and it is never an address worth a round trip.
+    if (/^0x0*$/.test(text)) return;
+    // Well-formed as an address, which is a cheap filter and NOT the test that admits a candidate.
+    if (!AztecAddress.isAddress(text)) return;
+    candidates.add(text);
+  };
+  for (const entry of seed.publicData.values()) if (entry !== null) offer(entry.value);
+  for (const request of settled.tx.getPublicCallRequestsWithCalldata()) {
+    for (const field of request.calldata) offer(field);
+  }
+  const teardown = settled.tx.getTeardownPublicCallRequestWithCalldata();
+  if (teardown !== undefined) for (const field of teardown.calldata) offer(field);
+  return candidates;
+}
+
+/**
+ * PREFETCH: register every undeclared callee the replay can already see, instead of one per round.
+ *
+ * `discoverContractsFromSeed` admits a candidate only once the AVM has asked about its deployment
+ * nullifier, and the AVM halts at the FIRST contract it cannot find, so it finds one per round. A
+ * transaction that calls N such contracts took about N rounds, each a full re-simulation. Measured
+ * on aztec mainnet (blocktracer, 2026-12-19): rows that took 22 rounds and 442–512 s took 2 rounds
+ * and 140–217 s with this pass, with byte-identical recordings. In the first round, 20 of 22
+ * candidates were deployed contracts.
+ *
+ * THE ADMISSION TEST IS THE CHAIN'S, NOT A GUESS. A candidate is registered only when the node
+ * holds its DEPLOYMENT NULLIFIER at the parent block, the same fact the AVM itself checks to decide
+ * a contract exists. So:
+ *   - a value that is not a deployed contract address has no such nullifier and is dropped;
+ *   - a contract deployed IN the settling block (or later) has none at the parent and is dropped,
+ *     so the pre-state is never given a contract the transaction could not have seen;
+ *   - an admitted contract is resolved through the same `resolvePublicContracts` as a declared or
+ *     discovered one, and its nullifier is seeded exactly as `answerQueries` would seed it.
+ * A registered contract the execution never calls changes nothing it executes.
+ *
+ * Each candidate is tried at most once per replay (`tried`), so the node calls are bounded by the
+ * number of distinct address-shaped values, not by rounds × values.
+ */
+async function prefetchCandidateContracts(
+  discovery: ContractDiscoverySource,
+  source: HistoricalStateSource,
+  parent: BlockNumber,
+  settled: SettledTransaction,
+  seed: ResidentSeed,
+  tried: Set<string>,
+): Promise<{ added: number; addresses: string[] }> {
+  const already = new Set<string>(settled.contracts.map((c) => c.address.toLowerCase()));
+  for (const key of seed.contracts.keys()) already.add(key);
+  const deployed: { address: string; nullifier: Fr; key: string }[] = [];
+  for (const candidate of addressCandidates(settled, seed)) {
+    if (already.has(candidate) || tried.has(candidate)) continue;
+    tried.add(candidate);
+    const nullifier = await deploymentNullifier(candidate);
+    const witness = await source.getNullifierMembershipWitness(parent, nullifier);
+    if (witness === undefined || witness === null) continue;
+    deployed.push({ address: candidate, nullifier, key: nullifier.toString().toLowerCase() });
+  }
+  if (deployed.length === 0) return { added: 0, addresses: [] };
+  let resolutions;
+  try {
+    resolutions = await resolvePublicContracts(
+      discovery,
+      deployed.map((d) => AztecAddress.fromStringUnsafe(d.address)),
+      { refuseUnknown: false, txHash: settled.txHash, referenceBlock: settled.contracts[0]?.resolvedAsOf },
+    );
+  } catch {
+    // Same rule as `discoverContractsFromSeed`: a source that cannot answer is "nothing prefetched".
+    // The AVM-asked discovery still runs every round, so nothing is lost but the shortcut.
+    return { added: 0, addresses: [] };
+  }
+  const addresses: string[] = [];
+  for (const resolution of resolutions) {
+    if (!resolution.resolved) continue;
+    const key = resolution.address.toLowerCase();
+    const d = deployed.find((x) => x.address === key);
+    if (d === undefined) continue;
+    seed.contracts.set(key, resolution);
+    if (!seed.nullifiers.has(d.key)) {
+      seed.nullifiers.set(d.key, d.nullifier);
+      seed.seeded.push({ tree: 'nullifier', nullifier: d.nullifier, fromBlock: parent });
+    }
+    addresses.push(resolution.address);
+  }
+  return { added: addresses.length, addresses };
+}
+
 export async function discoverContractsFromSeed(
   discovery: ContractDiscoverySource,
   settled: SettledTransaction,
@@ -990,24 +1100,7 @@ export async function discoverContractsFromSeed(
   for (const key of seed.nullifiers.keys()) asked.add(key);
   if (asked.size === 0) return { added: 0, addresses: [] };
 
-  const candidates = new Set<string>();
-  const offer = (field: { toString(): string } | undefined | null) => {
-    if (field === undefined || field === null) return;
-    const text = field.toString().toLowerCase();
-    // Zero is the module's own "no contract" sentinel — it reports `Contract 0x0 is not deployed`
-    // on a failed call — and it is never an address worth a round trip.
-    if (/^0x0*$/.test(text)) return;
-    // Well-formed as an address, which is a cheap filter and NOT the test that admits a candidate.
-    // The test is the nullifier match below; this only keeps a malformed field out of it.
-    if (!AztecAddress.isAddress(text)) return;
-    candidates.add(text);
-  };
-  for (const entry of seed.publicData.values()) if (entry !== null) offer(entry.value);
-  for (const request of settled.tx.getPublicCallRequestsWithCalldata()) {
-    for (const field of request.calldata) offer(field);
-  }
-  const teardown = settled.tx.getTeardownPublicCallRequestWithCalldata();
-  if (teardown !== undefined) for (const field of teardown.calldata) offer(field);
+  const candidates = addressCandidates(settled, seed);
 
   const already = new Set<string>(settled.contracts.map((c) => c.address.toLowerCase()));
   for (const key of seed.contracts.keys()) already.add(key);
