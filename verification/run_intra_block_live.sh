@@ -16,6 +16,16 @@
 #   node >= 24, runquota on PATH, replay/'s own install (`(cd replay && npm ci)`)
 # Optional: INTRA_BLOCK_LIMIT (blocks per chain, default 200), INTRA_BLOCK_MIN_TXS (default 2).
 #
+# RESUMABLE, FOR HOSTS THAT GIVE A RUN A BOUNDED TURN:
+#   INTRA_BLOCK_OUT                a persistent report directory. When it already holds a chain's
+#                                  block list, that list is REUSED, not re-selected, so the sample
+#                                  does not drift with the chain tip between turns; and a block/mode
+#                                  whose report is already complete is not run again.
+#   INTRA_BLOCK_DEADLINE_SECONDS   wall-clock budget for this invocation. No new block is STARTED
+#                                  after it; the run then exits 4 (partial: run again with the same
+#                                  INTRA_BLOCK_OUT to resume). The assertions run only once every
+#                                  selected block has every mode.
+#
 # WHAT IT DOES NOT COVER, PRINTED AT THE END AS NOT COVERED rather than skipped silently:
 #   * a HISTORY sample below the finalized tip — `replay_block.mjs` does not take `--body-store` yet,
 #     so blocks come from the replayable window only (`select_multi_tx_blocks.mjs`);
@@ -32,7 +42,8 @@
 #
 # EXIT: 0 every assertion held over every chain that ran; 1 an assertion failed (a finding — read the
 # report); 2 a prerequisite is missing; 3 every measured assertion held but something was NOT RUN,
-# NOT MEASURED or NOT COVERED. While the NOT COVERED items above stand, 3 is the best verdict.
+# NOT MEASURED or NOT COVERED; 4 the deadline was reached before every block ran (resume with the
+# same INTRA_BLOCK_OUT). While the NOT COVERED items above stand, 3 is the best verdict.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,8 +84,19 @@ fi
 
 limit="${INTRA_BLOCK_LIMIT:-200}"
 min_txs="${INTRA_BLOCK_MIN_TXS:-2}"
-out="$TMPDIR/intrablock-run-$(date +%F-%H%M%S)"
+out="${INTRA_BLOCK_OUT:-$TMPDIR/intrablock-run-$(date +%F-%H%M%S)}"
 mkdir -p "$out"
+deadline=""
+if [ -n "${INTRA_BLOCK_DEADLINE_SECONDS:-}" ]; then
+  case "$INTRA_BLOCK_DEADLINE_SECONDS" in
+    ''|*[!0-9]*) printf 'run_intra_block_live: INTRA_BLOCK_DEADLINE_SECONDS=%s is not a whole number of seconds\n' "$INTRA_BLOCK_DEADLINE_SECONDS" >&2; exit 2;;
+  esac
+  deadline=$(( $(date +%s) + INTRA_BLOCK_DEADLINE_SECONDS ))
+fi
+partial=0
+# A report is complete when the driver exited 0 and wrote a JSON document that parses. Anything else
+# (absent, empty, truncated by a killed turn) is run again.
+report_complete() { [ -s "$1" ] && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' "$1" 2>/dev/null; }
 commit="$(git -C "$rt" rev-parse HEAD)"
 dirty="$(git -C "$rt" status --porcelain -- replay | wc -l)"
 printf 'run_intra_block_live: runtime %s (%s uncommitted path(s) under replay/), output %s\n' \
@@ -91,15 +113,28 @@ for chain in aztec-testnet aztec; do
   fi
   chains_run="$chains_run $chain"
   mkdir -p "$out/$chain"
-  # 1. Blocks with >= min_txs transactions, from the replayable window.
-  if ! node "$rt/replay/tools/select_multi_tx_blocks.mjs" --url "$url" --min-txs "$min_txs" \
-       --limit "$limit" > "$out/$chain.blocks"; then
+  # 1. Blocks with >= min_txs transactions, from the replayable window - selected ONCE per report
+  # directory. A resumed run reuses the list, so its sample is the one the first turn chose.
+  if [ -s "$out/$chain.blocks" ]; then
+    printf 'run_intra_block_live: %s: reusing the %s block(s) selected earlier in %s\n' \
+      "$chain" "$(grep -c . "$out/$chain.blocks")" "$out"
+  elif ! node "$rt/replay/tools/select_multi_tx_blocks.mjs" --url "$url" --min-txs "$min_txs" \
+       --limit "$limit" > "$out/$chain.blocks.tmp"; then
+    rm -f -- "$out/$chain.blocks.tmp"
     printf 'run_intra_block_live: %s: no block selected (see stderr above); recorded as such\n' "$chain"
+    : > "$out/$chain.blocks"
+  else
+    mv -- "$out/$chain.blocks.tmp" "$out/$chain.blocks"
   fi
   # 2. One pass per block, then 3. every control on every block. One runquota row per invocation.
   while IFS= read -r block; do
     [ -n "$block" ] || continue
+    if [ -n "$deadline" ] && [ "$(date +%s)" -ge "$deadline" ]; then
+      partial=1
+      break
+    fi
     for mode in baseline $controls; do
+      report_complete "$out/$chain/block-$block.$mode.json" && continue
       control_args=()
       [ "$mode" = baseline ] || control_args=(--control "$mode")
       if ! runquota run --stats-key "aztec-l6/$chain/$mode" -- \
@@ -110,7 +145,13 @@ for chain in aztec-testnet aztec; do
       fi
     done
   done < "$out/$chain.blocks"
+  [ "$partial" -eq 0 ] || break
 done
+
+if [ "$partial" -ne 0 ]; then
+  printf 'run_intra_block_live: deadline reached; PARTIAL. Resume with INTRA_BLOCK_OUT=%s (runtime %s), exit 4\n' "$out" "$commit"
+  exit 4
+fi
 
 # 4. The assertions, over every report written. Its exit status is this script's.
 set +e
