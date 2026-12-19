@@ -32,6 +32,9 @@
             url = "https://raw.githubusercontent.com/AztecProtocol/aztec-packages/3a68d68ac29aaf04fc6251c80a8eb874043cb260/barretenberg/cpp/src/barretenberg/vm2/testing/minimal_tx.testdata.bin";
             sha256 = "e030497fba43eda15395a1ac3f7974edb687ba78c39614667ef6b012704acdb2";
           };
+          # Protocol-contract releases this tree does not install, pinned as fixed-output fetches
+          # of their registry tarballs (replay/pinned-release-fetches.json). Data only.
+          pinnedReleaseFetches = pkgs.callPackage ./nix/pinned-release-fetches.nix { };
           bbNativeRuntime =
             if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.callPackage ./nix/bb-native-runtime.nix { }
@@ -40,6 +43,7 @@
         in
         {
           packages.wasi-sdk = wasi-sdk;
+          packages.pinned-release-fetches = pinnedReleaseFetches;
 
           # The version barretenberg currently pins. Not in any dev shell and not
           # used by any build here — it is the negative control the M4 checks
@@ -128,6 +132,10 @@
             # read WASI_SDK_PREFIX; CMAKE_TOOLCHAIN_FILE consumers read
             # WASI_SDK_PATH. Export both so neither spelling has to be guessed.
             AZTEC_AVM_MINIMAL_TX_TEST_DATA = "${minimalTxTestData}";
+
+            # The unpacked artifacts of the releases in replay/pinned-release-fetches.json, which
+            # replay/tools/artifact_sources.mjs offers as `pinned-package` candidates.
+            AZTEC_PINNED_RELEASE_FETCHES = "${pinnedReleaseFetches}";
 
             WASI_SDK_PATH = "${wasi-sdk}";
             WASI_SDK_PREFIX = "${wasi-sdk}";

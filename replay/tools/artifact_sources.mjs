@@ -24,8 +24,10 @@
 // whether the answer is right.
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { loadContractArtifact, parseDebugSymbols } from '@aztec-labs/stdlib/abi';
 import {
@@ -93,6 +95,14 @@ export function readPackageArtifacts(packageRoot, packageName, { pin } = {}) {
 
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA512_INTEGRITY = /^sha512-[A-Za-z0-9+/]+={0,2}$/;
+/**
+ * An npm alias specifier this repository accepts: `npm:` + a valid npm package name + `@` + an
+ * exact version. The name is `[@scope/]name`, each part lower-case `[a-z0-9-~][a-z0-9-._~]*`
+ * (npm's validate-npm-package-name rules for new packages: no leading `.` or `_`, no `/` beyond the
+ * scope's, so no URL and no `..`), and the version is an exact `x.y.z[-pre]`. Captures the name.
+ * https://docs.npmjs.com/cli/v10/configuring-npm/package-json#name
+ */
+const NPM_ALIAS = /^npm:((?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*)@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const NPM_REGISTRY = 'https://registry.npmjs.org';
 
 /**
@@ -197,6 +207,401 @@ export function installedProtocolContracts() {
     : {});
 }
 
+// ────────────────────────────────────────────────────────────────────────────────────────────────
+// THE LOADER FOR EACH ARTIFACT RELEASE (SEC-962).
+//
+// A protocol-contracts release is verified with the stdlib of its own MAJOR version
+// (`artifact_resolution.ts` `ArtifactLoaders`): 6.x with this tree's own @aztec-labs/stdlib, exactly
+// as before; 5.x with the 5.x @aztec/stdlib that ORCHESTRATION/ ALREADY INSTALLS from its own
+// lockfile. Any other major has no loader and is refused.
+//
+// WHY orchestration/'s 5.0.0-nightly.20260626 AND NOT THE RELEASE-MATCHED 5.3.0-nightly. The
+// 5.3.0-nightly stdlib exists only in the pinned historical runtime's install, which
+// `tools/historical_replay.py` materialises under ~/.cache: a per-host directory that is neither
+// reproducible nor reviewable. orchestration/'s install is this repository's own, pinned by
+// `orchestration/package-lock.json` at an exact version and sha512 integrity, and installed by the
+// same `npm ci` every CI job already runs there; nothing new is installed or fetched. Measured
+// 2026-12-19, and asserted by verify_aztec_debug_info_binding T14: it loads the 5.3.0-nightly
+// FeeJuice and reproduces all three of the chain's values (artifact hash 0x1a57ff2a…, public
+// bytecode byte-equal, class id 0x1f85d8b9…), as the 5.3.0-nightly stdlib does.
+//
+// WHAT IS VERIFIED AT LOAD, AND WHAT IS NOT. npm keeps no tarball in node_modules, so the installed
+// bytes cannot be hashed against the lock's `integrity`. What is checked, for @aztec/stdlib and
+// @aztec/foundation (`lockfilePinOf`) and for every other @aztec/* package reachable from that
+// stdlib in the lock's dependency graph, recursively (`lockedTransitiveOf`): the lock entry is the registry tarball of an
+// exact version with a sha512 integrity; npm's own record of the install
+// (`node_modules/.package-lock.json`, written after npm verified each tarball against that
+// integrity) names the same version, URL and integrity; and the installed package.json names that
+// package and version. A file edited inside node_modules after `npm ci` is NOT detected; `npm ci`
+// again restores it. If any check fails the 5.x loader is absent and every 5.x candidate is refused.
+//
+// ISOLATION. The 5.x modules are imported by absolute path from orchestration/node_modules, so they
+// are separate module instances from the 6.x ones (separate `Fr` classes, separate foundation
+// packages: @aztec/foundation vs @aztec-labs/foundation). Neither path reads BB_BINARY_PATH or
+// starts bb.js. The only global either adds is zod's `__zod_globalConfig` / `__zod_globalRegistry`,
+// which the two zod copies share by design; a schema's registry entry is keyed by the schema object,
+// which differs between the copies, and parsing does not consult it. T19 asserts that nothing else
+// global appears and that both paths give identical answers in either order.
+// ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The install the 5.x loader comes from: this repository's orchestration/. */
+export const V5_LOADER_INSTALL = join(HERE, '..', '..', 'orchestration');
+
+/**
+ * The lock key npm resolves `dep` to when required from the package at lock key `fromKey`: the
+ * nearest `node_modules/<dep>` from `fromKey` up to the root, as Node's resolution walks it
+ * (https://docs.npmjs.com/cli/v10/configuring-npm/package-lock-json#packages). `null` if none.
+ */
+function lockKeyOf(packages, fromKey, dep) {
+  let base = fromKey;
+  for (;;) {
+    const key = base === '' ? `node_modules/${dep}` : `${base}/node_modules/${dep}`;
+    if (packages[key] !== undefined) return key;
+    if (base === '') return null;
+    const cut = base.lastIndexOf('/node_modules/');
+    base = cut < 0 ? '' : base.slice(0, cut);
+  }
+}
+
+/**
+ * EVERY @aztec/* package reachable from `parent` in the lock's dependency graph, each checked like
+ * `lockfilePinOf` does minus the manifest step (they are transitive): an exact registry tarball
+ * with a sha512 integrity in the lock, the same entry in npm's install record, and the installed
+ * package.json at that lock path.
+ *
+ * The walk is RECURSIVE, to any depth, over `dependencies`, `optionalDependencies` and
+ * `peerDependencies` (npm 7+ installs peers, so a peer is code the stdlib runs with), through
+ * packages of any scope (an @aztec package reached through a non-@aztec one is still checked),
+ * resolving each edge as npm lays the tree out ({@link lockKeyOf}), with a visited set so a cycle
+ * ends it. It covers, for example, @aztec/noir-types, which the stdlib reaches only through
+ * @aztec/noir-noirc_abi. An edge the lock cannot resolve is a failure, not a skip, unless it is an
+ * optional dependency or a peer `peerDependenciesMeta` marks optional, which npm may leave out.
+ *
+ * NPM ALIASES ARE FOLLOWED AND CHECKED UNDER THEIR REAL NAME. An alias (`"x": "npm:@aztec/y@1.0.0"`)
+ * installs @aztec/y under the key `node_modules/x`, so a check keyed on the dependency name would
+ * miss it. The pinned 5.x stdlib has one: `"viem": "npm:@aztec/viem@2.38.2"`. So an `npm:`
+ * specifier's target name is what decides whether a package is @aztec and what its registry
+ * tarball must be, and the lock entry must name that same package (`name`), as must the installed
+ * package.json. A lock entry that names another package without an `npm:` specifier saying so, or
+ * an `npm:` specifier the entry disagrees with, fails the walk.
+ *
+ * A package is checked when EITHER the name it is installed under OR its alias target is @aztec,
+ * and an @aztec name aliased to a non-@aztec package is refused. An `npm:` specifier must be
+ * exactly `npm:<valid package name>@<exact version>` (`NPM_ALIAS`); a URL, a path, a git or file
+ * target or a range after `npm:` is refused.
+ *
+ * The walk also carries a step budget equal to the lock's total edge count (dependencies,
+ * optional and peer, over every entry): a valid lock never exceeds it, and if the visited set ever
+ * fails to end a cycle the walk stops with a named failure instead of running forever.
+ *
+ * Returns `{ ok: true, checked }` (the lock keys checked) or `{ ok: false, reason }`.
+ */
+export function lockedTransitiveOf(installRoot, parent) {
+  const nm = join(installRoot, 'node_modules');
+  let lock;
+  let record;
+  try {
+    lock = JSON.parse(readFileSync(join(installRoot, 'package-lock.json'), 'utf8'));
+    record = JSON.parse(readFileSync(join(nm, '.package-lock.json'), 'utf8'));
+  } catch (err) {
+    return { ok: false, reason: `the lock or npm's install record is unreadable: ${err?.message ?? err}` };
+  }
+  const packages = lock.packages ?? {};
+  const rootKey = `node_modules/${parent}`;
+  if (packages[rootKey] === undefined) return { ok: false, reason: `the lock has no entry ${rootKey}` };
+  const seen = new Set([rootKey]);
+  const queue = [{ key: rootKey, depth: 0 }];
+  const checked = [];
+  // Exactly the lock's edge count: with the visited set each entry is expanded once, so a valid
+  // lock never takes more steps than it has edges, and a walk that does has lost its cycle guard.
+  let budget = Object.values(packages).reduce((n, e) => n + Object.keys({ ...e?.peerDependencies,
+    ...e?.optionalDependencies, ...e?.dependencies }).length, 0);
+  while (queue.length > 0) {
+    const { key: from, depth } = queue.shift();
+    const entry = packages[from];
+    const edges = { ...entry.peerDependencies, ...entry.optionalDependencies, ...entry.dependencies };
+    for (const [dep, spec] of Object.entries(edges)) {
+      if ((budget -= 1) < 0) {
+        return { ok: false, reason: `the walk from ${rootKey} did not end within its step budget (a cycle not caught)` };
+      }
+      // `npm:<name>@<exact version>`: the package installed under `dep` is <name>. Anything else
+      // after `npm:` (a URL, a path, a git or file target, a range) is refused: see NPM_ALIAS.
+      const alias = typeof spec === 'string' && spec.startsWith('npm:') ? NPM_ALIAS.exec(spec)?.[1] ?? null : undefined;
+      if (alias === null) {
+        return { ok: false, reason: `${from} depends on ${dep} through ${spec}, which is not npm:<package name>@<exact version>` };
+      }
+      const real = alias ?? dep;
+      // An @aztec name aliased to a non-@aztec package is what `import '<the @aztec name>'` would
+      // load, and nothing about it is an @aztec release: refused outright.
+      if (dep.startsWith('@aztec/') && !real.startsWith('@aztec/')) {
+        return { ok: false, reason: `${from} installs ${real} under the @aztec name ${dep}` };
+      }
+      const key = lockKeyOf(packages, from, dep);
+      if (key === null) {
+        const optional = entry.optionalDependencies?.[dep] !== undefined
+          || (entry.peerDependencies?.[dep] !== undefined && entry.peerDependenciesMeta?.[dep]?.optional === true);
+        if (optional) continue; // an optional dependency npm did not install
+        return { ok: false, reason: `the lock resolves no ${dep} for ${from}` };
+      }
+      if ((packages[key].name ?? dep) !== real) {
+        return { ok: false, reason: `${key} installs ${packages[key].name ?? dep} under the name ${dep}, `
+          + `but ${from} asks for ${spec} (an npm alias the lock does not agree with)` };
+      }
+      if (seen.has(key)) continue;
+      seen.add(key);
+      queue.push({ key, depth: depth + 1 });
+      // Checked when EITHER the name it is installed under OR the package it is is @aztec.
+      if (!(dep.startsWith('@aztec/') || real.startsWith('@aztec/')) || key === rootKey) continue;
+      const locked = packages[key];
+      const tarball = `${NPM_REGISTRY}/${real}/-/${real.split('/').at(-1)}-${locked.version}.tgz`;
+      if (!EXACT_VERSION.test(locked.version ?? '') || !SHA512_INTEGRITY.test(locked.integrity ?? '')
+        || locked.resolved !== tarball) {
+        return { ok: false, reason: `${key} is not an exact registry release with a sha512 integrity in the lock` };
+      }
+      const r = record.packages?.[key];
+      if (r?.version !== locked.version || r?.integrity !== locked.integrity || r?.resolved !== locked.resolved) {
+        return { ok: false, reason: `npm's install record of ${key} (depth ${depth + 1}) differs from the lock` };
+      }
+      let installed;
+      try {
+        installed = JSON.parse(readFileSync(join(installRoot, key, 'package.json'), 'utf8'));
+      } catch (err) {
+        return { ok: false, reason: `${key} is not installed: ${err?.message ?? err}` };
+      }
+      if (installed.name !== real || installed.version !== locked.version) {
+        return { ok: false, reason: `${key} is installed as ${installed.name}@${installed.version}` };
+      }
+      checked.push(key);
+    }
+  }
+  return { ok: true, checked: checked.sort() };
+}
+
+/** The pin `{name, version, integrity}` a loader records as `verifiedWith`. */
+const pinOfEvidence = (e) => ({ name: e.name, version: e.version, integrity: e.integrity });
+
+/**
+ * The 5.x loader from `installRoot` (default orchestration/), or `{ absent: reason }`. Verified as
+ * the header says before anything is imported from it.
+ */
+export async function v5Loader({ installRoot = V5_LOADER_INSTALL } = {}) {
+  const nm = join(installRoot, 'node_modules');
+  const lockOpts = { lockfilePath: join(installRoot, 'package-lock.json'), manifestPath: join(installRoot, 'package.json') };
+  const stdlib = lockfilePinOf(join(nm, '@aztec', 'stdlib'), '@aztec/stdlib', lockOpts);
+  if (!stdlib.pinned) return { absent: stdlib.reason };
+  const foundation = lockfilePinOf(join(nm, '@aztec', 'foundation'), '@aztec/foundation', lockOpts);
+  if (!foundation.pinned) return { absent: foundation.reason };
+  if (majorOfVersion(stdlib.version) !== 5) return { absent: `@aztec/stdlib at ${installRoot} is ${stdlib.version}, not 5.x` };
+  const transitive = lockedTransitiveOf(installRoot, '@aztec/stdlib');
+  if (!transitive.ok) return { absent: transitive.reason };
+  const at = (rel) => pathToFileURL(join(nm, '@aztec', rel)).href;
+  const abi = await import(at('stdlib/dest/abi/index.js'));
+  const contract = await import(at('stdlib/dest/contract/index.js'));
+  const { Fr: Fr5 } = await import(at('foundation/dest/curves/bn254/index.js'));
+  const { sha256: sha256v5 } = await import(at('foundation/dest/crypto/sha256/index.js'));
+  return {
+    crypto: stdlibArtifactCrypto({
+      loadContractArtifact: abi.loadContractArtifact,
+      parseDebugSymbols: abi.parseDebugSymbols,
+      computeArtifactHash: contract.computeArtifactHash,
+      computePublicBytecodeCommitment: contract.computePublicBytecodeCommitment,
+      computeContractClassId: contract.computeContractClassId,
+      Fr: Fr5,
+      sha256: sha256v5,
+    }),
+    verifiedWith: pinOfEvidence(stdlib),
+  };
+}
+
+const majorOfVersion = (v) => Number(/^(\d+)\./.exec(v ?? '')?.[1] ?? NaN);
+
+/** The 6.x loader: this tree's own `artifactCrypto`, recorded with the lockfile pin of its stdlib. */
+export function v6Loader() {
+  const stdlib = lockfilePinOf(join(HERE, '..', 'node_modules', '@aztec-labs', 'stdlib'), '@aztec-labs/stdlib');
+  if (!stdlib.pinned) return { absent: stdlib.reason };
+  return { crypto: artifactCrypto, verifiedWith: pinOfEvidence(stdlib) };
+}
+
+/**
+ * The `ArtifactLoaders` the driver resolves with: a closed map {5, 6} -> loader, unpinned
+ * candidates read with 6. A loader whose install does not verify is left OUT of the map (its
+ * releases are then refused as `no-loader-for-release`), and why is in `absent`.
+ */
+export async function artifactLoaders({ v5InstallRoot = V5_LOADER_INSTALL } = {}) {
+  const byMajor = new Map();
+  const absent = {};
+  for (const [major, loader] of [[6, v6Loader()], [5, await v5Loader({ installRoot: v5InstallRoot })]]) {
+    if ('absent' in loader) absent[major] = loader.absent;
+    else byMajor.set(major, loader);
+  }
+  return { byMajor, unpinnedMajor: 6, absent };
+}
+
+/** The reviewed list of releases pinned as fixed-output fetches of their registry tarballs. */
+export const PINNED_RELEASE_FETCHES_MANIFEST = join(HERE, '..', 'pinned-release-fetches.json');
+const PINNED_RELEASE_FETCHES_FORMAT = 'aztec-avm-runtime/pinned-release-fetches@1';
+
+/** The most `npmTarballMembers` inflates: the pinned release is a 2.5 MB tar. */
+export const TARBALL_MAX_TAR_BYTES = 64 * 1024 * 1024;
+/** The largest member `npmTarballMembers` accepts: the pinned release's largest is 1.1 MB. */
+export const TARBALL_MAX_MEMBER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The regular-file members of an npm package tarball (`.tgz`: gzip of a POSIX ustar archive whose
+ * paths start `package/`), as `path without "package/" -> bytes`. Read in memory; nothing is
+ * written or executed.
+ *
+ * STRICT AND BOUNDED, because it reads a file before anything else has vouched for its parse (the
+ * caller hashes the tarball first, and this is the second line):
+ *   * gunzip output is capped at {@link TARBALL_MAX_TAR_BYTES} and each member at
+ *     {@link TARBALL_MAX_MEMBER_BYTES}; beyond either is refused;
+ *   * every header's checksum is verified (ustar: the byte sum with the checksum field as spaces);
+ *   * entry types accepted: `0` / NUL (regular file), `7` (contiguous file, read as regular), `5`
+ *     (directory, ignored), `x` (pax extended header: only its `path` record is used, for the next
+ *     member) and `g` (pax global header, ignored). EVERY OTHER TYPE IS REFUSED by name: `1` hard
+ *     link, `2` symlink, `3`/`4` devices, `6` FIFO, GNU `L`/`K` long names, and anything unknown;
+ *   * a member outside `package/`, a `..` segment, a duplicate path or a truncated archive is refused.
+ * https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html#tag_20_92_13
+ */
+export function npmTarballMembers(tgz) {
+  let tar;
+  try {
+    tar = gunzipSync(tgz, { maxOutputLength: TARBALL_MAX_TAR_BYTES });
+  } catch (err) {
+    if (err?.code === 'ERR_BUFFER_TOO_LARGE' || err instanceof RangeError) {
+      throw new Error(`the gzip output exceeds ${TARBALL_MAX_TAR_BYTES} bytes`);
+    }
+    throw new Error(`not a gzip stream: ${err?.message ?? err}`);
+  }
+  const out = new Map();
+  const field = (b, off, len) => b.subarray(off, off + len).toString('utf8').replace(/\0.*$/s, '');
+  const octal = (b, off, len) => {
+    const t = field(b, off, len).trim();
+    return /^[0-7]+$/.test(t) ? Number.parseInt(t, 8) : NaN;
+  };
+  let paxPath = null;
+  for (let at = 0; ;) {
+    if (at + 512 > tar.length) throw new Error(`the archive ends without its end-of-archive block, at ${at}`);
+    const h = tar.subarray(at, at + 512);
+    if (h.every((x) => x === 0)) break; // the end-of-archive blocks
+    let sum = 0;
+    for (let i = 0; i < 512; i += 1) sum += i >= 148 && i < 156 ? 32 : h[i];
+    if (octal(h, 148, 8) !== sum) throw new Error(`the header at ${at} has a bad checksum`);
+    const size = octal(h, 124, 12);
+    const type = h[156] === 0 ? '0' : String.fromCharCode(h[156]);
+    const body = at + 512;
+    if (!Number.isFinite(size)) throw new Error(`the header at ${at} has an unreadable size`);
+    if (size > TARBALL_MAX_MEMBER_BYTES) throw new Error(`the member at ${at} is ${size} bytes, over ${TARBALL_MAX_MEMBER_BYTES}`);
+    if (body + size > tar.length) throw new Error(`truncated member at ${at}`);
+    const data = tar.subarray(body, body + size);
+    at = body + Math.ceil(size / 512) * 512;
+    if (type === 'x') {
+      const rec = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString('utf8'));
+      paxPath = rec === null ? null : rec[1];
+      continue;
+    }
+    if (type === 'g') continue;
+    const prefix = field(h, 345, 155);
+    const name = paxPath ?? (prefix === '' ? field(h, 0, 100) : `${prefix}/${field(h, 0, 100)}`);
+    paxPath = null;
+    if (type === '5') continue; // a directory
+    if (type !== '0' && type !== '7') {
+      const what = { 1: 'a hard link', 2: 'a symbolic link', 3: 'a character device', 4: 'a block device',
+        6: 'a FIFO', L: 'a GNU long-name entry', K: 'a GNU long-link entry' }[type] ?? `an unknown entry type ${JSON.stringify(type)}`;
+      throw new Error(`member ${name} is ${what}, which an npm package tarball must not carry`);
+    }
+    if (!name.startsWith('package/') || name.split('/').includes('..')) throw new Error(`member ${name} is outside package/`);
+    const rel = name.slice('package/'.length);
+    if (out.has(rel)) throw new Error(`member ${rel} appears twice`);
+    out.set(rel, Buffer.from(data));
+  }
+  return out;
+}
+
+/** The directory nix/pinned-release-fetches.nix gives one release: `<name, "/" as "+">@<version>`. */
+export const pinnedReleaseDirName = (r) => `${r.name.replaceAll('/', '+')}@${r.version}`;
+
+/**
+ * The releases of `replay/pinned-release-fetches.json`, read from the tree the dev shell names in
+ * `AZTEC_PINNED_RELEASE_FETCHES` (built by nix/pinned-release-fetches.nix), each carrying the pin
+ * `{name, version, integrity}` of its reviewed entry. Returns `[]` when no tree is named.
+ *
+ * WHY THE PIN IS TRUSTED: IT IS RECOMPUTED HERE, AT LOAD. Each release directory holds the registry
+ * tarball as fetched (`release.tgz`) and `pin.json`. This function reads the tarball, computes its
+ * sha512 and compares it with the REVIEWED entry's integrity (the registry's own `dist.integrity`)
+ * before reading anything out of it; the artifacts are then taken from the tarball's own members,
+ * in memory ({@link npmTarballMembers}), never from files beside it. So a directory named by
+ * AZTEC_PINNED_RELEASE_FETCHES that is not the reviewed release is refused whatever it contains,
+ * and Nix's fixed-output check at fetch time is not the only check.
+ *
+ * It also checks that the directory was built from THIS list: `pin.json` repeats the entry exactly
+ * (name, version, resolved URL, integrity), and the tarball's `package.json` names that package and
+ * version. Any mismatch THROWS rather than dropping the release.
+ *
+ * A 5.x release is verified with the 5.x loader (`artifactLoaders`): this runtime's own 6.x stdlib
+ * cannot load it.
+ */
+export function pinnedReleaseFetches({
+  root = process.env.AZTEC_PINNED_RELEASE_FETCHES,
+  manifestPath = PINNED_RELEASE_FETCHES_MANIFEST,
+} = {}) {
+  if (root === undefined || root === '') return [];
+  const fail = (why) => {
+    throw new Error(`pinned release fetches at ${root}: ${why}. Remedy: enter this repository's dev `
+      + 'shell again (nix develop) so AZTEC_PINNED_RELEASE_FETCHES is the tree built from '
+      + `${manifestPath}.`);
+  };
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  if (manifest.format !== PINNED_RELEASE_FETCHES_FORMAT) fail(`${manifestPath} has format ${manifest.format}`);
+  return manifest.releases.map((entry) => {
+    if (typeof entry.name !== 'string' || !EXACT_VERSION.test(entry.version ?? '')
+      || !SHA512_INTEGRITY.test(entry.integrity ?? '')
+      || entry.resolved !== `${NPM_REGISTRY}/${entry.name}/-/${entry.name.split('/').at(-1)}-${entry.version}.tgz`) {
+      fail(`the reviewed entry ${JSON.stringify(entry)} is not an exact registry release with a sha512 integrity`);
+    }
+    const dir = join(root, pinnedReleaseDirName(entry));
+    let recorded;
+    try {
+      recorded = JSON.parse(readFileSync(join(dir, 'pin.json'), 'utf8'));
+    } catch (err) {
+      fail(`no readable pin.json for ${entry.name}@${entry.version} (${err?.message ?? err})`);
+    }
+    for (const k of ['name', 'version', 'resolved', 'integrity']) {
+      if (recorded[k] !== entry[k]) {
+        fail(`${dir}/pin.json records ${k}=${JSON.stringify(recorded[k])}, the list ${JSON.stringify(entry[k])}`);
+      }
+    }
+    let tgz;
+    try {
+      tgz = readFileSync(join(dir, 'release.tgz'));
+    } catch (err) {
+      fail(`no readable release.tgz for ${entry.name}@${entry.version} (${err?.message ?? err})`);
+    }
+    const actual = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
+    if (actual !== entry.integrity) {
+      fail(`${dir}/release.tgz hashes to ${actual}, not the reviewed ${entry.integrity}`);
+    }
+    let members;
+    try {
+      members = npmTarballMembers(tgz);
+    } catch (err) {
+      fail(`${dir}/release.tgz is not a readable npm tarball (${err?.message ?? err})`);
+    }
+    const manifestJson = JSON.parse(members.get('package.json')?.toString('utf8') ?? 'null');
+    if (manifestJson?.name !== entry.name || manifestJson?.version !== entry.version) {
+      fail(`the tarball's package.json is ${manifestJson?.name}@${manifestJson?.version}, not ${entry.name}@${entry.version}`);
+    }
+    const artifacts = {};
+    for (const [path, bytes] of [...members].sort(([a], [b]) => a.localeCompare(b))) {
+      const m = /^artifacts\/([^/]+)\.json$/.exec(path);
+      if (m !== null) artifacts[m[1]] = JSON.parse(bytes.toString('utf8'));
+    }
+    if (Object.keys(artifacts).length === 0) fail(`the tarball carries no artifacts/*.json`);
+    return { packageName: entry.name, version: entry.version, artifacts,
+      pin: { name: entry.name, version: entry.version, integrity: entry.integrity } };
+  });
+}
+
 /**
  * Upstream's `ContractClassPublic` as `ContractClassPublicLike` — four strings, one of them base64.
  *
@@ -218,8 +623,10 @@ export function contractClassPublicLike(contractClass) {
  * The provider list a live-chain recording uses, and why it is exactly these two.
  *
  * 1. **The installed `@aztec-labs/protocol-contracts`**, of source type `pinned-package` when the
- *    lockfile pins it ({@link installedProtocolContracts}). `extraReleases` carry no pin unless the
- *    caller supplies one, so their candidates are `other`. Offline, and the only source that serves
+ *    lockfile pins it ({@link installedProtocolContracts}), together with the releases pinned as
+ *    fixed-output fetches ({@link pinnedReleaseFetches}; none outside the dev shell), which are
+ *    `pinned-package` too. `extraReleases` carry no pin unless the caller supplies one, so their
+ *    candidates are `other`. Offline, and the only source that serves
  *    the FeeJuice class deployed at `0x…03` — Aztecscan's `/l2/artifacts/0x1a57ff2a…` answered 404
  *    on both of its deployments on 2026-09-01, because a protocol contract is deployed at genesis
  *    and never registered through `ContractClassRegistry`, so the explorer has no class row for it.
@@ -230,9 +637,11 @@ export function contractClassPublicLike(contractClass) {
  *
  * `chain` may be omitted, and then the resolver is offline and says so by having asked one source.
  */
-export function liveChainProviders({ chain, fetchImpl, extraReleases = [] } = {}) {
+export function liveChainProviders({
+  chain, fetchImpl, extraReleases = [], pinnedFetches = pinnedReleaseFetches(),
+} = {}) {
   const providers = [
-    packageArtifactProvider([installedProtocolContracts(), ...extraReleases]),
+    packageArtifactProvider([installedProtocolContracts(), ...pinnedFetches, ...extraReleases]),
   ];
   const base = chain === undefined ? undefined : AZTECSCAN_BASE_URLS[chain];
   if (chain !== undefined && base === undefined) {

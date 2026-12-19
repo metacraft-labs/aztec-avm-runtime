@@ -46,9 +46,9 @@ import { join, resolve } from 'node:path';
 import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
-import { createReplayNodeClient, fetchSettledTransaction, isSourceLevel, resolveContractArtifact }
+import { admittedOf, createReplayNodeClient, fetchSettledTransaction, resolveContractArtifact }
   from '../src/index.ts';
-import { artifactCrypto, contractClassPublicLike, liveChainProviders }
+import { artifactLoaders, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
 
 const argv = process.argv.slice(2);
@@ -75,6 +75,7 @@ if (!modulePath || !ctWriterPath) {
 await mkdir(outDir, { recursive: true });
 const client = createReplayNodeClient({ url, fetchImpl: defaultFetch });
 const providers = liveChainProviders({ chain });
+const loaders = await artifactLoaders();
 
 const startedAt = Date.now();
 const seen = new Set();
@@ -129,10 +130,11 @@ while (found === null && Date.now() - startedAt < deadlineMinutes * 60_000) {
     for (const contract of settled.contracts) {
       if (!contract.resolved || contract.contractClass === undefined) continue;
       const resolution = await resolveContractArtifact(contract.address,
-        contractClassPublicLike(contract.contractClass), providers, artifactCrypto);
-      // A subject has to record at source level, so only a class whose debug information is bound
-      // counts; an `unbound` one is proved at the bytecode level only.
-      if (isSourceLevel(resolution)) proved.push(resolution);
+        contractClassPublicLike(contract.contractClass), providers, loaders);
+      // A subject has to record at source level, so only a class the resolver recorded as admitted
+      // (bound AND on the source-display list; `admittedOf`) counts; any other is recorded at the
+      // bytecode level only.
+      if (admittedOf(resolution)) proved.push(resolution);
       else unproved.push(`${contract.contractClassId.slice(0, 14)}…`);
     }
     // EVERY contract must be proved, not merely one: `SettledRecording.sourceLevel` is a
