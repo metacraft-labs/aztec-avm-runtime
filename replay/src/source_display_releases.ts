@@ -15,12 +15,14 @@
 // its function, path or event tables whether or not a view draws them.
 //
 // THIS LIST IS A REVIEWED COPY, AND IT HAS ONE SOURCE. It is the `releases` of blocktracer's
-// `tools/chain/source-display.json`, the file the explorer's ingest, validator and client read, so
-// the recorder and the explorer apply the same list. It is carried here as literals rather than
-// read from a file because `replay/src` also runs in a browser, the same reason
-// `pinned_protocol_version.ts` carries its values. `SOURCE_DISPLAY_DERIVED_FROM` names the exact
-// bytes it was copied from, and `verification/verify_aztec_debug_info_binding.mjs` keeps the two
-// equal (see `replay/tools/source_display_agreement.mjs` for how, and why it fails closed).
+// `tools/chain/source-display.json`, the file the explorer's ingest, validator and client read. It is
+// carried here as literals rather than read from a file because `replay/src` also runs in a
+// browser, the same reason `pinned_protocol_version.ts` carries its values.
+// `SOURCE_DISPLAY_DERIVED_FROM` names the exact bytes it was copied from, and
+// `verification/verify_aztec_debug_info_binding.mjs` checks this copy against that PINNED sha256
+// (see `replay/tools/source_display_agreement.mjs`). It does not, in CI, compare it with
+// blocktracer's CURRENT file; blocktracer's current list is the authority, applied by blocktracer to
+// what it serves, so this copy can only narrow what is shown, never widen it.
 //
 // A release is added here only when it is added there: copy the new file's `releases` verbatim,
 // and record the new file's sha256 and commit below.

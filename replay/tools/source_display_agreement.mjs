@@ -1,17 +1,23 @@
-// source_display_agreement.mjs — THE RECORDER'S COPY OF THE SOURCE-DISPLAY LIST EQUALS THE
-// EXPLORER'S, OR THE CHECK FAILS.
+// source_display_agreement.mjs — THE RECORDER'S COPY OF THE SOURCE-DISPLAY LIST IS THE ONE IT WAS
+// REVIEWED AS, AGAINST A PINNED DIGEST OF THE EXPLORER'S FILE.
 //
 // `replay/src/source_display_releases.ts` holds a reviewed copy of the `releases` in blocktracer's
-// `tools/chain/source-display.json` (SEC-962). Two copies of one list drift unless something
-// compares them, and the explorer's file is in another repository, which is not always checked out
-// beside this one. So the comparison has two legs, and neither can be passed by skipping it:
+// `tools/chain/source-display.json` (SEC-962). WHAT THIS CHECKS, AND WHAT IT DOES NOT: it checks
+// the vendored copy against a PINNED sha256 of the blocktracer file it was taken from (and an
+// embedded canonical form of that file's list). It does NOT, as run in CI, read blocktracer's
+// CURRENT file: CI does not set BLOCKTRACER_SOURCE_DISPLAY, so a later change on the blocktracer
+// side is not seen here. That is acceptable because this copy is not the authority: blocktracer's
+// current list is, and blocktracer applies it to what it serves (the served-tree drop check), so a
+// class this runtime admits and blocktracer's current list does not is still withheld there. The
+// two legs:
 //
 //   1. ALWAYS: the vendored list, in canonical form, equals an EMBEDDED canonical form of the
 //      explorer file's `{format, releases}` that the caller keeps in a different file (the
 //      verification check), and the sha256 the vendored module records for the explorer file
 //      equals the one embedded beside it. An edit to one side alone (a release added to the
 //      runtime, a digest bumped without the list, or the embedded copy changed) goes red.
-//   2. WHEN THE EXPLORER FILE IS REACHABLE: the sha256 of its exact bytes equals the recorded one,
+//   2. ONLY WHEN BLOCKTRACER_SOURCE_DISPLAY NAMES THE FILE (a developer's check; CI never sets it):
+//      the sha256 of its exact bytes equals the recorded one,
 //      and its `{format, releases}` equal the vendored list. A change in blocktracer that this
 //      repository has not reviewed goes red, even one that leaves `releases` alone, because the
 //      file's other fields (`scope`, `recorderFrameNames`) say what the list means.

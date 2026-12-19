@@ -302,18 +302,18 @@ export class ContractSourceNotAdmitted extends Error {
 }
 
 /**
- * A class recorded as admitted (`ClassBinding.admitted`) handed to {@link buildSettledRecording}
- * without its source. Writing it would put `admitted=yes` in the container beside no Noir names, so
- * the recorded admission and the recorded debug data would disagree; refused before anything is
- * written.
+ * The two records of a class's admission handed to {@link buildSettledRecording} disagree: a class
+ * recorded as admitted (`ClassBinding.admitted`) without its source, or a source for a class whose
+ * binding records it as not admitted. Writing either would put an `admitted=` in the container that
+ * contradicts the Noir names beside it; refused before anything is written.
  */
 export class AdmissionRecordsDisagree extends Error {
   readonly kind = 'replay-admission-records-disagree' as const;
   readonly address: string;
 
-  constructor(address: string) {
-    super(`contract ${address} is recorded as admitted but its source was not handed in; build the `
-      + 'sources with contractSourcesFor and the bindings with classBindingsFor over the same resolutions.');
+  constructor(address: string, what: string) {
+    super(`contract ${address} ${what}; build the sources with contractSourcesFor and the bindings `
+      + 'with classBindingsFor over the same resolutions.');
     this.name = 'AdmissionRecordsDisagree';
     this.address = address;
   }
@@ -605,13 +605,21 @@ export function buildSettledRecording(
       throw new ContractSourceNotAdmitted(source.address);
     }
   }
-  // …and the two records of admission must agree: a class recorded as admitted gets its source in
-  // this recording, so `admitted=yes` and its Noir names are written together or not at all.
+  // …and the two records of admission must agree, IN BOTH DIRECTIONS: a class recorded as admitted
+  // gets its source in this recording, and a source is handed in only for a class recorded as
+  // admitted, so `admitted=yes` and its Noir names are written together or not at all.
   {
     const withSource = new Set(sources.map(s => normaliseAddress(s.address)));
+    const bindingOf = new Map(bindings.map(b => [normaliseAddress(b.address), b]));
     for (const b of bindings) {
       if (b.admitted === true && !withSource.has(normaliseAddress(b.address))) {
-        throw new AdmissionRecordsDisagree(b.address);
+        throw new AdmissionRecordsDisagree(b.address, 'is recorded as admitted but its source was not handed in');
+      }
+    }
+    for (const src of sources) {
+      const b = bindingOf.get(normaliseAddress(src.address));
+      if (b !== undefined && b.admitted !== true) {
+        throw new AdmissionRecordsDisagree(src.address, 'has a source handed in but is recorded as not admitted');
       }
     }
   }

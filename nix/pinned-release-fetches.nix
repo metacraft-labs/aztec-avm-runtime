@@ -4,14 +4,17 @@
 # registry's tarball URL and the registry's own sha512 integrity. `fetchurl` takes that integrity
 # as the fixed-output hash, so the fetch fails unless the tarball's bytes are the published ones.
 #
-# DATA ONLY. Each release is unpacked with tar (stdenv's unpackPhase) and only `package.json` and
-# `artifacts/*.json` are copied out. The `.d.json.ts` declaration files the package ships beside
-# its artifacts end in `.ts`, so the glob leaves them behind. Nothing from the tarball is run:
-# there is no configure, build or fixup phase and no npm. `pin.json` beside each release records
-# the reviewed entry the fetch was made from, so a reader can compare the tree with the list.
+# THE TARBALL ITSELF IS THE OUTPUT, NOT AN UNPACKED COPY OF IT. Each release directory holds the
+# registry tarball exactly as fetched (`release.tgz`) and `pin.json`, the reviewed entry it was
+# fetched from. Nothing is unpacked here: replay/tools/artifact_sources.mjs `pinnedReleaseFetches`
+# recomputes the tarball's sha512 AT LOAD, compares it with the reviewed integrity, and only then
+# reads `package.json` and `artifacts/*.json` out of it, in memory. So what the replay reads is
+# checked against the registry's own digest every time it is read, not only when Nix fetched it,
+# and there is no unpacked tree whose files could differ from the tarball. Nothing from the
+# tarball is run: no unpack, configure, build or fixup phase, and no npm.
 #
 # The output is one directory per release, named `<name with "/" as "+">@<version>`, which is
-# where replay/tools/artifact_sources.mjs `pinnedReleaseFetches` looks.
+# where `pinnedReleaseFetches` looks.
 { lib, stdenvNoCC, fetchurl, linkFarm }:
 let
   manifest = builtins.fromJSON (builtins.readFile ../replay/pinned-release-fetches.json);
@@ -22,22 +25,14 @@ let
     src = fetchurl { url = r.resolved; hash = r.integrity; };
     pinJson = builtins.toJSON { inherit (r) name version resolved integrity; };
     passAsFile = [ "pinJson" ];
+    dontUnpack = true;
     dontConfigure = true;
     dontBuild = true;
     dontFixup = true;
     installPhase = ''
       runHook preInstall
-      test -f package.json
-      test -d artifacts
-      mkdir -p "$out/artifacts"
-      cp package.json "$out/package.json"
-      found=0
-      for f in artifacts/*.json; do
-        [ -f "$f" ] || continue
-        cp "$f" "$out/artifacts/"
-        found=$((found + 1))
-      done
-      test "$found" -gt 0
+      mkdir -p "$out"
+      cp "$src" "$out/release.tgz"
       cp "$pinJsonPath" "$out/pin.json"
       runHook postInstall
     '';

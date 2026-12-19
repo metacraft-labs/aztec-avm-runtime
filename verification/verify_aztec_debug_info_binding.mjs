@@ -168,7 +168,7 @@
 //
 // Offline: no network, no avm.wasm, no ct writer. Writes only scratch copies of a lockfile and its
 // neighbours under $TMPDIR (or the OS temp directory) for T6 and T12.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -994,9 +994,8 @@ await arm('T14 a fetched tree whose pin.json differs from the reviewed list is r
   const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'pinned-fetch-'));
   try {
     const dir = join(scratch, sources.pinnedReleaseDirName(FETCHED_PIN));
-    mkdirSync(join(dir, 'artifacts'), { recursive: true });
-    writeFileSync(join(dir, 'package.json'), readFileSync(join(store, 'package.json')));
-    writeFileSync(join(dir, 'artifacts', 'FeeJuice.json'), readFileSync(join(store, 'artifacts', 'FeeJuice.json')));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'release.tgz'), readFileSync(join(store, 'release.tgz')));
     const pinJson = JSON.parse(readFileSync(join(store, 'pin.json'), 'utf8'));
     writeFileSync(join(dir, 'pin.json'), JSON.stringify(pinJson));
     A.equal(sources.pinnedReleaseFetches({ root: scratch }).length, 1, 'the unchanged scratch copy is refused (control)');
@@ -1085,7 +1084,7 @@ for (const [label, pinOf] of NOT_LISTED) {
     // The recording first: what reaches the container is the property; the helpers after it are how.
     const { counter, makeMap: mm } = countingMakeMap();
     const list = recording.contractSourcesFor([pinned, r], mm);
-    const pcs = mappedPcsOf(r.artifact.debugInfo).slice(0, 24);
+    const pcs = mappedPcsOf(pinned.artifact.debugInfo).slice(0, 24);
     const { rungs, pushes, calls, texts, hexOf } = recordThrough(list, [[ADDRESS_A, pcs], [ADDRESS_B, pcs]],
       resolution.classBindingsFor([pinned, r]));
     const ofB = calls.filter((c) => c.address === hexOf(ADDRESS_B));
@@ -1427,24 +1426,31 @@ await arm('T19 an unknown or unparsable major is refused as no-loader-for-releas
 
 await arm('T19 isolation: each artifact refused through the other major\'s loader; both work in one process, either order', async () => {
   const { execFileSync } = await import('node:child_process');
-  const artifact = join(process.env.AZTEC_PINNED_RELEASE_FETCHES, sources.pinnedReleaseDirName(FETCHED_PIN), 'artifacts', 'FeeJuice.json');
-  for (const order of ['v6-first', 'v5-first']) {
-    const out = JSON.parse(execFileSync(process.execPath,
-      [join(root, 'verification/_loader_isolation_probe.mjs'), order, artifact], { encoding: 'utf8' }).trim().split('\n').at(-1));
-    A.deepEqual([out.majors, out.absent], [[5, 6], {}], `${order}: loaders ${JSON.stringify(out)}`);
-    A.deepEqual(out.v6, { classId: '0x1fa4d16bbcc242b144b07ee9a424083ee404ed9ce11037b24c465057b6a92c59',
-      verifiedWith: '6.0.0', digest: out.v6.digest }, `${order}: v6 ${JSON.stringify(out.v6)}`);
-    A.deepEqual(out.v5, { classId: FEE_JUICE_CLASS_ID, verifiedWith: '5.0.0-nightly.20260626', digest: out.v5.digest },
-      `${order}: v5 ${JSON.stringify(out.v5)}`);
-    A.deepEqual(out.firstAgain, out[order.slice(0, 2)], `${order}: the first class answered differently after the second loaded`);
-    A.ok(Array.isArray(out.v5ThroughV6.refused), `${order}: a v5 artifact verified through the v6 loader`);
-    A.ok(Array.isArray(out.v6ThroughV5.refused), `${order}: a v6 artifact verified through the v5 loader`);
-    A.equal(out.distinctCrypto, true);
-    A.deepEqual(out.newGlobals.filter((g) => !['__zod_globalConfig', '__zod_globalRegistry'].includes(g)), [],
-      `${order}: a global other than zod's registry appeared: ${out.newGlobals}`);
-    A.equal(out.bbBinaryPath, null, `${order}: BB_BINARY_PATH is set`);
-    console.log(`    ${order}: v6 ${out.v6.classId.slice(0, 12)}… v5 ${out.v5.classId.slice(0, 12)}… `
-      + `v5-via-v6 ${out.v5ThroughV6.refused} v6-via-v5 ${out.v6ThroughV5.refused} globals ${out.newGlobals}`);
+  // The fetched FeeJuice, as `pinnedReleaseFetches` read it out of the verified tarball.
+  const probeDir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'loader-probe-'));
+  const artifact = join(probeDir, 'FeeJuice.json');
+  writeFileSync(artifact, JSON.stringify(fetched.artifacts.FeeJuice));
+  try {
+    for (const order of ['v6-first', 'v5-first']) {
+      const out = JSON.parse(execFileSync(process.execPath,
+        [join(root, 'verification/_loader_isolation_probe.mjs'), order, artifact], { encoding: 'utf8' }).trim().split('\n').at(-1));
+      A.deepEqual([out.majors, out.absent], [[5, 6], {}], `${order}: loaders ${JSON.stringify(out)}`);
+      A.deepEqual(out.v6, { classId: '0x1fa4d16bbcc242b144b07ee9a424083ee404ed9ce11037b24c465057b6a92c59',
+        verifiedWith: '6.0.0', digest: out.v6.digest }, `${order}: v6 ${JSON.stringify(out.v6)}`);
+      A.deepEqual(out.v5, { classId: FEE_JUICE_CLASS_ID, verifiedWith: '5.0.0-nightly.20260626', digest: out.v5.digest },
+        `${order}: v5 ${JSON.stringify(out.v5)}`);
+      A.deepEqual(out.firstAgain, out[order.slice(0, 2)], `${order}: the first class answered differently after the second loaded`);
+      A.ok(Array.isArray(out.v5ThroughV6.refused), `${order}: a v5 artifact verified through the v6 loader`);
+      A.ok(Array.isArray(out.v6ThroughV5.refused), `${order}: a v6 artifact verified through the v5 loader`);
+      A.equal(out.distinctCrypto, true);
+      A.deepEqual(out.newGlobals.filter((g) => !['__zod_globalConfig', '__zod_globalRegistry'].includes(g)), [],
+        `${order}: a global other than zod's registry appeared: ${out.newGlobals}`);
+      A.equal(out.bbBinaryPath, null, `${order}: BB_BINARY_PATH is set`);
+      console.log(`    ${order}: v6 ${out.v6.classId.slice(0, 12)}… v5 ${out.v5.classId.slice(0, 12)}… `
+        + `v5-via-v6 ${out.v5ThroughV6.refused} v6-via-v5 ${out.v6ThroughV5.refused} globals ${out.newGlobals}`);
+    }
+  } finally {
+    rmSync(probeDir, { recursive: true, force: true });
   }
 });
 
@@ -1601,13 +1607,226 @@ await arm('T20 runtimeIdentity names this checkout\'s commit, takes a packager\'
   const here = runtimeIdentity({ env: {} });
   A.deepEqual([here.commit, here.source], [head, 'git']);
   A.equal(typeof here.dirty, 'boolean');
+  // A packager's commit says nothing about the tree's state, so `dirty` is unknown (null), not false.
   A.deepEqual(runtimeIdentity({ env: { AZTEC_AVM_RUNTIME_COMMIT: 'a'.repeat(40) } }),
-    { commit: 'a'.repeat(40), dirty: false, source: 'AZTEC_AVM_RUNTIME_COMMIT' });
+    { commit: 'a'.repeat(40), dirty: null, source: 'AZTEC_AVM_RUNTIME_COMMIT' });
   A.equal(runtimeIdentity({ env: { AZTEC_AVM_RUNTIME_COMMIT: 'abc123' } }).commit, null, 'a short commit was passed on');
   A.equal(runtimeIdentity({ env: {}, root: join(process.env.TMPDIR ?? tmpdir()) }).commit, null, 'a non-checkout named a commit');
   const driver = readFileSync(join(root, 'replay/tools/replay_settled_transaction.mjs'), 'utf8');
   A.match(driver, /runtime: runtimeIdentity\(\),/, 'the report does not carry the runtime identity');
   A.match(driver, /const loaders = await artifactLoaders\(\);/, 'the driver does not resolve with artifactLoaders');
+});
+
+// ---------------------------------------------------------------------------------------------
+// T22 — review LOWs: no debug data on a non-admitted resolution, the fetched tarball verified at
+// load, a symmetric admission check, and the 5.x loader's debug-symbol decoding measured
+// ---------------------------------------------------------------------------------------------
+/** Every debug field, and the debug TEXT, a resolution carries. */
+function debugLeakOf(r, texts) {
+  const fields = debugFieldsOf(r);
+  const json = JSON.stringify(r, (k, v) => (v instanceof Map ? [...v.values()] : v));
+  return { fields, texts: texts.filter((t) => json.includes(t)) };
+}
+
+await arm('T22 a bound but NOT admitted class carries no debug data on its resolution; binding, pin and admitted:false stay', async () => {
+  const { paths, names } = debugTextsOf(genuine(), pinned.artifact.files);
+  const sourceSnippet = [...pinned.artifact.files.values()].map((f) => f.source).find((t) => t.length > 200).slice(40, 120);
+  const pin6 = { ...INSTALLED_PIN(), version: '6.0.1' };
+  const pin5 = { ...FETCHED_PIN, integrity: OTHER_INTEGRITY };
+  for (const [label, r] of [
+    ['6.x release not on the list', await resolve(ADDRESS_B, [providers.packageArtifactProvider([releaseWith(pin6)])])],
+    ['5.x release not on the list', await resolveContractArtifact(CHAIN_FEE_JUICE.address, CHAIN_FEE_JUICE_CLASS,
+      [providers.packageArtifactProvider([{ ...fetched, pin: { ...pin5, lockfile: 'test' } }])], await sources.artifactLoaders())],
+  ]) {
+    A.deepEqual([r.resolved, r.binding, r.bindingRefusal, r.admitted], [true, 'pinned-package', null, false], `${label}: ${r.reason}`);
+    A.ok(r.pin !== null && !sourceDisplay.isAdmittedPin(r.pin), `${label}: precondition (a pin, not admitted)`);
+    const leak = debugLeakOf(r, [...paths, ...names.slice(0, 20), sourceSnippet]);
+    A.deepEqual(leak.fields, [], `${label}: the resolution still carries debug fields`);
+    A.deepEqual(leak.texts, [], `${label}: debug text is readable from the resolution`);
+    // What was proved stays.
+    A.ok(r.artifact.bytecode.length > 0 && r.artifact.artifactHash.length > 0 && r.artifact.debugDigest.length > 0,
+      `${label}: the proved facts were removed too`);
+    A.equal(resolution.isSourceLevel(r), false, `${label}: a non-admitted class is source level`);
+    A.deepEqual(resolution.sourceLevelResolutions([r]), [], `${label}: sourceLevelResolutions keeps it`);
+  }
+  // Control: an admitted class keeps its debug data.
+  A.ok('debugInfo' in pinned.artifact && 'files' in pinned.artifact && resolution.isSourceLevel(pinned));
+});
+
+await arm('T22 the fetched release is read out of the registry tarball after its sha512 is recomputed at load', async () => {
+  const store = join(process.env.AZTEC_PINNED_RELEASE_FETCHES, sources.pinnedReleaseDirName(FETCHED_PIN));
+  const { createHash } = await import('node:crypto');
+  const tgz = readFileSync(join(store, 'release.tgz'));
+  A.equal(`sha512-${createHash('sha512').update(tgz).digest('base64')}`, FETCHED_PIN.integrity,
+    'precondition: the store\'s tarball is not the reviewed release');
+  A.deepEqual(readdirSync(store).sort(), ['pin.json', 'release.tgz'], 'the store carries something besides the tarball and pin');
+});
+
+await arm('T22 a tarball with one artifact byte changed (still a valid .tgz) is refused at load', async () => {
+  const { gunzipSync, gzipSync } = await import('node:zlib');
+  const store = join(process.env.AZTEC_PINNED_RELEASE_FETCHES, sources.pinnedReleaseDirName(FETCHED_PIN));
+  const tar = gunzipSync(readFileSync(join(store, 'release.tgz')));
+  const at = tar.indexOf(Buffer.from('"FeeJuice"'));
+  A.ok(at > 0, 'precondition: the tarball carries FeeJuice');
+  const changed = Buffer.from(tar);
+  changed[at + 8] = 'f'.charCodeAt(0); // "FeeJuice" -> "FeeJuife": same length, one byte
+  // The control is T14's: the store's own tarball, copied byte for byte, is accepted. (Re-gzipping
+  // would change the .tgz bytes, so a re-gzipped UNCHANGED tar is refused too; that is the point of
+  // hashing what the registry published.)
+  const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'pinned-tgz-'));
+  const dir = join(scratch, sources.pinnedReleaseDirName(FETCHED_PIN));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'pin.json'), readFileSync(join(store, 'pin.json')));
+  try {
+    writeFileSync(join(dir, 'release.tgz'), gzipSync(changed));
+    A.throws(() => sources.pinnedReleaseFetches({ root: scratch }), /hashes to sha512-\S+, not the reviewed/,
+      'a tarball with a changed artifact byte was offered');
+    // And the tar reader itself refuses nothing valid: the changed tar parses, so the refusal is
+    // the hash's, not a parse error's.
+    A.ok(sources.npmTarballMembers(gzipSync(changed)).has('artifacts/FeeJuice.json'));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+// The order: the tarball is HASHED before anything parses it. A release.tgz that is not a gzip at
+// all, or a gzip of something that is not a tar, must be refused by the HASH, not by the reader.
+await arm('T22 a release.tgz that is not a gzip, or not a tar, is refused by its hash before it is parsed', async () => {
+  const { gzipSync } = await import('node:zlib');
+  const store = join(process.env.AZTEC_PINNED_RELEASE_FETCHES, sources.pinnedReleaseDirName(FETCHED_PIN));
+  const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'pinned-order-'));
+  try {
+    const dir = join(scratch, sources.pinnedReleaseDirName(FETCHED_PIN));
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'pin.json'), readFileSync(join(store, 'pin.json')));
+    for (const [what, bytes] of [['not a gzip', Buffer.from('this is not a gzip stream')],
+      ['a gzip of something that is not a tar', gzipSync(Buffer.from('x'.repeat(700)))]]) {
+      writeFileSync(join(dir, 'release.tgz'), bytes);
+      let message = null;
+      try { sources.pinnedReleaseFetches({ root: scratch }); } catch (err) { message = String(err?.message); }
+      A.match(message ?? 'accepted', /hashes to sha512-\S+, not the reviewed/, `${what}: refused for another reason: ${message}`);
+      A.doesNotMatch(message ?? '', /not a readable npm tarball/, `${what}: it was parsed before it was hashed`);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+// A minimal ustar writer for the reader's arms (POSIX pax ustar header layout, with its checksum).
+function tarEntry(name, type, data = Buffer.alloc(0), { size } = {}) {
+  const h = Buffer.alloc(512);
+  h.write(name, 0, 100, 'utf8');
+  h.write('0000644\0', 100); h.write('0000000\0', 108); h.write('0000000\0', 116);
+  h.write(`${(size ?? data.length).toString(8).padStart(11, '0')}\0`, 124);
+  h.write('00000000000\0', 136);
+  h.write(type, 156, 1, 'latin1');
+  h.write('ustar\0', 257); h.write('00', 263);
+  h.fill(32, 148, 156);
+  let sum = 0;
+  for (const b of h) sum += b;
+  h.write(`${sum.toString(8).padStart(6, '0')}\0 `, 148);
+  return Buffer.concat([h, data, Buffer.alloc((512 - (data.length % 512)) % 512)]);
+}
+const tgzOf = async (...entries) => (await import('node:zlib')).gzipSync(Buffer.concat([...entries, Buffer.alloc(1024)]));
+
+await arm('T22 the tar reader reads the real tarball and a well-formed archive (control)', async () => {
+  const store = join(process.env.AZTEC_PINNED_RELEASE_FETCHES, sources.pinnedReleaseDirName(FETCHED_PIN));
+  const real = sources.npmTarballMembers(readFileSync(join(store, 'release.tgz')));
+  A.ok(real.has('package.json') && real.has('artifacts/FeeJuice.json'), 'the real tarball does not read');
+  const pax = Buffer.from('30 path=package/long/name.json\n');
+  const m = sources.npmTarballMembers(await tgzOf(
+    tarEntry('package/', '5'), tarEntry('PaxHeader', 'x', pax), tarEntry('package/short', '0', Buffer.from('{"a":1}')),
+    tarEntry('package/b.json', '\0', Buffer.from('b')), tarEntry('GlobalHead', 'g', Buffer.from('9 c=d\n'))));
+  A.deepEqual([...m.keys()], ['long/name.json', 'b.json']);
+  A.equal(m.get('long/name.json').toString(), '{"a":1}');
+});
+
+for (const [what, entries, reason] of [
+  ['a symbolic link', [tarEntry('package/evil', '2')], /is a symbolic link/],
+  ['a hard link', [tarEntry('package/evil', '1')], /is a hard link/],
+  ['a character device', [tarEntry('package/evil', '3')], /is a character device/],
+  ['a block device', [tarEntry('package/evil', '4')], /is a block device/],
+  ['a FIFO', [tarEntry('package/evil', '6')], /is a FIFO/],
+  // The GNU long name would rename the NEXT member; it is refused before that member is read.
+  ['a GNU long-name entry', [tarEntry('././@LongLink', 'L', Buffer.from('package/artifacts/FeeJuice.json\0')),
+    tarEntry('package/other.json', '0', Buffer.from('{}'))], /is a GNU long-name entry/],
+  ['a GNU long-link entry', [tarEntry('././@LongLink', 'K', Buffer.from('x\0'))], /is a GNU long-link entry/],
+  ['an unknown entry type', [tarEntry('package/evil', 'Z')], /is an unknown entry type "Z"/],
+  ['a member over the size limit', [tarEntry('package/big', '0',
+    Buffer.alloc(sources.TARBALL_MAX_MEMBER_BYTES + 1))], /is \d+ bytes, over/],
+  ['a corrupted header', [(() => { const e = tarEntry('package/a', '0', Buffer.from('a')); e[10] ^= 1; return e; })()], /bad checksum/],
+]) {
+  await arm(`T22 the tar reader refuses ${what}`, async () => {
+    let message = null;
+    try { sources.npmTarballMembers(await tgzOf(...entries)); } catch (err) { message = String(err?.message); }
+    A.match(message ?? 'accepted', reason, `${what}: ${message ?? 'accepted'}`);
+  });
+}
+
+await arm('T22 the tar reader refuses a gzip bomb (output over its limit)', async () => {
+  const { gzipSync } = await import('node:zlib');
+  const bomb = gzipSync(Buffer.alloc(sources.TARBALL_MAX_TAR_BYTES + 1024 * 1024));
+  A.ok(bomb.length < 1024 * 1024, 'precondition: the bomb is small');
+  A.throws(() => sources.npmTarballMembers(bomb), /gzip output exceeds/);
+});
+
+await arm('T22 a hand-built resolution that claims admission for a pin not on the list gets no bundle', async () => {
+  const forged = { ...pinned, pin: { ...pinned.pin, integrity: OTHER_INTEGRITY }, admitted: true };
+  A.equal(resolution.isSourceLevel(forged), true, 'precondition: the forged resolution reads as source level');
+  A.deepEqual(resolution.sourceBundlesFor([forged]), [], 'a forged admission got a bundle');
+  A.equal(resolution.sourceBundlesFor([pinned]).length, 1, 'the genuine admitted class lost its bundle (control)');
+});
+
+await arm('T22 admission records must agree in BOTH directions before anything is written', async () => {
+  const pcs = mappedPcsOf(pinned.artifact.debugInfo).slice(0, 4);
+  const run = (sourcesList, bindings) => {
+    const declared = [];
+    const writer = { declareRung: (a, rr) => declared.push(rr), call() {}, returnFrame() {}, push() {},
+      logEvent() {}, internPath: () => 0, close() { throw new Error('closed'); } };
+    const steps = pcs.map((pc) => ({ contextId: 0, pc, opcode: 1, gasUsed: { l2Gas: 1, daGas: 0 },
+      contractAddress: new Uint8Array(Buffer.from(ADDRESS_A.slice(2).padStart(64, '0'), 'hex')) }));
+    let err = null;
+    try {
+      recording.buildSettledRecording(writer, { txHash: `0x${'4'.repeat(64)}`, contracts: [{ address: ADDRESS_A }] },
+        { instructionsExecuted: steps.length }, steps, sourcesList, bindings);
+    } catch (e) { err = e; }
+    return { err, declared };
+  };
+  const [admittedBinding] = resolution.classBindingsFor([pinned]);
+  // Direction 1: recorded as admitted, no source handed in.
+  const d1 = run([], [admittedBinding]);
+  A.equal(d1.err?.name, 'AdmissionRecordsDisagree', `admitted without a source: ${d1.err?.name}`);
+  A.deepEqual(d1.declared, []);
+  // Direction 2: a source handed in for a class recorded as NOT admitted.
+  const d2 = run([handBuiltSource({ binding: 'pinned-package', bindingRefusal: null })], [{ ...admittedBinding, admitted: false }]);
+  A.equal(d2.err?.name, 'AdmissionRecordsDisagree', `a source for a class recorded as not admitted: ${d2.err?.name}`);
+  A.deepEqual(d2.declared, []);
+  // Control: the two records agree, so the agreement checks pass and the first rung is declared
+  // (this minimal transaction then stops later, for reasons that are not this arm's).
+  const ok = run([handBuiltSource({ binding: 'pinned-package', bindingRefusal: null })], [admittedBinding]);
+  A.notEqual(ok.err?.name, 'AdmissionRecordsDisagree', 'agreeing records were refused');
+  A.ok(ok.declared.length > 0, `no rung was declared for agreeing records (${ok.err?.name}: ${ok.err?.message})`);
+});
+
+// The 5.x loader DECODES the 5.3.0-nightly FeeJuice's debug symbols correctly. The reference is an
+// independent decode of the artifact's own `public_dispatch.debug_symbols` by the format's
+// definition (base64 of a raw-DEFLATE stream of the JSON `{ debug_infos: [...] }`, RFC 1951), with
+// Node's zlib rather than the stdlib's pako, and its digest is PINNED here, so a different fixture
+// or a different decode both go red.
+const FEE_JUICE_53_DEBUG_INFO_SHA256 = '02a0ef916f8aca326fd3870c90e5e8c4a6427788b452a3d7d834e6fcd56565b9';
+const canonicalDigest = async (v) => (await import('node:crypto')).createHash('sha256')
+  .update(agreement.canonicalJson(v)).digest('hex');
+await arm('T22 the 5.x loader\'s decode of the 5.3.0-nightly FeeJuice debug symbols equals an independent, pinned decode', async () => {
+  const dispatch = fetched.artifacts.FeeJuice.functions.find((f) => f.name === 'public_dispatch');
+  const independent = JSON.parse(inflateRawSync(Buffer.from(dispatch.debug_symbols, 'base64')).toString('utf8')).debug_infos[0];
+  const independentDigest = await canonicalDigest(independent);
+  console.log(`    independent decode digest ${independentDigest}`);
+  A.equal(independentDigest, FEE_JUICE_53_DEBUG_INFO_SHA256, 'the fixture\'s debug symbols are not the pinned ones');
+  const viaLoader = await resolveContractArtifact(CHAIN_FEE_JUICE.address, CHAIN_FEE_JUICE_CLASS,
+    [providers.packageArtifactProvider(fetchedReleases())], await sources.artifactLoaders());
+  A.deepEqual(viaLoader.verifiedWith, V5_STDLIB, 'precondition: not verified by the 5.x loader');
+  A.equal(await canonicalDigest(viaLoader.artifact.debugInfo), FEE_JUICE_53_DEBUG_INFO_SHA256,
+    'the 5.x loader decodes the debug symbols differently from the format');
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1617,12 +1836,13 @@ await arm('T20 runtimeIdentity names this checkout\'s commit, takes a packager\'
 // source) and replay/src/source_display_releases.ts (the reviewed copy the recorder reads). The
 // copy records the sha256 of the exact source bytes it was taken from. This file EMBEDS, in a
 // file of its own, the canonical form of that source's {format, releases} and the same sha256.
-// So, offline, the copy is checked against the embedded form: an edit to the copy, to the embedded
-// form or to either digest alone goes red, and only an edit to both, which a reviewer sees as a
-// change to the list, goes through. When the source file is reachable (BLOCKTRACER_SOURCE_DISPLAY
-// names it) its bytes are hashed and its releases compared too, so a change on the blocktracer
-// side goes red here until the copy is reviewed and re-recorded. A path that is named and cannot be
-// read fails; it never falls back to the offline leg.
+// So the copy is checked against that PINNED digest and embedded form: an edit to the copy, to the
+// embedded form or to either digest alone goes red, and only an edit to both, which a reviewer sees
+// as a change to the list, goes through. This is NOT a comparison with blocktracer's current file:
+// CI does not set BLOCKTRACER_SOURCE_DISPLAY. Blocktracer's current list is the authority, and
+// blocktracer applies it to what it serves (its served-tree drop check). Only when the variable
+// names the file (a developer's run) are its bytes hashed and its releases compared too; a path
+// that is named and cannot be read fails, and never falls back to the pinned leg.
 const EMBEDDED_SOURCE_DISPLAY = Object.freeze({
   fileSha256: 'cd6b9c41946a8a111af91f7c01e632acc20de7badc5be68371ba0e4b8ca0600e',
   canonical: '{"format":"blocktracer/source-display@2","releases":['

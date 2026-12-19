@@ -344,10 +344,27 @@ export interface BytecodeLevelResolution extends ResolvedFields {
   readonly pin: null;
 }
 
+/**
+ * A class whose debug information is BOUND (`pinned-package`, no refusal) but NOT ADMITTED by the
+ * source-display list. Like an unbound one it carries no debug information at all: the resolver
+ * removes it ({@link resolveContractArtifact}), so no consumer can read the debug symbols, the
+ * source texts or the function locations of a class that may not be shown. Its binding and pin are
+ * kept, because they are the facts a consumer needs to say why it is not shown.
+ */
+export interface UnadmittedResolution extends ResolvedFields {
+  readonly artifact: BytecodeLevelArtifact;
+  readonly agreeing: readonly BytecodeLevelArtifact[];
+  readonly binding: Exclude<ArtifactBinding, 'unbound'>;
+  readonly bindingRefusal: null;
+  readonly pin: ArtifactPin | null;
+  readonly admitted: false;
+}
+
 /** A contract's artifact, resolved and proved, or not resolved and saying why. */
 export type ArtifactResolution =
   | SourceLevelResolution
   | BytecodeLevelResolution
+  | UnadmittedResolution
   | {
       readonly resolved: false;
       readonly admitted?: false;
@@ -702,7 +719,16 @@ export async function resolveContractArtifact(
   // container's `admitted=yes|no`) and every filter that withholds debug information reads this
   // one value through `admittedOf`, so none of them can come to a different answer.
   const r = await resolveUnrecorded(address, contractClass, providers, crypto, options);
-  return { ...r, admitted: admissionOf(r) } as ArtifactResolution;
+  const admitted = admissionOf(r);
+  // A BOUND class that is NOT ADMITTED loses its debug information here, exactly as an unbound one
+  // does in `resolveUnrecorded`: what leaves the resolver for it is its bytecode-level proof, its
+  // binding, its pin and `admitted: false`, and nothing a consumer could display.
+  if (!admitted && r.resolved && isBound(r)) {
+    return { ...r, artifact: withoutDebugInformation(r.artifact as VerifiedArtifact),
+      agreeing: (r.agreeing as readonly VerifiedArtifact[]).map(withoutDebugInformation),
+      admitted: false } as UnadmittedResolution;
+  }
+  return { ...r, admitted } as ArtifactResolution;
 }
 
 async function resolveUnrecorded(
@@ -850,8 +876,21 @@ async function resolveUnrecorded(
 // What a recording may use
 // ---------------------------------------------------------------------------------------------
 
-/** Whether this resolution's debug information may be recorded as source positions and published. */
+/**
+ * Whether this resolution's debug information may be recorded as source positions and published:
+ * bound ({@link isBound}) AND admitted, as the resolver recorded (`admitted`). Only such a resolution
+ * still carries its debug information.
+ */
 export function isSourceLevel(resolution: ArtifactResolution): resolution is SourceLevelResolution {
+  return isBound(resolution) && resolution.admitted === true;
+}
+
+/**
+ * Whether a resolution's debug information is BOUND: resolved, a source-level binding and no
+ * refusal. Bound is necessary and not sufficient for display; {@link isSourceLevel} also requires
+ * the admission the resolver recorded.
+ */
+export function isBound(resolution: ArtifactResolution): boolean {
   return resolution.resolved && SOURCE_LEVEL_BINDINGS.includes(resolution.binding)
     && resolution.bindingRefusal === null;
 }
@@ -886,7 +925,7 @@ export function sourceLevelResolutions(
  * half of that intersection.
  */
 export function admissionOf(resolution: ArtifactResolution): boolean {
-  return isSourceLevel(resolution) && isAdmittedForDisplay(resolution);
+  return resolution.resolved && isBound(resolution) && isAdmittedForDisplay(resolution);
 }
 
 /**
@@ -933,7 +972,9 @@ export interface SourceBundle {
  * rewritten, because they are the exact strings the container interned.
  */
 export function sourceBundlesFor(resolutions: readonly ArtifactResolution[]): SourceBundle[] {
-  return sourceLevelResolutions(resolutions).filter(admittedOf).map(r => ({
+  // The recorded admission AND the admission itself, recomputed: a resolution built by hand that
+  // claims `admitted: true` for a pin not on the list gets no bundle.
+  return sourceLevelResolutions(resolutions).filter(r => admittedOf(r) && admissionOf(r)).map(r => ({
     address: r.address,
     codeHash: r.contractClassId,
     admitted: true as const,

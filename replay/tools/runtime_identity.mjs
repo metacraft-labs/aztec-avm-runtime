@@ -7,7 +7,8 @@
 //   1. `AZTEC_AVM_RUNTIME_COMMIT`, a full 40-hex commit set by whoever packaged this tree. A Nix
 //      package of the runtime is a store path with no `.git`, so the packager, which knows the
 //      flake input's `rev`, is the only one that can say it. A value that is not a full commit is
-//      refused (`commit: null`) rather than passed on.
+//      refused (`commit: null`) rather than passed on. `dirty` is then `null`, UNKNOWN: a stated
+//      commit says nothing about whether the tree it names was edited, and nothing here measures it.
 //   2. `git rev-parse HEAD` in this checkout (only when git's top level IS this runtime's root), with `dirty: true` when `git status --porcelain`
 //      reports any change: a dirty tree is that commit PLUS edits, and says so.
 //   3. Neither: `commit: null`, `source: 'unknown'`. Never a guess.
@@ -25,7 +26,7 @@ export function runtimeIdentity({ env = process.env, root = ROOT } = {}) {
   const stated = env.AZTEC_AVM_RUNTIME_COMMIT;
   if (stated !== undefined && stated !== '') {
     return FULL_COMMIT.test(stated)
-      ? { commit: stated, dirty: false, source: 'AZTEC_AVM_RUNTIME_COMMIT' }
+      ? { commit: stated, dirty: null, source: 'AZTEC_AVM_RUNTIME_COMMIT' }
       : { commit: null, dirty: null, source: 'AZTEC_AVM_RUNTIME_COMMIT (refused: not a full commit)' };
   }
   try {

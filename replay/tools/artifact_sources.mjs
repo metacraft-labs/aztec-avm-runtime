@@ -24,6 +24,8 @@
 // whether the answer is right.
 
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { gunzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -439,6 +441,83 @@ export async function artifactLoaders({ v5InstallRoot = V5_LOADER_INSTALL } = {}
 export const PINNED_RELEASE_FETCHES_MANIFEST = join(HERE, '..', 'pinned-release-fetches.json');
 const PINNED_RELEASE_FETCHES_FORMAT = 'aztec-avm-runtime/pinned-release-fetches@1';
 
+/** The most `npmTarballMembers` inflates: the pinned release is a 2.5 MB tar. */
+export const TARBALL_MAX_TAR_BYTES = 64 * 1024 * 1024;
+/** The largest member `npmTarballMembers` accepts: the pinned release's largest is 1.1 MB. */
+export const TARBALL_MAX_MEMBER_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The regular-file members of an npm package tarball (`.tgz`: gzip of a POSIX ustar archive whose
+ * paths start `package/`), as `path without "package/" -> bytes`. Read in memory; nothing is
+ * written or executed.
+ *
+ * STRICT AND BOUNDED, because it reads a file before anything else has vouched for its parse (the
+ * caller hashes the tarball first, and this is the second line):
+ *   * gunzip output is capped at {@link TARBALL_MAX_TAR_BYTES} and each member at
+ *     {@link TARBALL_MAX_MEMBER_BYTES}; beyond either is refused;
+ *   * every header's checksum is verified (ustar: the byte sum with the checksum field as spaces);
+ *   * entry types accepted: `0` / NUL (regular file), `7` (contiguous file, read as regular), `5`
+ *     (directory, ignored), `x` (pax extended header: only its `path` record is used, for the next
+ *     member) and `g` (pax global header, ignored). EVERY OTHER TYPE IS REFUSED by name: `1` hard
+ *     link, `2` symlink, `3`/`4` devices, `6` FIFO, GNU `L`/`K` long names, and anything unknown;
+ *   * a member outside `package/`, a `..` segment, a duplicate path or a truncated archive is refused.
+ * https://pubs.opengroup.org/onlinepubs/9699919799/utilities/pax.html#tag_20_92_13
+ */
+export function npmTarballMembers(tgz) {
+  let tar;
+  try {
+    tar = gunzipSync(tgz, { maxOutputLength: TARBALL_MAX_TAR_BYTES });
+  } catch (err) {
+    if (err?.code === 'ERR_BUFFER_TOO_LARGE' || err instanceof RangeError) {
+      throw new Error(`the gzip output exceeds ${TARBALL_MAX_TAR_BYTES} bytes`);
+    }
+    throw new Error(`not a gzip stream: ${err?.message ?? err}`);
+  }
+  const out = new Map();
+  const field = (b, off, len) => b.subarray(off, off + len).toString('utf8').replace(/\0.*$/s, '');
+  const octal = (b, off, len) => {
+    const t = field(b, off, len).trim();
+    return /^[0-7]+$/.test(t) ? Number.parseInt(t, 8) : NaN;
+  };
+  let paxPath = null;
+  for (let at = 0; ;) {
+    if (at + 512 > tar.length) throw new Error(`the archive ends without its end-of-archive block, at ${at}`);
+    const h = tar.subarray(at, at + 512);
+    if (h.every((x) => x === 0)) break; // the end-of-archive blocks
+    let sum = 0;
+    for (let i = 0; i < 512; i += 1) sum += i >= 148 && i < 156 ? 32 : h[i];
+    if (octal(h, 148, 8) !== sum) throw new Error(`the header at ${at} has a bad checksum`);
+    const size = octal(h, 124, 12);
+    const type = h[156] === 0 ? '0' : String.fromCharCode(h[156]);
+    const body = at + 512;
+    if (!Number.isFinite(size)) throw new Error(`the header at ${at} has an unreadable size`);
+    if (size > TARBALL_MAX_MEMBER_BYTES) throw new Error(`the member at ${at} is ${size} bytes, over ${TARBALL_MAX_MEMBER_BYTES}`);
+    if (body + size > tar.length) throw new Error(`truncated member at ${at}`);
+    const data = tar.subarray(body, body + size);
+    at = body + Math.ceil(size / 512) * 512;
+    if (type === 'x') {
+      const rec = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString('utf8'));
+      paxPath = rec === null ? null : rec[1];
+      continue;
+    }
+    if (type === 'g') continue;
+    const prefix = field(h, 345, 155);
+    const name = paxPath ?? (prefix === '' ? field(h, 0, 100) : `${prefix}/${field(h, 0, 100)}`);
+    paxPath = null;
+    if (type === '5') continue; // a directory
+    if (type !== '0' && type !== '7') {
+      const what = { 1: 'a hard link', 2: 'a symbolic link', 3: 'a character device', 4: 'a block device',
+        6: 'a FIFO', L: 'a GNU long-name entry', K: 'a GNU long-link entry' }[type] ?? `an unknown entry type ${JSON.stringify(type)}`;
+      throw new Error(`member ${name} is ${what}, which an npm package tarball must not carry`);
+    }
+    if (!name.startsWith('package/') || name.split('/').includes('..')) throw new Error(`member ${name} is outside package/`);
+    const rel = name.slice('package/'.length);
+    if (out.has(rel)) throw new Error(`member ${rel} appears twice`);
+    out.set(rel, Buffer.from(data));
+  }
+  return out;
+}
+
 /** The directory nix/pinned-release-fetches.nix gives one release: `<name, "/" as "+">@<version>`. */
 export const pinnedReleaseDirName = (r) => `${r.name.replaceAll('/', '+')}@${r.version}`;
 
@@ -447,16 +526,17 @@ export const pinnedReleaseDirName = (r) => `${r.name.replaceAll('/', '+')}@${r.v
  * `AZTEC_PINNED_RELEASE_FETCHES` (built by nix/pinned-release-fetches.nix), each carrying the pin
  * `{name, version, integrity}` of its reviewed entry. Returns `[]` when no tree is named.
  *
- * WHY THE PIN IS TRUSTED. The tree is the output of a fixed-output fetch whose hash is the entry's
- * sha512 integrity, so its tarball is the registry's published bytes for that release; that is the
- * same evidence `lockfilePinOf` accepts for an npm install. What this function checks is that the
- * tree it was handed is the one built from THIS list: every entry has its directory, the
- * directory's `pin.json` repeats the entry exactly (name, version, resolved URL, integrity), and
- * its `package.json` names that package and version. Any mismatch THROWS rather than dropping the
- * release: a tree from another list is a stale or wrong shell, and the remedy is to re-enter it.
+ * WHY THE PIN IS TRUSTED: IT IS RECOMPUTED HERE, AT LOAD. Each release directory holds the registry
+ * tarball as fetched (`release.tgz`) and `pin.json`. This function reads the tarball, computes its
+ * sha512 and compares it with the REVIEWED entry's integrity (the registry's own `dist.integrity`)
+ * before reading anything out of it; the artifacts are then taken from the tarball's own members,
+ * in memory ({@link npmTarballMembers}), never from files beside it. So a directory named by
+ * AZTEC_PINNED_RELEASE_FETCHES that is not the reviewed release is refused whatever it contains,
+ * and Nix's fixed-output check at fetch time is not the only check.
  *
- * Like `lockfilePinOf`, it does not re-hash the unpacked files: a tarball's integrity covers the
- * tarball, and the Nix store is read-only.
+ * It also checks that the directory was built from THIS list: `pin.json` repeats the entry exactly
+ * (name, version, resolved URL, integrity), and the tarball's `package.json` names that package and
+ * version. Any mismatch THROWS rather than dropping the release.
  *
  * A 5.x release is verified with the 5.x loader (`artifactLoaders`): this runtime's own 6.x stdlib
  * cannot load it.
@@ -491,13 +571,34 @@ export function pinnedReleaseFetches({
         fail(`${dir}/pin.json records ${k}=${JSON.stringify(recorded[k])}, the list ${JSON.stringify(entry[k])}`);
       }
     }
-    const release = readPackageArtifacts(dir, entry.name,
-      { pin: { name: entry.name, version: entry.version, integrity: entry.integrity } });
-    const installed = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
-    if (installed.name !== entry.name || release.version !== entry.version) {
-      fail(`${dir}/package.json is ${installed.name}@${release.version}, not ${entry.name}@${entry.version}`);
+    let tgz;
+    try {
+      tgz = readFileSync(join(dir, 'release.tgz'));
+    } catch (err) {
+      fail(`no readable release.tgz for ${entry.name}@${entry.version} (${err?.message ?? err})`);
     }
-    return release;
+    const actual = `sha512-${createHash('sha512').update(tgz).digest('base64')}`;
+    if (actual !== entry.integrity) {
+      fail(`${dir}/release.tgz hashes to ${actual}, not the reviewed ${entry.integrity}`);
+    }
+    let members;
+    try {
+      members = npmTarballMembers(tgz);
+    } catch (err) {
+      fail(`${dir}/release.tgz is not a readable npm tarball (${err?.message ?? err})`);
+    }
+    const manifestJson = JSON.parse(members.get('package.json')?.toString('utf8') ?? 'null');
+    if (manifestJson?.name !== entry.name || manifestJson?.version !== entry.version) {
+      fail(`the tarball's package.json is ${manifestJson?.name}@${manifestJson?.version}, not ${entry.name}@${entry.version}`);
+    }
+    const artifacts = {};
+    for (const [path, bytes] of [...members].sort(([a], [b]) => a.localeCompare(b))) {
+      const m = /^artifacts\/([^/]+)\.json$/.exec(path);
+      if (m !== null) artifacts[m[1]] = JSON.parse(bytes.toString('utf8'));
+    }
+    if (Object.keys(artifacts).length === 0) fail(`the tarball carries no artifacts/*.json`);
+    return { packageName: entry.name, version: entry.version, artifacts,
+      pin: { name: entry.name, version: entry.version, integrity: entry.integrity } };
   });
 }
 

@@ -266,6 +266,7 @@ export {
   classBindingsFor,
   debugDigestOf,
   isArtifactPin,
+  isBound,
   isSourceLevel,
   keyShapeOf,
   resolveContractArtifact,
