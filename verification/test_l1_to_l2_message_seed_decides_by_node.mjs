@@ -28,6 +28,9 @@
 //      an older module that did not -> nothing; a hinted read with no record -> ReadUnanswerable;
 //      a record the seed does not hold, or answered false -> ReadUnanswerable; all good -> provenance.
 //   8. the seed is applied in ascending index order whatever order it was confirmed in.
+//   9-12. through replaySettledTransaction with a fake module: confirmed -> seeded, revertCode 0;
+//      no witness source -> ReadUnanswerable; unconfirmed hash -> NotConfirmed; a module without
+//      the overlay -> ReadUnanswerable.
 //
 // MUTATIONS each of these arms is meant to kill: dropping the index comparison (arm 3), treating a
 // missing witness as "absent" (arms 2 and 4), skipping the zero check (arm 5), accepting an
@@ -167,6 +170,89 @@ await arm('8. the seed is applied in ascending index order', async () => {
   const order = [];
   applyL1ToL2Seed({ seedL1ToL2Message: (i) => order.push(i) }, seed);
   assert.deepEqual(order, [2n, 5n, 9n]);
+});
+
+// ---- Through the real hydration loop -------------------------------------------------------------
+// A fake MODULE plays the overlay back: its tree holds what `seedL1ToL2Message` put there, the check
+// answers from it, and the claim reverts unless the message exists. The loop, the confirmation, the
+// seeding path and the converged check are the real code.
+const { replaySettledTransaction } = await mod('replay/src/replay_execution.ts');
+const zero32 = () => new Uint8Array(32);
+const root0 = { root: { toString: () => '0x01' } };
+const settled = {
+  txHash: TX.txHash, l2BlockNumber: TX.l2BlockNumber, txIndexInBlock: 0, revertCode: 0,
+  txEffect: { data: { nullifiers: [], publicDataWrites: [], transactionFee: 0n } },
+  contracts: [],
+  blockData: { header: { state: {
+    partial: { noteHashTree: root0, nullifierTree: root0, publicDataTree: root0 },
+    l1ToL2MessageTree: root0,
+  } } },
+};
+const stateSource = {
+  getPublicDataWitness: async () => undefined,
+  getNullifierMembershipWitness: async () => undefined,
+};
+const claimHost = (withOverlay = true) => {
+  const seeded = [];
+  return {
+    seeded,
+    freshInstance: async () => {
+      const tree = new Map();
+      let reads = [];
+      const instance = {
+        registerContractClass() {}, registerContractInstance() {},
+        insertNullifier() {}, insertPublicDataLeaf() {},
+        treeRoots: () => ({}),
+        executedSteps: () => null,
+        simulate: () => {
+          const exists = tree.get(INDEX) === HASH;
+          reads = [{ leafIndex: Number(INDEX), msgHash: Uint8Array.from(Buffer.from(HASH.slice(2), 'hex')), exists }];
+          return {
+            revertCode: exists ? 0 : 1,
+            result: {
+              hints: { getPreviousValueIndexHints: [], getLeafValueHints: [{
+                hintKey: { root: zero32(), nextAvailableLeafIndex: 0 }, treeId: 3, index: Number(INDEX), value: zero32(),
+              }] },
+              publicTxEffect: { transactionFee: 0n, publicDataWrites: [], nullifiers: [] },
+              stats: { total_instructions_executed: 100 },
+            },
+          };
+        },
+      };
+      if (withOverlay) {
+        instance.l1ToL2MessageReads = () => reads;
+        instance.seedL1ToL2Message = (i, h) => { seeded.push(i); tree.set(i, h.toString().toLowerCase()); };
+      }
+      return instance;
+    },
+  };
+};
+const encode = () => new Uint8Array();
+
+await arm('9. loop: a confirmed message is seeded and the claim replays as the chain ran it', async () => {
+  const host = claimHost();
+  const outcome = await replaySettledTransaction(host, stateSource, settled, encode,
+    { l1ToL2MessageSource: nodeAnswering({ [HASH]: INDEX }) });
+  assert.equal(outcome.revertCode, 0, 'the claim still reverted: the seed did not reach the module');
+  assert.equal(outcome.seed.l1ToL2Messages.size, 1);
+  assert.ok(host.seeded.includes(INDEX));
+});
+
+await arm('10. loop control: without a witness source the same claim is refused, not reported', async () => {
+  const e = await refusal(replaySettledTransaction(claimHost(), stateSource, settled, encode));
+  assert.equal(e?.name, 'L1ToL2MessageReadUnanswerable', `got ${e?.name}: ${e?.message}`);
+});
+
+await arm('11. loop: a hash the node does not confirm is refused as not confirmed', async () => {
+  const e = await refusal(replaySettledTransaction(claimHost(), stateSource, settled, encode,
+    { l1ToL2MessageSource: nodeAnswering({ [FLIPPED]: INDEX }) }));
+  assert.equal(e?.name, 'L1ToL2MessageNotConfirmed', `got ${e?.name}: ${e?.message}`);
+});
+
+await arm('12. loop: a module without the overlay is refused as before', async () => {
+  const e = await refusal(replaySettledTransaction(claimHost(false), stateSource, settled, encode,
+    { l1ToL2MessageSource: nodeAnswering({ [HASH]: INDEX }) }));
+  assert.equal(e?.name, 'L1ToL2MessageReadUnanswerable', `got ${e?.name}: ${e?.message}`);
 });
 
 console.log(failed === 0 ? 'test_l1_to_l2_message_seed_decides_by_node: all arms pass'

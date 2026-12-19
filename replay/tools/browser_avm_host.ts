@@ -47,6 +47,7 @@ import { compileAvmFromUrl, instantiateAvm } from '../../browser/src/loader.ts';
 import { createAvmPoseidon2, installPoseidon2 } from '../../browser/src/poseidon.ts';
 import { stepsFromOutcome, type ExecutionStep } from '../../node-host/src/steps.ts';
 import type { ReplayAvmHost, ReplayAvmInstance } from '../src/replay_execution.ts';
+import { l1ToL2HostMethods } from './l1_to_l2_host_methods.ts';
 
 const TREE_ROOTS_EXPORT = 'avm_merkle_db_get_tree_roots';
 
@@ -134,6 +135,7 @@ export async function createBrowserAvmHost(
         executedSteps() {
           return lastSteps;
         },
+        ...l1ToL2HostMethods(reactor, merkleDb),
       };
     },
   };

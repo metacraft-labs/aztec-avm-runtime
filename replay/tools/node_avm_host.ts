@@ -23,11 +23,7 @@ import { serializeWithMessagePack } from '@aztec-labs/stdlib/avm';
 import { compileAvm, instantiateAvm } from '../../node-host/src/loader.ts';
 import { stepsFromOutcome, type ExecutionStep } from '../../node-host/src/steps.ts';
 import type { ReplayAvmHost, ReplayAvmInstance } from '../src/replay_execution.ts';
-import type { L1ToL2MessageCapableInstance } from '../src/l1_to_l2_message_seed.ts';
-
-/** The L1-to-L2 overlay's two exports. A module without them is an older module, not a broken one. */
-const L1_TO_L2_READS_EXPORT = 'avm_l1_to_l2_message_reads';
-const L1_TO_L2_SEED_EXPORT = 'avm_merkle_db_seed_l1_to_l2_message';
+import { l1ToL2HostMethods } from './l1_to_l2_host_methods.ts';
 
 /** The four resident tree roots, read back as the module has them. */
 const TREE_ROOTS_EXPORT = 'avm_merkle_db_get_tree_roots';
@@ -43,7 +39,7 @@ const TREE_ROOTS_EXPORT = 'avm_merkle_db_get_tree_roots';
 export async function createNodeAvmHost(modulePath: string): Promise<ReplayAvmHost> {
   const compiled = await compileAvm(modulePath);
   return {
-    async freshInstance(): Promise<ReplayAvmInstance & L1ToL2MessageCapableInstance> {
+    async freshInstance(): Promise<ReplayAvmInstance> {
       const reactor = await instantiateAvm(compiled);
       const contractDb = reactor.createContractDb();
       const merkleDb = reactor.createMerkleDb();
@@ -89,28 +85,7 @@ export async function createNodeAvmHost(modulePath: string): Promise<ReplayAvmHo
         executedSteps() {
           return lastSteps;
         },
-        l1ToL2MessageReads() {
-          // `null` when the export is absent: an older module, which the converged-round check turns
-          // into `L1ToL2MessageReadUnanswerable` only if the transaction actually read the tree.
-          const fn = (reactor.exports as unknown as Record<string, unknown>)[L1_TO_L2_READS_EXPORT];
-          if (typeof fn !== 'function') return null;
-          reactor.callGuarded(L1_TO_L2_READS_EXPORT, () => (fn as () => number)());
-          const decoded = reactor.decodedResult();
-          if (!Array.isArray(decoded)) {
-            throw new Error(`${L1_TO_L2_READS_EXPORT} returned ${typeof decoded}, not an array`);
-          }
-          return decoded as readonly unknown[];
-        },
-        seedL1ToL2Message(leafIndex: bigint, msgHash: Fr) {
-          // The C++ side unpacks `std::tuple<uint64_t, FF>`. The index goes as a msgpack integer, so it
-          // must be a safe JS integer; the L1-to-L2 tree is nowhere near 2^53 leaves, and a larger
-          // index is refused here rather than rounded.
-          if (leafIndex < 0n || leafIndex > BigInt(Number.MAX_SAFE_INTEGER)) {
-            throw new Error(`L1->L2 leaf index ${leafIndex} cannot be encoded exactly`);
-          }
-          reactor.callWithBlob(L1_TO_L2_SEED_EXPORT, merkleDb,
-            serializeWithMessagePack([Number(leafIndex), msgHash]));
-        },
+        ...l1ToL2HostMethods(reactor, merkleDb),
       };
     },
   };

@@ -440,7 +440,7 @@ export async function replayBlockPass(
     let outcome: ReplayOutcome;
     try {
       outcome = await replaySettledTransaction(host, source, settled, encodeInputs,
-        intraBlock === undefined ? {} : { intraBlock });
+        { l1ToL2MessageSource: client, ...(intraBlock === undefined ? {} : { intraBlock }) });
     } catch (err) {
       // ISOLATED: the block continues. The row says which transaction and why.
       refused(err);
