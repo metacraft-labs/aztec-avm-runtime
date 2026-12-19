@@ -359,7 +359,27 @@ export type ReplayOutcome = {
   readonly steps: readonly ExecutionStep[] | null;
 };
 
-export const DEFAULT_MAX_ROUNDS = 12;
+/**
+ * THE BOUND ON A LOOP THAT IS STILL MAKING PROGRESS. A loop that stops making progress has
+ * converged and leaves on its own (see the `progress === 0` exit below), so this number only ever
+ * stops a run that is still being given new state, and it stops it by NAME:
+ * `HydrationDidNotConverge`, never an outcome.
+ *
+ * 12 WAS TOO LOW FOR REAL TRANSACTIONS. Each round reaches at most one undeclared callee before the
+ * AVM halts on it (it is not deployed in the resident tree yet), and `discoverContractsFromSeed`
+ * adds it for the next round. A transaction that calls N such contracts therefore needs about N
+ * rounds. Measured on aztec mainnet (blocktracer, 2026-12-19, 20 rows replayed with the bound
+ * raised): rows refused as HydrationDidNotConverge at blocks 89,250–89,321 converged in exactly
+ * 22 rounds (11 of 12; the 12th hit a node outage), and older rows from blocks 60,641–79,293
+ * converged in 2–29. Every round of every one of them added exactly one new leaf and one new,
+ * distinct callee, so each was converging when 12 stopped it.
+ *
+ * 64 is twice the deepest measured run, and it still bounds a pathological loop. A round costs
+ * about 6–30 s, mostly a fresh instance plus simulation, so 64 rounds is about 6–32 minutes. The
+ * loop terminates anyway: every progressing round adds a leaf or a contract the seed did not hold,
+ * and the state a transaction can read is finite.
+ */
+export const DEFAULT_MAX_ROUNDS = 64;
 
 /**
  * Re-execute a settled transaction against the state it saw.

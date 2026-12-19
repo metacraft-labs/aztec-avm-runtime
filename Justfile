@@ -3191,6 +3191,7 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #
 #   just verify-l2-l1-to-l2-refusal  test_l1_to_l2_message_read_refuses_by_name
 #   just verify-l2-signal-death      test_replay_driver_names_a_signal_death
+#   just verify-l2-hydration-bound   test_hydration_bound_lets_a_long_run_converge
 #   just verify-replay-working-tree  both, in order
 #
 # NOT A FLOOR. The Live-Chain-Replay floors execute the pinned historical runtime over the committed
@@ -3221,6 +3222,18 @@ verify-l2-l1-to-l2-refusal:
     fi
     node verification/test_l1_to_l2_message_read_refuses_by_name.mjs
 
+# A hydration run still converging past 12 rounds is reported; one that never converges is refused by
+# name at the bound. Working tree.
+verify-l2-hydration-bound:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-hydration-bound: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_hydration_bound_lets_a_long_run_converge.mjs
+
 # A replay driver killed by a signal still names the death: RuntimeCrashed, exit 128 + signo. Working tree.
 verify-l2-signal-death:
     @node verification/test_replay_driver_names_a_signal_death.mjs
@@ -3232,7 +3245,8 @@ verify-replay-working-tree:
     rc=0
     for recipe in \
       verify-l2-l1-to-l2-refusal \
-      verify-l2-signal-death
+      verify-l2-signal-death \
+      verify-l2-hydration-bound
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
