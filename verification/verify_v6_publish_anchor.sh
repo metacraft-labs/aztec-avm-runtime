@@ -19,6 +19,11 @@
 #   3. TREES. Both pinned tree hashes are recomputed from the base: `git read-tree <base>` into a
 #      scratch index, then `git apply --cached` of each patch in order, which is the tree `git am`
 #      produces. Nothing is checked out; the fork's object store is only read.
+#   5. THE PREPARE-TIME REFUSALS, on the real functions from lib_m12_reactor.sh: the published tree
+#      name with a partial L1-to-L2 series is refused (PUBLISH_TREE_PARTIAL_SERIES) while the RED
+#      arm's own tree name may take it; and a fork checkout is refused unless HEAD is the pinned
+#      commit AND its working tree is clean (PUBLISH_FORK_NOT_PINNED, PUBLISH_FORK_NOT_CLEAN), shown
+#      on a scratch repository whose commit a scratch copy of pins.json names as the fork pin.
 #   4. NEGATIVE CONTROLS (--mutate): copies of pins.json with one digest changed, with one tree hash
 #      changed, and a copy of the repository listing with one more file naming the anchor, must each
 #      make this check fail.
@@ -149,5 +154,37 @@ TREE3="$(git -C "$FORK_ROOT" write-tree)"
 unset GIT_INDEX_FILE
 assert_eq "through 0002 (the RED arm's tree)" "$(field T2)" "$TREE2"
 assert_eq "through 0003 (the published tree)" "$(field T3)" "$TREE3"
+
+echo "== 5. the prepare-time refusals (lib_m12_reactor.sh)"
+# The two functions, read out of the library itself, each run in a subshell so that `die` exits it.
+FUNCS="$SCRATCH/funcs.sh"
+sed -n '/^m12_publish_pin()/,/^}/p;/^m12_require_pinned_inputs()/,/^}/p;/^m12_publish_series_guard()/,/^}/p' \
+  "$VERIFY_DIR/lib_m12_reactor.sh" >"$FUNCS"
+[ "$(grep -c '^}' "$FUNCS")" = 3 ] || die "could not read the three prepare-time functions out of lib_m12_reactor.sh"
+series() { ( . "$FUNCS"; M12_TREE_NAME="$1" L7_V6_THROUGH="$2"; m12_publish_series_guard && echo accepted ) 2>&1 | tail -1; }
+assert_contains "the published tree with a partial series (0001..0002) is refused" "PUBLISH_TREE_PARTIAL_SERIES" "$(series m12 2)"
+assert_eq "the published tree with the full series is accepted" "accepted" "$(series m12 3)"
+assert_eq "the RED arm's own tree may take the partial series" "accepted" "$(series m12-l7-red 2)"
+# A scratch "fork": one commit, named as the fork pin by a scratch pins.json. No patch files are passed,
+# so only the fork checks run.
+FK="$SCRATCH/fork"; PR="$SCRATCH/pinsroot"; mkdir -p "$FK" "$PR"
+git -C "$FK" init -q && echo flake >"$FK/flake.nix" && git -C "$FK" add flake.nix \
+  && git -C "$FK" -c user.email=t@example.invalid -c user.name=t -c commit.gpgsign=false commit -qm pin \
+  || die "could not make the scratch fork"
+python3 - "$PINS" "$PR/pins.json" "$(git -C "$FK" rev-parse HEAD)" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+d["anchors"]["cpp_v6_publish"]["fork"]["commit"] = sys.argv[3]
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PY
+fork() { ( . "$FUNCS"; REPO_ROOT="$PR" FORK_ROOT="$FK"; m12_require_pinned_inputs && echo accepted ) 2>&1 | tail -1; }
+assert_eq "a clean fork at the pinned commit is accepted" "accepted" "$(fork)"
+echo edited >>"$FK/flake.nix"
+assert_contains "an edited tracked file in the fork is refused" "PUBLISH_FORK_NOT_CLEAN" "$(fork)"
+git -C "$FK" checkout -q -- flake.nix; echo x >"$FK/untracked.nix"
+assert_contains "an untracked file in the fork is refused" "PUBLISH_FORK_NOT_CLEAN" "$(fork)"
+rm -f "$FK/untracked.nix"
+git -C "$FK" -c user.email=t@example.invalid -c user.name=t -c commit.gpgsign=false commit -q --allow-empty -m moved
+assert_contains "a fork at another commit is refused" "PUBLISH_FORK_NOT_PINNED" "$(fork)"
 
 finish

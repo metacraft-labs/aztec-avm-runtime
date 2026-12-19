@@ -304,6 +304,11 @@ m12_require_pinned_inputs() {
   want_fork="$(m12_publish_pin fork)" || die "pins.json has no anchors.cpp_v6_publish.fork"
   have_fork="$(git -C "$FORK_ROOT" rev-parse HEAD 2>/dev/null)"
   [ "$have_fork" = "$want_fork" ] || die "PUBLISH_FORK_NOT_PINNED: the fork at $FORK_ROOT is at ${have_fork:-nothing}, but the published tree's toolchain is pinned to $want_fork (pins.json anchors.cpp_v6_publish.fork). Check that commit out in the fork."
+  # The fork's FILES are the toolchain (nix develop runs in it), so the pinned commit is not enough on
+  # its own: a local edit to its flake or a file it reads would build with that edit. Clean, or refused.
+  local dirty
+  dirty="$(git -C "$FORK_ROOT" status --porcelain 2>&1)"
+  [ -z "$dirty" ] || die "PUBLISH_FORK_NOT_CLEAN: the fork at $FORK_ROOT is at the pinned $want_fork but its working tree differs from it: $(printf '%s' "$dirty" | head -3 | tr '\n' ' '). Build from a clean checkout of that commit."
   pins="$(m12_publish_pin patches)" || die "pins.json has no anchors.cpp_v6_publish.patches"
   [ "$#" -le "$(printf '%s\n' "$pins" | grep -c .)" ] \
     || die "PUBLISH_PATCH_NOT_PINNED: the tree applies $# patches, pins.json pins only $(printf '%s\n' "$pins" | grep -c .) (a red arm applies a pinned prefix, never more)"
@@ -324,7 +329,20 @@ m12_require_pinned_inputs() {
 # `git am` with no -3: each must apply to what precedes it exactly. Every input is checked against
 # its pin first, and the prepared tree's hash after. Exports M12_BASE_REV and M12_PATCH_COUNT.
 # ---------------------------------------------------------------------------
+# m12_publish_series_guard -- the published tree (M12_TREE_NAME m12, the tree node-host publishes avm.wasm
+# from) is built with the FULL L1-to-L2 series and nothing less. A partial series is the RED arm's, a
+# test-only path, and runs under its own tree name (test_l7_v6_sim_tests.sh --red). Without this, a
+# partial series would build the published tree WITHOUT the fix and still pass, because its own tree
+# hash is pinned too.
+m12_publish_series_guard() {
+  if [ "$M12_TREE_NAME" = m12 ] && [ "$L7_V6_THROUGH" != 3 ]; then
+    die "PUBLISH_TREE_PARTIAL_SERIES: the published tree (M12_TREE_NAME=m12) must apply the full L1-to-L2 series (L7_V6_THROUGH=3), not $L7_V6_THROUGH. A partial series is the RED arm's test-only path, under another tree name."
+  fi
+  return 0
+}
+
 m12_tree() {
+  m12_publish_series_guard
   m9_require_patches
   [ -f "$M12_PATCH_9" ] || die "M12's overlay patch is missing: $M12_PATCH_9"
   local -a l7=()
