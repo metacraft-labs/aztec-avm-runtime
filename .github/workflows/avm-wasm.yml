@@ -2970,12 +2970,22 @@ jobs:
         shell: bash
         run: dev-exec just verify-noir-frames 2>&1 | tee verify-noir-frames.log
 
+      # The contract debug-information binding check. Offline, like the rest of this job: it reads
+      # the FeeJuice artifact from replay/'s own install (the `npm ci` step above), drives the
+      # working tree's resolver and recorder with a stand-in explorer answer and a stand-in writer,
+      # and builds nothing. It is in this job because this job already installs replay/.
+      - name: Contract debug information is shown only when bound
+        working-directory: aztec-avm-runtime
+        shell: bash
+        run: dev-exec just verify-l5-debug-binding 2>&1 | tee verify-l5-debug-binding.log
+
       - name: Collect transcripts
         if: always()
         run: |
           set -uo pipefail
           mkdir -p artifacts
           cp aztec-avm-runtime/verify-noir-frames.log artifacts/ 2>/dev/null || true
+          cp aztec-avm-runtime/verify-l5-debug-binding.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/typecheck-*.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/materialize-historical-replay.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/npm-ci-orchestration.log artifacts/ 2>/dev/null || true

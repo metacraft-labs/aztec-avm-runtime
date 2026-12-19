@@ -3233,7 +3233,9 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 # registers and drives the working tree's resolver, providers and recorder seam: source-level debug
 # information only for a `pinned-package` (or `rebuilt`) binding, `debug-conflict` refusing in either
 # provider order, corroboration counted by source type. An explorer's answer comes from a stand-in
-# fetch and the ct writer is a stand-in that records positions, so no network and no module.
+# fetch and the ct writer is a stand-in that records positions, so no network and no module. CI runs
+# it: the `noir-call-frames` job of .github/workflows/avm-wasm.yml calls `just verify-l5-debug-binding`
+# after its replay/ `npm ci`.
 #
 # NOT A FLOOR. The Live-Chain-Replay floors execute the pinned historical runtime over the committed
 # v5 corpus (DRIFT.md D36), and neither of these is in one. These two execute the WORKING TREE's
@@ -3247,9 +3249,10 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #
 # THE FIRST NEEDS replay/'s OWN INSTALL, `(cd replay && npm ci)` (AGENTS.md), because it imports
 # replay/src; without it the recipe exits 2 naming that remedy, and the gate fails. No CI job runs
-# this gate yet. `verify_node_script_checks_are_gated`, which verify-m17 runs, holds the wiring: it
-# runs this gate on a scratch copy of this Justfile with a fake `node`, and fails unless both tests
-# are invoked and a failure of either one fails the gate.
+# this gate as a whole yet; of its recipes only verify-l5-debug-binding is in CI (the
+# noir-call-frames job). `verify_node_script_checks_are_gated`, which verify-m17 runs, holds the
+# wiring: it runs this gate on a scratch copy of this Justfile with a fake `node`, and fails unless
+# both tests are invoked and a failure of either one fails the gate.
 # ---------------------------------------------------------------------------
 
 # A converged replay that READ the L1->L2 message tree is refused by name, not reported. Working tree.

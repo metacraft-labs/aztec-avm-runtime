@@ -18,6 +18,7 @@
 import type {
   ArtifactCandidate,
   ArtifactCrypto,
+  ArtifactPin,
   ArtifactProvider,
   ContractClassPublicLike,
 } from './artifact_resolution.ts';
@@ -73,10 +74,26 @@ export function stdlibArtifactCrypto(bindings: StdlibBindings): ArtifactCrypto {
  * this directory may not read a file (see the header).
  */
 export interface PackagePin {
-  /** The lockfile the pin was read from. */
-  readonly lockfile: string;
+  /** The package name the lockfile pins, e.g. `@aztec-labs/protocol-contracts`. */
+  readonly name: string;
+  /** The exact version the lockfile pins. */
+  readonly version: string;
   /** The `integrity` the lockfile records for the release, e.g. `sha512-…`. */
   readonly integrity: string;
+  /** The lockfile the pin was read from. */
+  readonly lockfile: string;
+}
+
+/**
+ * The pin a release's candidates carry, or `undefined` when the release has none or its pin names
+ * a different package or version than the release itself.
+ */
+function pinOf(release: PackageArtifacts): ArtifactPin | undefined {
+  const pin = release.pin;
+  if (pin === undefined || pin.name !== release.packageName || pin.version !== release.version) {
+    return undefined;
+  }
+  return { name: pin.name, version: pin.version, integrity: pin.integrity };
 }
 
 /** One package release's artifacts, as `{ <contract name>: <parsed JSON> }`. */
@@ -110,6 +127,7 @@ export function packageArtifactProvider(
     const wanted = Buffer.from(contractClass.packedBytecode, 'base64').length;
     const out: ArtifactCandidate[] = [];
     for (const release of releases) {
+      const pin = pinOf(release);
       for (const [name, raw] of Object.entries(release.artifacts)) {
         // A CHEAP PRE-FILTER AND NOT A CHECK. It skips artifacts whose public bytecode cannot be
         // this class's; anything it lets through is still verified three ways. Skipping on LENGTH
@@ -119,12 +137,13 @@ export function packageArtifactProvider(
         // this arrangement could introduce.
         const length = publicDispatchLength(raw);
         if (length !== null && length !== wanted) continue;
-        out.push({
-          distributor: 'npm',
-          sourceType: release.pin === undefined ? 'other' : 'pinned-package',
-          origin: `npm:${release.packageName}@${release.version} ${name}`,
-          raw,
-        });
+        // THE ORIGIN STRING IS FOR PEOPLE AND IS THE SAME FOR A PINNED AND AN UNPINNED RELEASE.
+        // What decides the binding is `sourceType` and the `pin` beside it, never this string.
+        out.push(pin === undefined
+          ? { distributor: 'npm', sourceType: 'other',
+            origin: `npm:${release.packageName}@${release.version} ${name}`, raw }
+          : { distributor: 'npm', sourceType: 'pinned-package', pin,
+            origin: `npm:${release.packageName}@${release.version} ${name}`, raw });
       }
     }
     return out;

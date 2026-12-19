@@ -56,6 +56,7 @@ import {
   RUNG_BYTECODE_VALUE,
   RUNG_SOURCE_VALUE,
   buildSettledRecording,
+  classBindingsFor,
   contractSourcesFor,
   createReplayNodeClient,
   encodeRecordingInputs,
@@ -335,6 +336,8 @@ if (ctOut) {
       + (resolution.resolved
         ? `PROVED by ${resolution.artifact.origin} (binding ${resolution.binding}`
           + (resolution.bindingRefusal === null ? '' : `, ${resolution.bindingRefusal}`)
+          + (resolution.pin === null ? ''
+            : `, pin ${resolution.pin.name}@${resolution.pin.version} ${resolution.pin.integrity}`)
           + `, ${resolution.corroboration})`
         : `NOT PROVED — ${resolution.candidatesConsidered} candidate(s), `
           + `${resolution.rejected.length} rejected`));
@@ -404,7 +407,7 @@ if (ctOut) {
   const sources = contractSourcesFor(artifactResolutions, (debugInfo, bytecodeLength, files) =>
     new ContractSourceMap(debugInfo, bytecodeLength, files, (p, ll) => writer.internPath(p, ll)));
   recording = buildSettledRecording(writer, settled, { ...outcome, steps: pass.steps }, pass.steps,
-    sources);
+    sources, classBindingsFor(artifactResolutions));
   await writeFile(ctOut, recording.container);
   console.error(`replay: wrote ${ctOut} — ${recording.bytes} bytes, ${recording.events} event(s), `
     + `${recording.steps} step(s), ${recording.callsOpened} frame(s), `
@@ -517,7 +520,9 @@ const report = {
       address: r.address, contractClassId: r.contractClassId, resolved: true,
       origin: r.artifact.origin, shape: r.artifact.shape,
       artifactHash: r.artifact.artifactHash, debugDigest: r.artifact.debugDigest,
-      binding: r.binding, bindingRefusal: r.bindingRefusal,
+      // The binding and, for pinned-package, the lockfile pin: the resolver's one decision for
+      // this class. `origin` above is descriptive and the same for a pinned and an unpinned release.
+      binding: r.binding, bindingRefusal: r.bindingRefusal, pin: r.pin,
       corroboration: r.corroboration,
       agreeingDistributors: r.agreeingDistributors, agreeingSourceTypes: r.agreeingSourceTypes,
       // The source files only for a bound class: an unbound one is recorded at the bytecode level.

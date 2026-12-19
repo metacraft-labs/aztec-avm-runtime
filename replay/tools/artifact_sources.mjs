@@ -97,7 +97,7 @@ const NPM_REGISTRY = 'https://registry.npmjs.org';
 
 /**
  * Whether the package installed at `packageRoot` is the release this repository's lockfile pins by
- * integrity hash. Returns `{ pinned: true, lockfile, integrity, version }` or
+ * integrity hash. Returns `{ pinned: true, name, version, integrity, lockfile }` or
  * `{ pinned: false, reason }`; it never throws for a missing or mismatched entry, because the answer
  * "not pinned" is what makes the package's candidates `other` rather than `pinned-package`.
  *
@@ -167,7 +167,7 @@ export function lockfilePinOf(packageRoot, packageName, {
       + `(${extracted?.resolved}), not the locked ${declared}/${locked.integrity} (${locked.resolved}): `
       + 'the integrity or the source does not match');
   }
-  return { pinned: true, lockfile: lockfilePath, integrity: locked.integrity, version: declared };
+  return { pinned: true, name: packageName, version: declared, integrity: locked.integrity, lockfile: lockfilePath };
 }
 
 /**
@@ -192,7 +192,8 @@ export function installedProtocolContracts() {
   const packageRoot = join(HERE, '..', 'node_modules', ...PROTOCOL_CONTRACTS_PACKAGE.split('/'));
   const evidence = lockfilePinOf(packageRoot, PROTOCOL_CONTRACTS_PACKAGE);
   return readPackageArtifacts(packageRoot, PROTOCOL_CONTRACTS_PACKAGE, evidence.pinned
-    ? { pin: { lockfile: evidence.lockfile, integrity: evidence.integrity } }
+    ? { pin: { name: evidence.name, version: evidence.version, integrity: evidence.integrity,
+      lockfile: evidence.lockfile } }
     : {});
 }
 

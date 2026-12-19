@@ -136,10 +136,15 @@ export function lineLengths(source: string): number[] {
  */
 export function lineColumnOf(source: string, byteOffset: number): { line: number; column: number } {
   const bytes = new TextEncoder().encode(source);
-  const clamped = Math.max(0, Math.min(byteOffset, bytes.length));
+  // AN OFFSET OUTSIDE THE FILE IS REFUSED, NOT CLAMPED. Clamping one to the end of the file would
+  // put the step on the file's last line, a position the debug information never named. The end
+  // of the file itself (`byteOffset === bytes.length`) is a real position, an empty span at EOF.
+  if (!Number.isInteger(byteOffset) || byteOffset < 0 || byteOffset > bytes.length) {
+    throw new SourceLocationOutOfRange(byteOffset, bytes.length);
+  }
   let line = 1;
   let lineStart = 0;
-  for (let i = 0; i < clamped; i++) {
+  for (let i = 0; i < byteOffset; i++) {
     if (bytes[i] === 0x0a) {
       line += 1;
       lineStart = i + 1;
@@ -147,8 +152,26 @@ export function lineColumnOf(source: string, byteOffset: number): { line: number
   }
   // Decode only the prefix of the current line, so the column counts CHARACTERS on that line and
   // matches what `lineLengths` measured over the same text.
-  const prefix = new TextDecoder().decode(bytes.subarray(lineStart, clamped));
+  const prefix = new TextDecoder().decode(bytes.subarray(lineStart, byteOffset));
   return { line, column: prefix.length + 1 };
+}
+
+/**
+ * A debug location whose byte offset lies outside its file: before its start, past its end, or not
+ * an integer. {@link lineColumnOf} throws it, and {@link ContractSourceMap} refuses the location
+ * (the step gets no position and the refusal is counted in `outOfRangeLocations`).
+ */
+export class SourceLocationOutOfRange extends Error {
+  readonly byteOffset: number;
+  readonly fileBytes: number;
+
+  constructor(byteOffset: number, fileBytes: number) {
+    super(`source location at byte offset ${byteOffset} is outside its file of ${fileBytes} byte(s); `
+      + 'it is refused rather than moved to the nearest line');
+    this.name = 'SourceLocationOutOfRange';
+    this.byteOffset = byteOffset;
+    this.fileBytes = fileBytes;
+  }
 }
 
 /**
@@ -307,6 +330,7 @@ export class ContractSourceMap {
   private readonly internPath: (path: string, lineLengths: readonly number[]) => number;
   private unrecognisedTree = 0;
   private missingFile = 0;
+  private outOfRange = 0;
 
   constructor(
     debugInfo: DebugInfoLike | null | undefined,
@@ -343,6 +367,25 @@ export class ContractSourceMap {
   }
 
   /**
+   * Locations refused because their offset lies outside their file ({@link SourceLocationOutOfRange}).
+   * Non-zero is a finding: the debug information does not describe the file it names.
+   */
+  get outOfRangeLocations(): number {
+    return this.outOfRange;
+  }
+
+  /** `(line, column)` for a location, or `null` when its offset is outside the file (counted). */
+  private lineColumnIn(file: SourceFile, byteOffset: number): { line: number; column: number } | null {
+    try {
+      return lineColumnOf(file.source, byteOffset);
+    } catch (err) {
+      if (!(err instanceof SourceLocationOutOfRange)) throw err;
+      this.outOfRange += 1;
+      return null;
+    }
+  }
+
+  /**
    * The position for one pc, or `null` when this pc has none.
    *
    * `null` is not an error and is not rounded to a neighbouring line. A pc inside a compiled
@@ -367,9 +410,10 @@ export class ContractSourceMap {
       this.missingFile += 1;
       return null;
     }
+    const at = this.lineColumnIn(file, loc.span.start);
+    if (at === null) return null;
     const pathId = this.pathIdFor(loc.file, file);
-    const { line, column } = lineColumnOf(file.source, loc.span.start);
-    return { pathId, line, column };
+    return { pathId, line: at.line, column: at.column };
   }
 
   /**
@@ -424,8 +468,10 @@ export class ContractSourceMap {
         this.missingFile += 1;
         return null;
       }
+      const at = this.lineColumnIn(file, loc.span.start);
+      if (at === null) return null;
+      const { line, column } = at;
       const pathId = this.pathIdFor(loc.file, file);
-      const { line, column } = lineColumnOf(file.source, loc.span.start);
       const fn = this.functionAt(loc.file, file, loc.span.start);
       frames.push({
         key: `${loc.file}:${fn.start}`,
