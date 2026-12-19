@@ -14,22 +14,23 @@
 // replay was reported — for a transaction at index 0 as much as for k > 0.
 //
 // MOCKS: the fake AVM `feeHost`, which reports one NOTEHASHEXISTS read and reflects a placed leaf in
-// the value it reports. Justified in `_intra_block_fixtures.mjs`'s header. The loop, the placement,
-// the guard and the refusal are the real `replay/src` code.
+// the value it reports, and, for arm 4, the modelled module note-hash tree the SHIPPED host methods
+// run against. Both justified in `_intra_block_fixtures.mjs`'s header. The loop, the placement, the
+// host methods, the guard and the refusal are the real `replay/src` and `replay/tools` code.
 //
-// THE PLACEMENT HALF IS PROVED OVER A HOST THAT CAN PLACE, AND NO SHIPPED HOST CAN YET.
-// `ReplayAvmInstance.placeNoteHash` is optional; `node_avm_host.ts` does not implement it, because
-// padding the resident tree to a live chain's ~10^6-leaf index is unmeasured (see the interface's
-// comment). Against a shipped host a placeable read is therefore REFUSED, naming the index as
-// placeable (arm 4) — never answered "absent".
+// THE SHIPPED HOSTS NOW PLACE (L6 correction, manager decision 2026-12-19). `node_avm_host.ts` and
+// `browser_avm_host.ts` spread `noteHashHostMethods`, so a placeable read replays against them and
+// is answered present (arm 4a, over those very methods). `ReplayAvmInstance.placeNoteHash` stays
+// optional, and a host WITHOUT it must still refuse the same read by name, naming the index as
+// placeable (arm 4b) — never answer "absent".
 //
 // MUTATION THAT MUST TURN THIS RED: delete the `refuseUnplacedNoteHashReads(...)` call in
-// `replay_execution.ts`, restoring the L1->L2-only guard. Arms 1, 4 and 5 then report an outcome.
+// `replay_execution.ts`, restoring the L1->L2-only guard. Arms 1, 4b and 5 then report an outcome.
 //
 // OFFLINE. No network, no module. Every arm has a timeout; the summary counts every assertion.
 import {
   N, PAD, PARENT_COUNTS,
-  blockEffects, boundaryStates, chainModel, encode, feeHost, h, harness, mod, refusal, settledAt,
+  blockEffects, boundaryStates, chainModel, encode, feeHost, h, harness, mod, modelledNoteHashTree, refusal, settledAt,
 } from './_intra_block_fixtures.mjs';
 
 const ib = await mod('replay/src/intra_block_prestate.ts');
@@ -76,7 +77,17 @@ await arm('3. positive: k = 2 reading tx 1\'s note hash at its formula index is 
   A.equal(outcome.verdict.reproduced, true);
 });
 
-await arm('4. the same placeable read against a host that cannot place is refused, naming it placeable', async () => {
+await arm('4a. the same placeable read against the shipped host methods replays, answered present', async () => {
+  const { host, calls } = feeHost({ subjectNullifiers: effects[K].nullifiers, noteHashRead: PLACED,
+    noteHashTree: () => modelledNoteHashTree() });
+  const outcome = await exec.replaySettledTransaction(host, model.source, settledAt(K), encode, { intraBlock: { verified } });
+  const last = calls.trees.at(-1);
+  A.equal(last.leaves.get(PLACED), h(0xc1a), 'the shipped placeNoteHash put tx 1\'s note hash at its index');
+  A.equal(outcome.result.hints.getLeafValueHints[0].value, h(0xc1a), 'the existence read answered present');
+  A.equal(outcome.verdict.reproduced, true);
+});
+
+await arm('4b. control: the same placeable read against a host WITHOUT placeNoteHash is refused, naming it placeable', async () => {
   const { host } = feeHost({ subjectNullifiers: effects[K].nullifiers, noteHashRead: PLACED, canPlace: false });
   const err = await refusal(A, () => exec.replaySettledTransaction(host, model.source, settledAt(K), encode,
     { intraBlock: { verified } }), 'NoteHashReadUnanswerable');

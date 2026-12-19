@@ -3202,6 +3202,7 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #   just verify-l6-overlay-construction  verify_intra_block_overlay_construction
 #   just verify-l6-overlay-refusals      verify_intra_block_overlay_inconsistency_refuses
 #   just verify-l6-note-hash-refusal     verify_note_hash_read_refuses_not_absent
+#   just verify-l6-note-hash-placement   verify_note_hash_placement_and_own_index
 #   just verify-l2-l1-to-l2-seed     test_l1_to_l2_message_seed_decides_by_node
 #   just verify-l2-body-store-binding  verify_body_store_payload_binding
 #   just verify-l6-history-selector  verify_history_selector_reaches_below_the_window
@@ -3214,6 +3215,10 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 # tree's replay/ the same way: a hand-built block, a node model derived from it and a fake AVM, so
 # no fixture, no module and no network. They are the offline floor of L6's verification; its P1/N1/N6
 # over live-captured blocks needs avm.wasm (`verification/run_intra_block_live.sh`, capable host).
+# THE L6 PLACEMENT CHECK (2026-12-19, the manager's correction to L6 finding 2) runs the hosts' shipped
+# `placeNoteHash` / `padNoteHashTreeTo` over a modelled module note-hash tree, through the same loop.
+# Its real-module timing is `replay/tools/measure_place_note_hash.mjs`, which needs avm.wasm and is
+# run by hand, in no gate.
 # THE FOUR L6 v3 CHECKS (2026-12-19, plan items 1-4) are that run's offline floor: the history
 # selector over a stub node, the keyless body store over a stub store and a stub node (each body
 # verified, or refused by name), the deploy-and-call row, and the run script's block choice and exit codes
@@ -3320,6 +3325,17 @@ verify-l6-note-hash-refusal:
     fi
     node verification/verify_note_hash_read_refuses_not_absent.mjs
 
+# L6: placeNoteHash's three named guards, and the own note hashes at parent + k*MAX_NOTE_HASHES_PER_TX.
+verify-l6-note-hash-placement:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-note-hash-placement: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_note_hash_placement_and_own_index.mjs
+
 # L6 v3: the history selector finds multi-transaction blocks below the window, within --max-scan.
 verify-l6-history-selector:
     #!/usr/bin/env bash
@@ -3376,6 +3392,7 @@ verify-replay-working-tree:
       verify-l6-overlay-construction \
       verify-l6-overlay-refusals \
       verify-l6-note-hash-refusal \
+      verify-l6-note-hash-placement \
       verify-l2-l1-to-l2-seed \
       verify-l2-body-store-binding \
       verify-l6-history-selector \

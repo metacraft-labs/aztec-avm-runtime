@@ -4,6 +4,7 @@
 //   verify_intra_block_overlay_construction.mjs
 //   verify_intra_block_overlay_inconsistency_refuses.mjs
 //   verify_note_hash_read_refuses_not_absent.mjs
+//   verify_note_hash_placement_and_own_index.mjs
 //
 // WHY THESE CHECKS USE A HAND-BUILT CHAIN AND A FAKE AVM, AND WHAT THAT DOES AND DOES NOT PROVE.
 // The workspace rule is that every mock is justified where it is used, so here it is once for all
@@ -26,6 +27,16 @@
 //     report a NOTEHASHEXISTS read. Everything it is handed and everything it returns go through
 //     the production code. What it cannot show — that the real AVM's reads, fee and writes come
 //     out the same — is P1 over a live-captured block, on a capable host.
+//   * THE MODULE'S NOTE-HASH TREE (`modelledNoteHashTree`) stands in for the resident tree behind
+//     `avm_merkle_db_get_tree_roots` / `_pad_tree` / `_append_leaves`, so the SHIPPED host methods
+//     (`replay/tools/note_hash_host_methods.ts`) run unchanged against it: it decodes the exact
+//     msgpack bytes they send. It models only what those methods rely on and what their guards are
+//     about, taken from the fork's `world_state_reference` (`MemoryAppendOnlyTree::pad_leaves` is
+//     `size_ += n`; `append_leaves` writes at `size_++`, zero included) and from the wasm32 export's
+//     `static_cast<size_t>` of the pad count (modelled as `mod 2^32`). It computes no root: the
+//     AVM's existence check is a leaf-value comparison, and the root is not what these checks are
+//     about. That the real module does the same at a live chain's index is what
+//     `measure_place_note_hash.mjs` times over a real avm.wasm.
 //
 // The harness gives every arm a timeout (a hanging arm REDDENS rather than hanging the gate), counts
 // every assertion, and prints a FAIL summary if the process exits before its own summary (a
@@ -230,13 +241,18 @@ export function settledAt(k, effects = blockEffects()) {
  * transaction's own nullifiers. `noteHashRead`, when given, is a NOTEHASHEXISTS read at that index;
  * `canPlace` gives the instance a `placeNoteHash`.
  */
-export function feeHost({ subjectNullifiers, noteHashRead, canPlace = false } = {}) {
-  const calls = { fresh: 0, simulate: 0, placed: [], seededBalance: [] };
+export function feeHost({ subjectNullifiers, noteHashRead, canPlace = false, noteHashTree, ownNoteHashes = [] } = {}) {
+  const calls = { fresh: 0, simulate: 0, placed: [], seededBalance: [], trees: [], ownIndexes: [] };
   const host = {
     async freshInstance() {
       calls.fresh += 1;
       const publicData = new Map();
-      const noteHashes = new Map();
+      // With `noteHashTree` (a factory of `modelledNoteHashTree`), the instance carries the SHIPPED
+      // host methods over a fresh modelled tree, reads come from that tree, and `ownNoteHashes` are
+      // appended to it at simulation the way the AVM appends the transaction's own note hashes.
+      const tree = noteHashTree?.();
+      if (tree !== undefined) calls.trees.push(tree);
+      const noteHashes = tree?.leaves ?? new Map();
       const instance = {
         registerContractClass() {}, registerContractInstance() {}, insertNullifier() {},
         insertPublicDataLeaf(slot, value) { publicData.set(slot.toString().toLowerCase(), BigInt(value.toString())); },
@@ -247,6 +263,10 @@ export function feeHost({ subjectNullifiers, noteHashRead, canPlace = false } = 
           const balance = publicData.get(h(BALANCE));
           if (balance === undefined) throw new Error('Not enough balance for fee payer to pay for transaction');
           calls.seededBalance.push(balance);
+          if (tree !== undefined && ownNoteHashes.length > 0) {
+            calls.ownIndexes.push(tree.size());
+            tree.appendRaw(ownNoteHashes);
+          }
           const leafHints = noteHashRead === undefined ? []
             : [{ hintKey: {}, treeId: 1, index: noteHashRead, value: noteHashes.get(noteHashRead) ?? h(0) }];
           return {
@@ -262,7 +282,9 @@ export function feeHost({ subjectNullifiers, noteHashRead, canPlace = false } = 
           };
         },
       };
-      if (canPlace) {
+      if (tree !== undefined) {
+        Object.assign(instance, tree.hostMethods());
+      } else if (canPlace) {
         instance.placeNoteHash = (index, noteHash) => {
           noteHashes.set(index, noteHash.toString().toLowerCase());
           calls.placed.push([index, noteHash.toString().toLowerCase()]);
@@ -275,3 +297,54 @@ export function feeHost({ subjectNullifiers, noteHashRead, canPlace = false } = 
 }
 
 export const encode = () => new Uint8Array();
+
+// ---------------------------------------------------------------------------------------------
+// The module's note-hash tree, modelled (see the header for what it models and why)
+// ---------------------------------------------------------------------------------------------
+
+const { deserializeFromMessagePack } = await mod('replay/node_modules/@aztec-labs/stdlib/dest/avm/message_pack.js');
+const hostMethodsModule = await mod('replay/tools/note_hash_host_methods.ts');
+/** Upstream's `Fr`, the same module instance `replay/src` imports. */
+export const { Fr } = await mod('replay/node_modules/@aztec-labs/foundation/dest/curves/bn254/index.js');
+
+const leafHex = (v) => (v instanceof Uint8Array ? `0x${Buffer.from(v).toString('hex')}` : h(BigInt(v.toString())));
+
+/**
+ * A resident note-hash tree behind a reactor-shaped object. `crossings` logs every export called,
+ * in order, so a check can tell which crossings a refusal happened before. `truncatePad` (default
+ * true) applies the wasm32 `size_t` cast to the pad count, which is what the 2^32 guard exists for.
+ */
+export function modelledNoteHashTree({ initialSize = 0, truncatePad = true } = {}) {
+  let size = initialSize;
+  const leaves = new Map();
+  const crossings = [];
+  const HANDLE = 7;
+  const reactor = {
+    callWithHandle(name, handle) {
+      crossings.push(name);
+      if (name !== hostMethodsModule.TREE_ROOTS_EXPORT || handle !== HANDLE) throw new Error(`modelled tree: unexpected ${name}(${handle})`);
+      return { noteHashTree: { root: new Uint8Array(32), nextAvailableLeafIndex: size } };
+    },
+    callWithBlob(name, handle, blob) {
+      crossings.push(name);
+      if (handle !== HANDLE) throw new Error(`modelled tree: handle ${handle}`);
+      const [treeId, arg] = deserializeFromMessagePack(blob);
+      if (treeId !== hostMethodsModule.NOTE_HASH_TREE_ID) throw new Error(`modelled tree: tree ${treeId}`);
+      if (name === hostMethodsModule.PAD_TREE_EXPORT) {
+        size += truncatePad ? Number(BigInt(arg) % 2n ** 32n) : Number(arg);
+      } else if (name === hostMethodsModule.APPEND_LEAVES_EXPORT) {
+        for (const leaf of arg) leaves.set(size++, leafHex(leaf));
+      } else {
+        throw new Error(`modelled tree: unexpected export ${name}`);
+      }
+      return null;
+    },
+  };
+  return {
+    reactor, leaves, crossings,
+    size: () => size,
+    /** The AVM's own appends, which do not cross the host. */
+    appendRaw(hexes) { for (const x of hexes) leaves.set(size++, x); },
+    hostMethods: () => hostMethodsModule.noteHashHostMethods(reactor, HANDLE),
+  };
+}

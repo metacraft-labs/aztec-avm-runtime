@@ -62,6 +62,7 @@ import {
 import { resolvePublicContracts, type SettledTransaction } from './settled_transaction.ts';
 import {
   isVerifiedIntraBlockBody,
+  noteHashLeafIndex,
   overlayForSubject,
   prestateViewOf,
   type IntraBlockOverlay,
@@ -123,13 +124,26 @@ export interface ReplayAvmInstance {
   insertPublicDataLeaf(slot: Fr, value: Fr): void;
   /**
    * Place a note hash at an ABSOLUTE leaf index of the resident note-hash tree (L6). Called in
-   * ascending index order. OPTIONAL, and absent from every host at the time of writing: placing a
-   * leaf at a chain index means padding the resident tree to it (`avm_merkle_db_pad_tree`, then
-   * `avm_merkle_db_append_leaves`, both existing exports), whose cost at a live chain's ~10^6 leaves
-   * has not been measured. A host without it gets `NoteHashReadUnanswerable` naming the index as
-   * placeable, never an "absent" answer.
+   * ascending index order. The node and browser hosts implement it over two existing exports
+   * (`replay/tools/note_hash_host_methods.ts`): read the tree's size, `avm_merkle_db_pad_tree` up to
+   * the index, then `avm_merkle_db_append_leaves` with the one hash. The resident tree is sparse over
+   * precomputed empty-subtree hashes, so padding hashes nothing and the append costs one leaf-path
+   * update (tree depth 42), whatever the index. They refuse, as `NoteHashPlacementRefused`, a zero
+   * hash, an index below the tree's current size and an index at or past 2^32.
+   *
+   * STILL OPTIONAL on this interface: a host without it (an older or a reduced host) gets
+   * `NoteHashReadUnanswerable` naming the index as placeable, never an "absent" answer.
    */
   placeNoteHash?(index: number, noteHash: Fr): void;
+  /**
+   * Pad the resident note-hash tree to `size` leaves, so the next append lands at index `size`
+   * (L6: the transaction's own note-hash start, `ResidentSeed.ownNoteHashStart`). NEVER PADS
+   * BACKWARDS: a tree already at or past `size` is left as it is, and the answer says so
+   * (`padded: 0`, `sizeBefore >= size`); the transaction's own note hashes then land at
+   * `sizeBefore`, not at the chain's index. Refuses `size` at or past 2^32 as
+   * `NoteHashPlacementRefused`. Optional with `placeNoteHash`, and for the same reason.
+   */
+  padNoteHashTreeTo?(size: number): { readonly sizeBefore: number; readonly padded: number };
   /**
    * The module's L1-to-L2 message checks from the LAST simulation: `(leafIndex, msgHash, exists)`
    * records, from the L1-to-L2 overlay's `avm_l1_to_l2_message_reads`. OPTIONAL: a host over an
@@ -489,8 +503,28 @@ export async function replaySettledTransaction(
   options: ReplayOptions = {},
 ): Promise<ReplayOutcome> {
   const prestate = intraBlockPrestateFor(settled, options.intraBlock);
-  const outcome = await hydrateAndReplay(host, source, settled, encodeInputs, options, prestate.view);
+  const outcome = await hydrateAndReplay(host, source, settled, encodeInputs, options, prestate.view,
+    ownNoteHashStartOf(prestate, settled));
   return { ...outcome, intraBlock: provenanceOf(prestate, settled, outcome.seed) };
+}
+
+/**
+ * L6: THE INDEX THE CHAIN APPENDED THE TRANSACTION'S FIRST OWN NOTE HASH AT, or `undefined`.
+ *
+ * `parent.noteHashTree.nextAvailableLeafIndex + k*MAX_NOTE_HASHES_PER_TX` (`noteHashLeafIndex`,
+ * the same formula the overlay places predecessors' note hashes by). The parent's leaf count comes
+ * from the verified block body, so it is known whenever a body was given — for k > 0 always, and
+ * for k = 0 when the caller passed one. Without a body (k = 0 replayed on its own) it is unknown
+ * and the tree is not padded: the transaction's own note hashes then land from the resident tree's
+ * size (0 on a fresh instance), as before L6. Their VALUES do not depend on the index (the nonce
+ * comes from the first nullifier and the per-transaction counter), so that difference shows only in
+ * a read-back by the chain's index.
+ * Taken from the body under `overlayForControls: 'off'` too: that control removes the overlay's
+ * ANSWERS, and where the transaction's own appends land is not one of them.
+ */
+function ownNoteHashStartOf(prestate: IntraBlockPrestate, settled: SettledTransaction): number | undefined {
+  const parent = prestate.verified?.body.parent.noteHashes;
+  return parent === undefined ? undefined : noteHashLeafIndex(Number(parent), settled.txIndexInBlock, 0);
 }
 
 /** The overlay a replay reads through, decided before the first round. See `ReplayOptions.intraBlock`. */
@@ -553,6 +587,7 @@ async function hydrateAndReplay(
   encodeInputs: (settled: SettledTransaction) => Uint8Array,
   options: ReplayOptions,
   view: PrestateView | undefined,
+  ownNoteHashStart: number | undefined,
 ): Promise<Omit<ReplayOutcome, 'intraBlock'>> {
   // `parent` keeps its name because that is what it is in every real call. The control's value is
   // the settling block itself, and the variable is still the thing every read is taken at, so a
@@ -568,7 +603,7 @@ async function hydrateAndReplay(
     slots: new Set(settled.txEffect.data.publicDataWrites.map((w) => w.leafSlot.toString().toLowerCase())),
   };
 
-  const seed = emptySeed();
+  const seed: ResidentSeed = ownNoteHashStart === undefined ? emptySeed() : { ...emptySeed(), ownNoteHashStart };
   const rounds: HydrationRound[] = [];
   let lastInstance: ReplayAvmInstance | undefined;
   let lastOutcome: { revertCode: number; result: Record<string, unknown> } | undefined;
@@ -765,6 +800,14 @@ export async function applySeed(
     throw new Error(`applySeed: the seed holds ${noteHashes.length} placed note hash(es) and this host cannot place one`);
   }
   for (const [index, noteHash] of noteHashes) instance.placeNoteHash!(index, noteHash);
+  // L6: THE TRANSACTION'S OWN NOTE HASHES LAND WHERE THE CHAIN PUT THEM. After the placements,
+  // which are all predecessors' and so all below the start, never before them: padding first
+  // would put every placement below the tree's size, which `placeNoteHash` refuses. A host that
+  // cannot pad is left unpadded, as it was before L6; one whose tree is already past the start
+  // reports it and is left as it is (see `padNoteHashTreeTo`).
+  if (seed.ownNoteHashStart !== undefined && typeof instance.padNoteHashTreeTo === 'function') {
+    instance.padNoteHashTreeTo(seed.ownNoteHashStart);
+  }
   if (seed.l1ToL2Messages.size > 0) {
     if (typeof instance.seedL1ToL2Message !== 'function') {
       // Unreachable through the loop, which seeds none for such a host; kept so a seed carried to

@@ -353,6 +353,52 @@ export class NoteHashReadUnanswerable extends Error {
   }
 }
 
+/**
+ * Why a host refused to place a note hash or to pad the resident note-hash tree. Each is a case the
+ * module's own exports do NOT refuse, which is why the host has to:
+ *
+ *   * `zero-note-hash` — an empty leaf IS zero, so "placing" zero is indistinguishable from not
+ *     placing anything, and `avm_merkle_db_append_leaves` accepts it without complaint;
+ *   * `index-below-tree-size` — the tree is append-only: a leaf below its size has already been
+ *     decided, and appending would put the hash at the size instead, i.e. at the wrong index;
+ *   * `index-beyond-wasm32-pad-range` — `avm_merkle_db_pad_tree` takes a uint64 count but casts it
+ *     to the wasm32 `size_t`, so a pad that reaches 2^32 or past it would be silently truncated and
+ *     the leaf would land at a different index from the one asked for.
+ */
+export type NoteHashPlacementRefusal = 'zero-note-hash' | 'index-below-tree-size' | 'index-beyond-wasm32-pad-range';
+
+/** The resident note-hash tree's first index a wasm32 `pad_tree` cannot reach. */
+export const NOTE_HASH_PAD_LIMIT = 2 ** 32;
+
+/**
+ * A host refused to place a note-hash leaf, or to pad the note-hash tree, at an index (L6).
+ *
+ * A HOST-LEVEL refusal, raised by `ReplayAvmInstance.placeNoteHash` / `padNoteHashTreeTo` before any
+ * crossing into the module, so a refused placement leaves the resident tree as it was. The replay
+ * never catches it: a placement that cannot be made faithfully is a replay that is not reported.
+ */
+export class NoteHashPlacementRefused extends Error {
+  readonly kind = 'replay-note-hash-placement-refused' as const;
+  readonly reason: NoteHashPlacementRefusal;
+  /** The absolute leaf index asked for. */
+  readonly index: number;
+  /** The tree's size (`nextAvailableLeafIndex`) when the host refused, when it had read it. */
+  readonly treeSize: number | undefined;
+
+  constructor(reason: NoteHashPlacementRefusal, index: number, treeSize?: number) {
+    const why = reason === 'zero-note-hash'
+      ? 'the note hash is zero, which is what an empty leaf already holds'
+      : reason === 'index-below-tree-size'
+        ? `the tree already holds ${treeSize} leaves, so index ${index} is decided and an append would land at ${treeSize}`
+        : `index ${index} is at or past 2^32, and avm_merkle_db_pad_tree's wasm32 size_t would truncate the pad`;
+    super(`refusing to place a note-hash leaf at index ${index} (${reason}): ${why}.`);
+    this.name = 'NoteHashPlacementRefused';
+    this.reason = reason;
+    this.index = index;
+    this.treeSize = treeSize;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The queries, and what a round did with them
 // ---------------------------------------------------------------------------------------------
@@ -466,6 +512,16 @@ export type ResidentSeed = {
    * here, and only a host with `seedL1ToL2Message` takes it.
    */
   readonly l1ToL2Messages: L1ToL2Seed;
+  /**
+   * WHERE THE TRANSACTION'S OWN NOTE HASHES START: `parent.noteHashTree.nextAvailableLeafIndex +
+   * k*MAX_NOTE_HASHES_PER_TX`, the index the chain appended its first note hash at (L6). Set when
+   * the replay was given a verified block body, which is where the parent's leaf count comes from;
+   * absent otherwise. `applySeed` pads the resident note-hash tree to it AFTER the placed note
+   * hashes, which all sit below it, so every instance built from this seed runs the transaction's
+   * own appends at the chain's indexes. Part of the seed, not of the loop, so the recording pass
+   * pads exactly as the hydration pass did.
+   */
+  readonly ownNoteHashStart?: number;
   readonly seeded: SeededLeaf[];
   readonly skipped: SkippedQuery[];
 };

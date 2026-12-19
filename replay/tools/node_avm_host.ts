@@ -24,6 +24,7 @@ import { compileAvm, instantiateAvm } from '../../node-host/src/loader.ts';
 import { stepsFromOutcome, type ExecutionStep } from '../../node-host/src/steps.ts';
 import type { ReplayAvmHost, ReplayAvmInstance } from '../src/replay_execution.ts';
 import { l1ToL2HostMethods } from './l1_to_l2_host_methods.ts';
+import { noteHashHostMethods } from './note_hash_host_methods.ts';
 
 /** The four resident tree roots, read back as the module has them. */
 const TREE_ROOTS_EXPORT = 'avm_merkle_db_get_tree_roots';
@@ -86,6 +87,7 @@ export async function createNodeAvmHost(modulePath: string): Promise<ReplayAvmHo
           return lastSteps;
         },
         ...l1ToL2HostMethods(reactor, merkleDb),
+        ...noteHashHostMethods(reactor, merkleDb),
       };
     },
   };
