@@ -49,6 +49,7 @@
 // works AND that a successful fetch returns, so the mechanism is measured in both directions.
 
 import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import { DEFAULT_TRANSIENT_RETRY, httpFetch, withTransientRetry, type TransientRetryPolicy } from './node_transport.ts';
 import type { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 import { createAztecNodeClient } from '@aztec-labs/stdlib/interfaces/client';
 import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client';
@@ -228,8 +229,15 @@ export type ReplayNodeClientOptions = {
   url: string;
   /** Defaults to the pin. A caller passing `{}` is opting OUT of the version check, loudly. */
   expectedProtocolVersion?: Partial<ComponentsVersions>;
-  /** Upstream's `JsonRpcFetch` shape. Defaults to `defaultFetch` with no retries. */
+  /**
+   * Upstream's `JsonRpcFetch` shape. Defaults to `httpFetch` (upstream's request, typed failures).
+   * Whatever it is, it is wrapped in `withTransientRetry`, which retries only the transient
+   * `TransportFailure`s `httpFetch` raises; a supplied fetch that throws anything else (a fixture's
+   * playback miss) is refused on the first occurrence, as before.
+   */
   fetchImpl?: typeof defaultFetch;
+  /** The transient-failure retry policy. Defaults to `DEFAULT_TRANSIENT_RETRY`; `{ attempts: 1 }` turns it off. */
+  transientRetry?: TransientRetryPolicy;
 };
 
 function isComponentsVersionsError(err: unknown): boolean {
@@ -272,7 +280,7 @@ function unwrapTransportFailure(err: unknown): NodeUnreachable | undefined {
 export function createReplayNodeClient(options: ReplayNodeClientOptions): ReplayNodeClient {
   const { url } = options;
   const expected = options.expectedProtocolVersion ?? PINNED_PROTOCOL_VERSION;
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
+  const fetchImpl = withTransientRetry(options.fetchImpl ?? httpFetch(), options.transientRetry ?? DEFAULT_TRANSIENT_RETRY);
 
   const observed: ObservedVersionHeaders = {};
 
