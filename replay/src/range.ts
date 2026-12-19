@@ -27,11 +27,14 @@
 // over a thousand blocks would be a block-ingestion engine whose extra nine hundred and sixty
 // blocks are all `below-finalized`.
 //
-// AND `IntraBlockPredecessorsUnavailable` COSTS NOTHING TODAY, WHICH IS WORTH SAYING PRECISELY
-// BECAUSE IT SOUNDS LIKE IT SHOULD COST A LOT. L2 refuses every transaction after the first in its
-// block. In the windows measured above, **every active block held exactly one transaction**, so the
-// refusal excluded zero of four. It is still a row in the table, and it must be, because the day a
-// block holds two the second one has to be named rather than silently absent.
+// `IntraBlockPredecessorsUnavailable` WAS SAID HERE TO COST NOTHING, AND THAT PREMISE EXPIRED. In
+// the windows measured above every active block held exactly one transaction, so refusing every
+// transaction after the first excluded zero of four. By 2026-12 BlockTracer had filed 11,572 mainnet
+// and 1,820 testnet rows as `not-first-in-block` (counts from the L6 campaign brief). L6 lifts the
+// refusal: a block is replayed in ONE PASS, every transaction in index order against its own
+// intra-block overlay (`intra_block_prestate.ts`), with one body fetch and one boundary report (C2)
+// per block. `IntraBlockPredecessorsUnavailable` remains only for a block whose body cannot be had,
+// and it is still a row, named, never an absence.
 //
 // ────────────────────────────────────────────────────────────────────────────────────────────────
 // FAILURES ARE ISOLATED, AND "ISOLATED" MEANS THE TABLE HAS A ROW, NOT THAT THE ERROR WAS SWALLOWED.
@@ -45,13 +48,27 @@ import type { BlockNumber } from '@aztec-labs/foundation/branded-types';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
 import type { ReplayNodeClient } from './node_client.ts';
-import { fetchSettledTransaction, type SettledTransaction } from './settled_transaction.ts';
+import { fetchIntraBlockBody, fetchSettledTransaction, type SettledTransaction } from './settled_transaction.ts';
 import {
   replaySettledTransaction,
+  type IntraBlockReplayInput,
   type ReplayAvmHost,
   type ReplayOutcome,
 } from './replay_execution.ts';
-import type { HistoricalStateSource } from './historical_state.ts';
+import { IntraBlockPredecessorsUnavailable, type HistoricalStateSource } from './historical_state.ts';
+import {
+  buildIntraBlockOverlay,
+  intraBlockBodyFrom,
+  perturbBodyForControls,
+  readsPredecessorEffects,
+  verifyIntraBlockBody,
+  type BoundaryReport,
+  type IntraBlockBody,
+  type IntraBlockControl,
+  type StateReferenceLike,
+  type TxEffectLike,
+  type VerifiedIntraBlockBody,
+} from './intra_block_prestate.ts';
 
 // ---------------------------------------------------------------------------------------------
 // The window
@@ -101,6 +118,11 @@ export async function readReplayableWindow(client: ReplayNodeClient): Promise<Re
 export const OUTCOME_KINDS = [
   'replayed',
   'below-finalized',
+  /**
+   * LEGACY, NO LONGER PRODUCED (L6). Kept in the closed set so a reader that tallies `byKind`
+   * keeps its keys; a k > 0 transaction now replays against its overlay, and one whose block body
+   * is unavailable is a `failed` row carrying `replay-intra-block-predecessors-unavailable`.
+   */
   'not-first-in-block',
   'no-public-half',
   'failed',
@@ -122,6 +144,32 @@ export type TransactionOutcome = {
   readonly refusalKind: string | undefined;
   readonly detail: string;
   readonly elapsedMs: number;
+  /**
+   * L6, `replayed` rows only: how the overlay was used (`applied` / `empty` / `off`), how many
+   * seeded leaves a predecessor supplied, and — for the controls — whether the replay READ a slot
+   * or nullifier a predecessor wrote. Absent on every other row.
+   */
+  readonly intraBlock?: {
+    readonly overlay: 'applied' | 'off' | 'empty';
+    readonly leavesFromPredecessors: number;
+    readonly readsPredecessorEffects: boolean;
+  };
+};
+
+/**
+ * L6's per-block record: one body fetch, one boundary report (C2), and how many links of the
+ * block's chain of transactions were checked by C1 (`reproduced` replays) against how many
+ * contributed their effects unchecked (private-only, refused, divergent).
+ */
+export type BlockPassReport = {
+  readonly blockNumber: number;
+  readonly transactions: number;
+  readonly boundary:
+    | { readonly status: 'consistent'; readonly report: BoundaryReport }
+    | { readonly status: 'inconsistent'; readonly refusalKind: string; readonly detail: string; readonly checks: readonly string[] }
+    | { readonly status: 'body-unavailable'; readonly detail: string };
+  readonly checkedByC1: number;
+  readonly uncheckedLinks: number;
 };
 
 export type RangeReport = {
@@ -130,6 +178,8 @@ export type RangeReport = {
   readonly blocksWithTransactions: number;
   readonly transactions: number;
   readonly outcomes: readonly TransactionOutcome[];
+  /** L6: one entry per block that held transactions. */
+  readonly blockPasses: readonly BlockPassReport[];
   readonly byKind: Readonly<Record<OutcomeKind, number>>;
   /** THE RATE THE MILESTONE ASKS FOR, and where the time went. */
   readonly elapsedMs: number;
@@ -201,110 +251,49 @@ export async function replayReplayableWindow(
   };
   options.onWindow?.(window);
 
-  // ---- enumerate ----------------------------------------------------------------------------
-  const enumerateStart = Date.now();
-  const found: { blockNumber: number; txIndexInBlock: number; txHash: string; revertCode: number }[] = [];
+  // ---- enumerate, then one pass per block ------------------------------------------------------
+  // L6 MERGES THE TWO PHASES PER BLOCK: the body fetched to enumerate a block IS the body its
+  // overlay is built from, so the block is fetched once. `enumerateMs` keeps the time spent
+  // finding work (the header probes and the body fetches); `replayMs` the rest.
+  const outcomes: TransactionOutcome[] = [];
+  const blockPasses: BlockPassReport[] = [];
+  let enumerateMs = 0;
+  let replayMs = 0;
+  let transactions = 0;
   let blocksWithTransactions = 0;
+  let slowestTransactionMs = 0;
+  const limit = options.maxTransactions ?? Number.POSITIVE_INFINITY;
+
   for (let n = window.from; n <= window.to; n += 1) {
+    const enumerateStart = Date.now();
     const head = await client.getBlock(n as unknown as BlockNumber);
-    if (head === undefined || head === null) continue;
+    if (head === undefined || head === null) { enumerateMs += Date.now() - enumerateStart; continue; }
     // `totalManaUsed` crosses upstream's zod as an `Fr`, not as a number, so it is read through
     // its own `toString()` rather than handed to `BigInt` directly — which is a type error, and was.
     const manaText = String((head as { header?: { totalManaUsed?: unknown } }).header?.totalManaUsed ?? '0');
-    if (manaText === '0' || /^0x0*$/.test(manaText)) continue;
+    if (manaText === '0' || /^0x0*$/.test(manaText)) { enumerateMs += Date.now() - enumerateStart; continue; }
     const full = await client.getBlock(n as unknown as BlockNumber, { includeTransactions: true });
-    const effects = (full as { body?: { txEffects?: unknown[] } } | undefined)?.body?.txEffects ?? [];
-    if (effects.length > 0) blocksWithTransactions += 1;
-    effects.forEach((effect, index) => {
-      const e = effect as { txHash: { toString(): string }; revertCode?: { getCode?: () => number } };
-      found.push({
-        blockNumber: n,
-        txIndexInBlock: index,
-        txHash: e.txHash.toString(),
-        revertCode: e.revertCode?.getCode?.() ?? -1,
-      });
+    const effects = (full as { body?: { txEffects?: TxEffectLike[] } } | undefined)?.body?.txEffects ?? [];
+    enumerateMs += Date.now() - enumerateStart;
+    if (effects.length === 0) continue;
+    blocksWithTransactions += 1;
+    transactions += effects.length;
+    if (outcomes.length >= limit) continue;
+
+    const replayStart = Date.now();
+    const pass = await replayBlockPass(client, host, source, encodeInputs, {
+      blockNumber: n,
+      effects,
+      blockState: (full as { header: { state: unknown } }).header.state as StateReferenceLike,
+      finalized: window.finalized,
+      maxTransactions: limit - outcomes.length,
+      ...(options.onOutcome === undefined ? {} : { onOutcome: options.onOutcome }),
     });
+    replayMs += Date.now() - replayStart;
+    outcomes.push(...pass.outcomes);
+    blockPasses.push(pass.block);
+    for (const o of pass.outcomes) slowestTransactionMs = Math.max(slowestTransactionMs, o.elapsedMs);
   }
-  const enumerateMs = Date.now() - enumerateStart;
-
-  // ---- replay, one row per transaction, failures isolated -------------------------------------
-  const replayStart = Date.now();
-  const outcomes: TransactionOutcome[] = [];
-  let slowestTransactionMs = 0;
-  const limit = options.maxTransactions ?? found.length;
-
-  for (const candidate of found.slice(0, limit)) {
-    const at = Date.now();
-    const base = {
-      txHash: candidate.txHash,
-      blockNumber: candidate.blockNumber,
-      txIndexInBlock: candidate.txIndexInBlock,
-      publishedRevertCode: candidate.revertCode,
-    };
-    const record = (o: Omit<TransactionOutcome, 'elapsedMs'>): void => {
-      const elapsedMs = Date.now() - at;
-      slowestTransactionMs = Math.max(slowestTransactionMs, elapsedMs);
-      const row = { ...o, elapsedMs };
-      outcomes.push(row);
-      options.onOutcome?.(row);
-    };
-
-    // THE PRECONDITION, READ FROM THE WINDOW RATHER THAN DISCOVERED PER TRANSACTION.
-    // Nothing in the enumeration above can produce this today — the loop starts at `from` — and it
-    // is here because a caller may pass an older range, and because the row has to exist for the
-    // table to be honest about what it covers.
-    if (candidate.blockNumber <= window.finalized) {
-      record({ ...base, kind: 'below-finalized', replayedRevertCode: undefined, reproduced: undefined,
-        instructionsExecuted: undefined, refusalKind: undefined,
-        detail: `block ${candidate.blockNumber} is at or below the finalized tip `
-          + `${window.finalized}, so the node has pruned this transaction's BODY while still `
-          + `serving its effect. It is visible and unreplayable.` });
-      continue;
-    }
-    if (candidate.txIndexInBlock !== 0) {
-      record({ ...base, kind: 'not-first-in-block', replayedRevertCode: undefined,
-        reproduced: undefined, instructionsExecuted: undefined,
-        refusalKind: 'replay-intra-block-predecessors-unavailable',
-        detail: `index ${candidate.txIndexInBlock}: the state it saw is the parent block's plus `
-          + `the effects of the transactions before it in the same block, and no node method `
-          + `serves that intermediate view.` });
-      continue;
-    }
-
-    let settled: SettledTransaction;
-    try {
-      settled = await fetchSettledTransaction(client, TxHash.fromString(candidate.txHash),
-        { pinToSettlingBlock: true });
-    } catch (err) {
-      record({ ...base, kind: 'failed', replayedRevertCode: undefined, reproduced: undefined,
-        instructionsExecuted: undefined, refusalKind: kindOf(err), detail: messageOf(err) });
-      continue;
-    }
-
-    if (!settled.publicHalf.present) {
-      record({ ...base, kind: 'no-public-half', replayedRevertCode: undefined, reproduced: undefined,
-        instructionsExecuted: undefined, refusalKind: undefined,
-        detail: settled.publicHalf.reason });
-      continue;
-    }
-
-    let outcome: ReplayOutcome;
-    try {
-      outcome = await replaySettledTransaction(host, source, settled, encodeInputs);
-    } catch (err) {
-      // ISOLATED: the range continues. The row says which transaction and why.
-      record({ ...base, kind: 'failed', replayedRevertCode: undefined, reproduced: undefined,
-        instructionsExecuted: undefined, refusalKind: kindOf(err), detail: messageOf(err) });
-      continue;
-    }
-
-    record({ ...base, kind: 'replayed', replayedRevertCode: outcome.revertCode,
-      reproduced: outcome.verdict.reproduced, instructionsExecuted: outcome.instructionsExecuted,
-      refusalKind: undefined,
-      detail: `${outcome.verdict.matched}/${outcome.verdict.comparisons.length} comparisons matched `
-        + `over ${outcome.rounds.length} hydration round(s)` });
-  }
-  const replayMs = Date.now() - replayStart;
   const elapsedMs = Date.now() - startedAt;
 
   const byKind = Object.fromEntries(OUTCOME_KINDS.map((k) => [k, 0])) as Record<OutcomeKind, number>;
@@ -314,13 +303,198 @@ export async function replayReplayableWindow(
     window,
     blocksScanned: window.blocks,
     blocksWithTransactions,
-    transactions: found.length,
+    transactions,
     outcomes,
+    blockPasses,
     byKind,
     elapsedMs,
     transactionsPerMinute: elapsedMs === 0 ? 0 : (outcomes.length / elapsedMs) * 60000,
     timing: { enumerateMs, replayMs, slowestTransactionMs },
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// L6: one block, every transaction in index order against its own overlay
+// ---------------------------------------------------------------------------------------------
+
+export type BlockPassOptions = {
+  readonly blockNumber: number;
+  /** The block's body, in body order — what `getBlock(n, { includeTransactions: true })` answered. */
+  readonly effects: readonly TxEffectLike[];
+  /** `header.state` of block n, from the same response. */
+  readonly blockState: StateReferenceLike;
+  /** The finalized tip, when known: rows at or below it are `below-finalized`. */
+  readonly finalized?: number;
+  readonly maxTransactions?: number;
+  readonly onOutcome?: (outcome: TransactionOutcome) => void;
+  /**
+   * ONE OF L6's CONTROLS, applied to every k > 0 transaction of the block. EXPORTED FOR THE
+   * CONTROLS AND FOR NOTHING ELSE: `drop-predecessor`, `perturb` and `reorder` perturb the body
+   * before `verifyIntraBlockBody`, which must refuse; `leak-own` builds the overlay from 0..k, which
+   * `own-effects-excluded` must refuse; `overlay-off` replays against the parent alone, which must
+   * mismatch wherever the replay read a predecessor's write. k = 0 is replayed unperturbed.
+   */
+  readonly control?: IntraBlockControl;
+};
+
+/**
+ * Replay every transaction of one block, in index order, each against its own overlay (L6, C3).
+ *
+ * ONE BODY, ONE C2. The body comes in with the call (the range already fetched it); the parent's
+ * header is the one extra call, and the boundary checks run once. If C2 fails, every k > 0 row is
+ * refused with the block's `IntraBlockOverlayInconsistent`, before any of them is replayed;
+ * transaction 0, whose overlay is empty, is replayed as L2 replayed it — its prestate does not
+ * depend on the body.
+ *
+ * Private-only transactions are `no-public-half` rows and still contribute their effects to every
+ * later overlay, because the overlay is built from the body, not from the replays.
+ */
+export async function replayBlockPass(
+  client: ReplayNodeClient,
+  host: ReplayAvmHost,
+  source: HistoricalStateSource,
+  encodeInputs: (settled: SettledTransaction) => Uint8Array,
+  options: BlockPassOptions,
+): Promise<{ readonly outcomes: readonly TransactionOutcome[]; readonly block: BlockPassReport }> {
+  const n = options.blockNumber;
+  const outcomes: TransactionOutcome[] = [];
+
+  // ---- the body, and C2 once for the block -----------------------------------------------------
+  let body: IntraBlockBody | undefined;
+  let verified: VerifiedIntraBlockBody | undefined;
+  let boundary: BlockPassReport['boundary'];
+  let blockRefusal: unknown;
+  const parent = n < 1 ? undefined : await client.getBlockData((n - 1) as unknown as BlockNumber);
+  if (parent === undefined || parent === null) {
+    const detail = `getBlockData(${n - 1}) — the parent's header — returned nothing`;
+    boundary = { status: 'body-unavailable', detail };
+    blockRefusal = new IntraBlockPredecessorsUnavailable('(each transaction after the first)', n, -1, detail);
+  } else {
+    body = intraBlockBodyFrom({
+      blockNumber: n, txEffects: options.effects,
+      parentState: parent.header.state as unknown as StateReferenceLike, blockState: options.blockState,
+    });
+    try {
+      verified = await verifyIntraBlockBody(client, body);
+      boundary = { status: 'consistent', report: verified.report };
+    } catch (err) {
+      blockRefusal = err;
+      boundary = { status: 'inconsistent', refusalKind: kindOf(err), detail: messageOf(err),
+        checks: ((err as { failures?: { check: string }[] }).failures ?? []).map((f) => f.check) };
+    }
+  }
+
+  const limit = options.maxTransactions ?? options.effects.length;
+  for (const [index, effect] of options.effects.entries()) {
+    if (outcomes.length >= limit) break;
+    const at = Date.now();
+    const e = effect as unknown as { txHash: { toString(): string }; revertCode?: { getCode?: () => number } };
+    const base = {
+      txHash: e.txHash.toString(),
+      blockNumber: n,
+      txIndexInBlock: index,
+      publishedRevertCode: e.revertCode?.getCode?.() ?? -1,
+    };
+    const record = (o: Omit<TransactionOutcome, 'elapsedMs'>): void => {
+      const row = { ...o, elapsedMs: Date.now() - at };
+      outcomes.push(row);
+      options.onOutcome?.(row);
+    };
+    const refused = (err: unknown) => record({ ...base, kind: 'failed', replayedRevertCode: undefined,
+      reproduced: undefined, instructionsExecuted: undefined, refusalKind: kindOf(err), detail: messageOf(err) });
+
+    // THE PRECONDITION, READ FROM THE WINDOW RATHER THAN DISCOVERED PER TRANSACTION.
+    if (options.finalized !== undefined && n <= options.finalized) {
+      record({ ...base, kind: 'below-finalized', replayedRevertCode: undefined, reproduced: undefined,
+        instructionsExecuted: undefined, refusalKind: undefined,
+        detail: `block ${n} is at or below the finalized tip ${options.finalized}, so the node has `
+          + `pruned this transaction's BODY while still serving its effect. It is visible and unreplayable.` });
+      continue;
+    }
+    // A block-level refusal applies to every k > 0 row, BEFORE it is replayed.
+    if (index > 0 && verified === undefined) {
+      refused(blockRefusal instanceof IntraBlockPredecessorsUnavailable
+        ? new IntraBlockPredecessorsUnavailable(base.txHash, n, index, blockRefusal.reason)
+        : blockRefusal);
+      continue;
+    }
+
+    let settled: SettledTransaction;
+    try {
+      settled = await fetchSettledTransaction(client, TxHash.fromString(base.txHash), { pinToSettlingBlock: true });
+    } catch (err) { refused(err); continue; }
+
+    if (!settled.publicHalf.present) {
+      record({ ...base, kind: 'no-public-half', replayedRevertCode: undefined, reproduced: undefined,
+        instructionsExecuted: undefined, refusalKind: undefined,
+        detail: `${settled.publicHalf.reason} Its effects still feed every later transaction's overlay.` });
+      continue;
+    }
+
+    let intraBlock: IntraBlockReplayInput | undefined;
+    try {
+      intraBlock = verified === undefined ? undefined
+        : await controlledInput(client, verified, body!, index, index === 0 ? undefined : options.control);
+    } catch (err) { refused(err); continue; }
+
+    let outcome: ReplayOutcome;
+    try {
+      outcome = await replaySettledTransaction(host, source, settled, encodeInputs,
+        intraBlock === undefined ? {} : { intraBlock });
+    } catch (err) {
+      // ISOLATED: the block continues. The row says which transaction and why.
+      refused(err);
+      continue;
+    }
+
+    const reads = body === undefined || index === 0 ? { slots: [], nullifiers: [] }
+      : readsPredecessorEffects(buildIntraBlockOverlay(body, index), outcome.seed);
+    record({ ...base, kind: 'replayed', replayedRevertCode: outcome.revertCode,
+      reproduced: outcome.verdict.reproduced, instructionsExecuted: outcome.instructionsExecuted,
+      refusalKind: undefined,
+      detail: `${outcome.verdict.matched}/${outcome.verdict.comparisons.length} comparisons matched `
+        + `over ${outcome.rounds.length} hydration round(s)`,
+      intraBlock: {
+        overlay: outcome.intraBlock.overlay,
+        leavesFromPredecessors: outcome.intraBlock.leaves.length,
+        readsPredecessorEffects: reads.slots.length + reads.nullifiers.length > 0,
+      } });
+  }
+
+  const checkedByC1 = outcomes.filter((o) => o.kind === 'replayed' && o.reproduced === true).length;
+  return {
+    outcomes,
+    block: {
+      blockNumber: n,
+      transactions: options.effects.length,
+      boundary,
+      checkedByC1,
+      uncheckedLinks: options.effects.length - checkedByC1,
+    },
+  };
+}
+
+/**
+ * The replay input for transaction k, with the requested control applied. The three body controls
+ * go back through `verifyIntraBlockBody`, so their refusal is C2's own and not a second code path.
+ */
+async function controlledInput(
+  client: ReplayNodeClient,
+  verified: VerifiedIntraBlockBody,
+  body: IntraBlockBody,
+  index: number,
+  control: IntraBlockControl | undefined,
+): Promise<IntraBlockReplayInput> {
+  switch (control) {
+    case undefined:
+      return { verified };
+    case 'overlay-off':
+      return { verified, overlayForControls: 'off' };
+    case 'leak-own':
+      return { verified, includeOwnEffectsForControls: true };
+    default:
+      return { verified: await verifyIntraBlockBody(client, perturbBodyForControls(body, index, control)) };
+  }
 }
 
 /** A thrown value's own discriminant, never a message parsed for one. */
