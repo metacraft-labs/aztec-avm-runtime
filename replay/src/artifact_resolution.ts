@@ -117,6 +117,7 @@
 import type { ContractClassPublic } from '@aztec-labs/stdlib/contract';
 
 import type { DebugInfoLike, SourceFile } from '../../ct-host/src/source_map.ts';
+import { isAdmittedForDisplay } from './source_display_releases.ts';
 
 // ---------------------------------------------------------------------------------------------
 // The shapes
@@ -140,6 +141,9 @@ export const VERIFICATION_FAULTS = [
   'bytecode-mismatch',
   'class-id-mismatch',
   'undecodable-debug-symbols',
+  // No loader is declared for the release's major version (see `ArtifactLoaders`). Refused rather
+  // than read with another major's stdlib, which can misread the artifact or fail to load it.
+  'no-loader-for-release',
 ] as const;
 export type VerificationFault = (typeof VERIFICATION_FAULTS)[number];
 
@@ -276,6 +280,12 @@ export interface VerifiedArtifact {
    * does not cover it. The second case is the one `debug-conflict` refuses.
    */
   readonly debugDigest: string;
+  /**
+   * The stdlib release whose loader and hash functions verified this candidate, `{name, version,
+   * integrity}` from the lockfile that pins it, or `null` when the caller passed one
+   * `ArtifactCrypto` rather than {@link ArtifactLoaders}.
+   */
+  readonly verifiedWith: ArtifactPin | null;
 }
 
 /**
@@ -298,6 +308,10 @@ interface ResolvedFields {
   readonly agreeingDistributors: readonly string[];
   /** Distinct source types whose verified artifacts share that digest; corroboration counts these. */
   readonly agreeingSourceTypes: readonly ArtifactSourceType[];
+  /** The stdlib release that verified the reported artifact, or `null` (one bare crypto). */
+  readonly verifiedWith: ArtifactPin | null;
+  /** {@link admittedOf}: this runtime's admission, decided once by {@link resolveContractArtifact}. */
+  readonly admitted?: boolean;
   readonly rejected: readonly RejectedCandidate[];
   readonly reason: string;
 }
@@ -336,6 +350,7 @@ export type ArtifactResolution =
   | BytecodeLevelResolution
   | {
       readonly resolved: false;
+      readonly admitted?: false;
       readonly address: string;
       readonly contractClassId: string;
       readonly rejected: readonly RejectedCandidate[];
@@ -422,6 +437,57 @@ export interface ArtifactCrypto {
   sha256Hex: (bytes: Uint8Array) => string;
 }
 
+/** One stdlib release's {@link ArtifactCrypto}, and the pin of the release it is bound to. */
+export interface ArtifactLoader {
+  readonly crypto: ArtifactCrypto;
+  readonly verifiedWith: ArtifactPin;
+}
+
+/**
+ * THE LOADER FOR EACH ARTIFACT RELEASE, BY MAJOR VERSION, AS A CLOSED MAP.
+ *
+ * A protocol-contracts release is read with the stdlib of its own major version: the 6.x stdlib
+ * cannot load a 5.x artifact (its storage-layout reader expects the 6.x `outputs.globals` shape and
+ * throws on the 5.x one), so one stdlib for every candidate refuses every older release by
+ * construction. A `pinned-package` candidate is read with `byMajor.get(major of its pin's
+ * version)`; any other candidate (an explorer's, an unpinned package's) carries no release to key
+ * on and is read with `byMajor.get(unpinnedMajor)`, the stdlib this tree runs. A major with no entry
+ * is REFUSED as `no-loader-for-release`, never defaulted to another one.
+ */
+export interface ArtifactLoaders {
+  readonly byMajor: ReadonlyMap<number, ArtifactLoader>;
+  readonly unpinnedMajor: number;
+}
+
+/** The major version of an exact `x.y.z[-pre]` version string, or `null`. */
+export function majorOf(version: string): number | null {
+  const m = /^(\d+)\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.exec(version);
+  return m === null ? null : Number(m[1]);
+}
+
+const isLoaders = (x: ArtifactCrypto | ArtifactLoaders): x is ArtifactLoaders =>
+  (x as ArtifactLoaders).byMajor instanceof Map;
+
+/**
+ * The loader a candidate is verified with, or why there is none. With a bare `ArtifactCrypto`
+ * every candidate is read with it, exactly as before loaders existed.
+ */
+export function loaderFor(
+  candidate: ArtifactCandidate,
+  loaders: ArtifactCrypto | ArtifactLoaders,
+): { crypto: ArtifactCrypto; verifiedWith: ArtifactPin | null } | { refused: string } {
+  if (!isLoaders(loaders)) return { crypto: loaders, verifiedWith: null };
+  const pinned = sourceTypeOf(candidate) === 'pinned-package' && isArtifactPin(candidate.pin);
+  const major = pinned ? majorOf(candidate.pin!.version) : loaders.unpinnedMajor;
+  const loader = major === null ? undefined : loaders.byMajor.get(major);
+  if (loader === undefined) {
+    return { refused: `no loader is declared for ${pinned
+      ? `release ${candidate.pin!.name}@${candidate.pin!.version} (major ${major ?? 'unparsable'})`
+      : `major ${major}`}; declared majors: ${[...loaders.byMajor.keys()].sort().join(', ') || 'none'}` };
+  }
+  return loader;
+}
+
 /**
  * Verify one candidate against one class. Returns the artifact, or the fault that stopped it.
  *
@@ -434,6 +500,7 @@ export async function verifyCandidate(
   candidate: ArtifactCandidate,
   contractClass: ContractClassPublicLike,
   crypto: ArtifactCrypto,
+  verifiedWith: ArtifactPin | null = null,
 ): Promise<VerifiedArtifact | RejectedCandidate> {
   const reject = (fault: VerificationFault, detail: string): RejectedCandidate => ({
     distributor: candidate.distributor,
@@ -560,6 +627,7 @@ export async function verifyCandidate(
     debugInfo,
     files,
     debugDigest: debugDigestOf(debugInfo, files, crypto),
+    verifiedWith,
   };
 }
 
@@ -626,8 +694,23 @@ export async function resolveContractArtifact(
   address: string,
   contractClass: ContractClassPublicLike,
   providers: readonly ArtifactProvider[],
-  crypto: ArtifactCrypto,
+  crypto: ArtifactCrypto | ArtifactLoaders,
   options: ResolveOptions = {},
+): Promise<ArtifactResolution> {
+  // THE ADMISSION IS DECIDED HERE, ONCE, AND RECORDED ON THE RESOLUTION. Every admission fact a
+  // recording or a capture states (the report's `admitted`, a bundle, a class binding, the
+  // container's `admitted=yes|no`) and every filter that withholds debug information reads this
+  // one value through `admittedOf`, so none of them can come to a different answer.
+  const r = await resolveUnrecorded(address, contractClass, providers, crypto, options);
+  return { ...r, admitted: admissionOf(r) } as ArtifactResolution;
+}
+
+async function resolveUnrecorded(
+  address: string,
+  contractClass: ContractClassPublicLike,
+  providers: readonly ArtifactProvider[],
+  crypto: ArtifactCrypto | ArtifactLoaders,
+  options: ResolveOptions,
 ): Promise<ArtifactResolution> {
   const candidates: ArtifactCandidate[] = [];
   for (const provider of providers) {
@@ -649,7 +732,13 @@ export async function resolveContractArtifact(
   const verified: VerifiedArtifact[] = [];
   const rejected: RejectedCandidate[] = [];
   for (const candidate of candidates) {
-    const outcome = await verifyCandidate(candidate, contractClass, crypto);
+    const loader = loaderFor(candidate, crypto);
+    if ('refused' in loader) {
+      rejected.push({ distributor: candidate.distributor, origin: candidate.origin,
+        fault: 'no-loader-for-release', detail: loader.refused });
+      continue;
+    }
+    const outcome = await verifyCandidate(candidate, contractClass, loader.crypto, loader.verifiedWith);
     if ('fault' in outcome) rejected.push(outcome);
     else verified.push(outcome);
   }
@@ -735,6 +824,8 @@ export async function resolveContractArtifact(
     agreeingSourceTypes,
     rejected,
     reason,
+    // The stdlib release that verified the reported artifact; see `VerifiedArtifact.verifiedWith`.
+    verifiedWith: chosen.verifiedWith,
   };
   if (binding !== 'unbound' && bindingRefusal === null) {
     // `chosen` is a pinned-package candidate whenever the binding is pinned-package (see the sort
@@ -785,11 +876,34 @@ export function sourceLevelResolutions(
   return resolutions.filter(isSourceLevel);
 }
 
+/**
+ * THE ONE ADMISSION DECISION for a resolution: resolved, source level and admitted by the
+ * source-display list (`source_display_releases.ts` `isAdmittedForDisplay`). Every record that
+ * states admission (the report's `admitted`, a bundle's, a class binding's, the container's
+ * `admitted=yes|no`) and every filter that withholds debug information (bundles, source maps, Noir
+ * frames) calls this, so a recorded admission and the debug data recorded beside it cannot differ.
+ * A consumer that shows source requires its own list to admit the class too; this is the runtime's
+ * half of that intersection.
+ */
+export function admissionOf(resolution: ArtifactResolution): boolean {
+  return isSourceLevel(resolution) && isAdmittedForDisplay(resolution);
+}
+
+/**
+ * The admission {@link resolveContractArtifact} recorded on a resolution. A resolution that carries
+ * none (one built by hand) is NOT admitted: fail closed.
+ */
+export function admittedOf(resolution: ArtifactResolution): boolean {
+  return resolution.admitted === true;
+}
+
 /** One contract class's published source, keyed by class id. */
 export interface SourceBundle {
   readonly address: string;
   /** The class id, which is the chain's code hash. */
   readonly codeHash: string;
+  /** Always `true`: a bundle exists only for a class {@link admissionOf} admits. */
+  readonly admitted: true;
   readonly artifactHash: string;
   readonly origin: string;
   readonly shape: ArtifactKeyShape;
@@ -805,7 +919,13 @@ export interface SourceBundle {
 }
 
 /**
- * The source bundles a recording publishes: one per source-level class, none for an unbound one.
+ * The source bundles a recording publishes: one per source-level class that the source-display
+ * list ADMITS (`source_display_releases.ts` `isAdmittedForDisplay`), none for any other.
+ *
+ * ADMISSION IS APPLIED HERE, NOT BY THE CALLER, so no caller can publish a bundle the recording
+ * would not show. A class bound by a release that is not on the list (SEC-962) is recorded with
+ * the recorder's own frames only; a bundle for it would publish its source text, paths, origin and
+ * pin beside a trace that names none of them.
  *
  * **KEYED BY CLASS ID AND NOT BY ADDRESS**, because the class id is the chain's code hash: two
  * instances of one class run the same bytecode and must not each publish a copy of its source.
@@ -813,9 +933,10 @@ export interface SourceBundle {
  * rewritten, because they are the exact strings the container interned.
  */
 export function sourceBundlesFor(resolutions: readonly ArtifactResolution[]): SourceBundle[] {
-  return sourceLevelResolutions(resolutions).map(r => ({
+  return sourceLevelResolutions(resolutions).filter(admittedOf).map(r => ({
     address: r.address,
     codeHash: r.contractClassId,
+    admitted: true as const,
     artifactHash: r.artifact.artifactHash,
     origin: r.artifact.origin,
     shape: r.artifact.shape,
@@ -839,12 +960,14 @@ export interface ClassBinding {
   readonly binding: ArtifactBinding;
   readonly bindingRefusal: BindingRefusal | null;
   readonly pin: ArtifactPin | null;
+  /** {@link admissionOf}: whether this runtime admitted the class's debug information. */
+  readonly admitted: boolean;
 }
 
 /** The binding of every resolved class, for the records that describe a class without its source. */
 export function classBindingsFor(resolutions: readonly ArtifactResolution[]): ClassBinding[] {
   return resolutions.flatMap(r => (r.resolved
     ? [{ address: r.address, contractClassId: r.contractClassId, binding: r.binding,
-      bindingRefusal: r.bindingRefusal, pin: r.pin }]
+      bindingRefusal: r.bindingRefusal, pin: r.pin, admitted: admittedOf(r) }]
     : []));
 }

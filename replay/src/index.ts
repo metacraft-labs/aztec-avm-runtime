@@ -224,7 +224,9 @@ export {
   RUNG_FUNCTION_VALUE,
   RUNG_SOURCE_VALUE,
   STEP_STREAM_FAULTS,
+  ContractSourceNotAdmitted,
   ContractSourceNotBound,
+  admittedForRecording,
   bindingRecordOf,
   buildSettledRecording,
   contractSourcesFor,
@@ -241,10 +243,23 @@ export {
 // ---- L5 --------------------------------------------------------------------------------------
 
 export {
+  SOURCE_DISPLAY_DERIVED_FROM,
+  SOURCE_DISPLAY_FORMAT,
+  SOURCE_DISPLAY_RELEASES,
+  isAdmittedForDisplay,
+  isAdmittedPin,
+  type SourceDisplayRelease,
+} from './source_display_releases.ts';
+
+export {
   ARTIFACT_BINDINGS,
   ARTIFACT_KEY_SHAPES,
   ARTIFACT_SOURCE_TYPES,
   BINDING_REFUSALS,
+  admissionOf,
+  admittedOf,
+  loaderFor,
+  majorOf,
   SOURCE_CORROBORATION,
   SOURCE_LEVEL_BINDINGS,
   VERIFICATION_FAULTS,
@@ -263,6 +278,8 @@ export {
   type ArtifactBinding,
   type ArtifactCandidate,
   type ArtifactCrypto,
+  type ArtifactLoader,
+  type ArtifactLoaders,
   type ArtifactKeyShape,
   type ArtifactPin,
   type ArtifactProvider,

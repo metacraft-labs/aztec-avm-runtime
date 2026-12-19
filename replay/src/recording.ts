@@ -118,6 +118,7 @@ import type { StepPosition } from '../../ct-host/src/abi.ts';
 
 import {
   SOURCE_LEVEL_BINDINGS,
+  admittedOf,
   sourceLevelResolutions,
   type ArtifactBinding,
   type ArtifactPin,
@@ -127,6 +128,7 @@ import {
   type SourceCorroboration,
 } from './artifact_resolution.ts';
 import { PINNED_PROTOCOL_VERSION } from './pinned_protocol_version.ts';
+import { isAdmittedForDisplay } from './source_display_releases.ts';
 import type { SettledTransaction } from './settled_transaction.ts';
 import type { ReplayOutcome } from './replay_execution.ts';
 
@@ -273,6 +275,60 @@ export class ContractSourceNotBound extends Error {
   }
 }
 
+/**
+ * A bound contract source handed to {@link buildSettledRecording} whose pin is not on the
+ * source-display list (`source_display_releases.ts`).
+ *
+ * Only a class whose resolution states `binding: 'pinned-package'` with a pin exactly equal to a
+ * listed release may carry Noir function names, source paths and lines into a recording (SEC-962).
+ * A bound class from any other release is recorded with the recorder's own frames only. Build the
+ * list with {@link contractSourcesFor}, which leaves such a class out, so that its paths are never
+ * interned into the writer either; reaching this refusal means a source list was built by hand.
+ */
+export class ContractSourceNotAdmitted extends Error {
+  readonly kind = 'replay-contract-source-not-admitted' as const;
+  readonly address: string;
+
+  constructor(address: string) {
+    super(
+      `refusing to position the steps of contract ${address}: its source is bound but its pin is `
+        + 'not a release on the source-display list, so its debug information may not be recorded. '
+        + 'Build the source list with contractSourcesFor, which records such a class at the '
+        + 'bytecode level.',
+    );
+    this.name = 'ContractSourceNotAdmitted';
+    this.address = address;
+  }
+}
+
+/**
+ * A class recorded as admitted (`ClassBinding.admitted`) handed to {@link buildSettledRecording}
+ * without its source. Writing it would put `admitted=yes` in the container beside no Noir names, so
+ * the recorded admission and the recorded debug data would disagree; refused before anything is
+ * written.
+ */
+export class AdmissionRecordsDisagree extends Error {
+  readonly kind = 'replay-admission-records-disagree' as const;
+  readonly address: string;
+
+  constructor(address: string) {
+    super(`contract ${address} is recorded as admitted but its source was not handed in; build the `
+      + 'sources with contractSourcesFor and the bindings with classBindingsFor over the same resolutions.');
+    this.name = 'AdmissionRecordsDisagree';
+    this.address = address;
+  }
+}
+
+/**
+ * The resolutions whose debug information a recording may carry: source level
+ * ({@link sourceLevelResolutions}) AND admitted by the source-display list
+ * ({@link isAdmittedForDisplay}). The session rung, the source maps and so the container's path
+ * table are decided over these and nothing wider.
+ */
+export function admittedForRecording<R extends ArtifactResolution>(resolutions: readonly R[]): R[] {
+  return resolutions.filter(admittedOf);
+}
+
 /** Whether a contract source may position steps: a source-level binding and no refusal. */
 export function isBoundContractSource(source: {
   readonly binding?: unknown;
@@ -359,13 +415,21 @@ export interface ResolvedContractSource {
   readonly pin: ArtifactPin | null;
   /** `npm:@aztec/protocol-contracts@… FeeJuice`, for the provenance record. */
   readonly origin: string;
+  /**
+   * The admission the resolver recorded (`artifact_resolution.ts` `admittedOf`), copied, never
+   * re-derived; the container's `admitted=` is written from it.
+   */
+  readonly admitted: boolean;
 }
 
 /**
- * The source maps a recording is built with: one per class whose debug information is bound.
+ * The source maps a recording is built with: one per class whose debug information is bound AND
+ * admitted by the source-display list ({@link admittedForRecording}).
  *
  * An `unbound` class (an explorer's artifact alone, or a `debug-conflict`) gets NO map, so its steps
  * carry no source position and its rung stays at the bytecode level; its bytecode is still proved.
+ * A bound class whose pin is not a listed release gets no map either, and `makeMap` is never called
+ * for it, so none of its source paths is interned into the writer.
  * `makeMap` builds the map over the artifact's own `debug_symbols` and `file_map`, interning into
  * the session's writer; it is injected because the map needs an open writer and this module does
  * not construct one.
@@ -378,7 +442,7 @@ export function contractSourcesFor(
     files: ReadonlyMap<number, SourceFile>,
   ) => ContractSourceMap,
 ): ResolvedContractSource[] {
-  return sourceLevelResolutions(resolutions).map(r => ({
+  return admittedForRecording(sourceLevelResolutions(resolutions)).map(r => ({
     address: r.address,
     map: makeMap(r.artifact.debugInfo, r.artifact.bytecode.length, r.artifact.files),
     proof: r.reason,
@@ -387,6 +451,7 @@ export function contractSourcesFor(
     bindingRefusal: r.bindingRefusal,
     pin: r.pin,
     origin: r.artifact.origin,
+    admitted: admittedOf(r),
   }));
 }
 
@@ -531,6 +596,23 @@ export function buildSettledRecording(
   for (const source of sources) {
     if (!isBoundContractSource(source)) {
       throw new ContractSourceNotBound(source.address, source.binding, source.bindingRefusal);
+    }
+  }
+  // …and a bound source whose pin is not on the source-display list is refused the same way: its
+  // Noir names, paths and lines may not reach the container's function, path or event tables.
+  for (const source of sources) {
+    if (source.admitted !== true || !isAdmittedForDisplay(source)) {
+      throw new ContractSourceNotAdmitted(source.address);
+    }
+  }
+  // …and the two records of admission must agree: a class recorded as admitted gets its source in
+  // this recording, so `admitted=yes` and its Noir names are written together or not at all.
+  {
+    const withSource = new Set(sources.map(s => normaliseAddress(s.address)));
+    for (const b of bindings) {
+      if (b.admitted === true && !withSource.has(normaliseAddress(b.address))) {
+        throw new AdmissionRecordsDisagree(b.address);
+      }
     }
   }
 
@@ -836,16 +918,25 @@ export function buildSettledRecording(
       ...contractRungs.map((c) => {
         const source = sourceByAddress.get(normaliseAddress(c.address));
         if (source !== undefined) {
+          // `admitted=` is the resolver's recorded admission, copied onto the source; a source whose
+          // record is not `true` was refused above, so this and the Noir names are the same fact.
           return `${c.address} rung=${c.rung} artifact=${source.origin} `
             + `corroboration=${source.corroboration} ${bindingRecordOf(source)} `
+            + `admitted=${source.admitted === true ? 'yes' : 'no'} `
             + `steps=${c.positioned}/${c.steps}`;
         }
         // A class whose bytecode was proved and whose debug information is not bound: its binding
         // is the resolver's, stated rather than left to be read as "nothing was proved".
         const bound = bindingByAddress.get(normaliseAddress(c.address));
-        return bound === undefined
-          ? `${c.address} rung=${c.rung} artifact=NONE-PROVED`
-          : `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY ${bindingRecordOf(bound)}`;
+        if (bound === undefined) return `${c.address} rung=${c.rung} artifact=NONE-PROVED admitted=no`;
+        // A class with no source in this recording carries no debug information in it; its
+        // recorded admission is `no` (a recorded `yes` without a source was refused above). A bound one states its address and its binding word
+        // and nothing else: no pin, no origin, nothing taken from its artifact.
+        const admittedWord = bound.admitted === true ? 'yes' : 'no';
+        if (bound.binding !== 'unbound') {
+          return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY binding=${bound.binding} admitted=${admittedWord}`;
+        }
+        return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY ${bindingRecordOf(bound)} admitted=${admittedWord}`;
       }),
       'NOTE: artifactHash commits to the contract\'s function trees and metadata — the preimage is '
         + 'private_functions_artifact_tree_root, utility_functions_artifact_tree_root and '
@@ -857,6 +948,9 @@ export function buildSettledRecording(
         + 'that release and its sha512; the artifact= origin is descriptive and does not establish '
         + 'the binding. A class whose bytecode was proved and whose debug information is not bound '
         + 'is artifact=BYTECODE-ONLY binding=unbound and is recorded at the bytecode level. '
+        + 'Debug information is recorded only for a pinned-package class whose pin is a release on '
+        + 'the source-display list; a bound class from any other release is artifact=BYTECODE-ONLY '
+        + 'admitted=no and is recorded with the recorder\'s own frames only. '
         + 'corroboration=corroborated means two source types (a pinned package and an explorer) '
         + 'served the same debug_symbols and file_map; corroboration=single-distributor means one did.',
     ].join(' || '));

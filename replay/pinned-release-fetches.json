@@ -1,0 +1,33 @@
+{
+  "_comment": [
+    "PACKAGE RELEASES THIS REPOSITORY PINS AS A FIXED-OUTPUT FETCH OF THE REGISTRY TARBALL, NOT AS",
+    "AN npm INSTALL. Reviewed by hand; nothing derives it from registry metadata at build time.",
+    "",
+    "Each entry is the registry's canonical tarball URL for one exact release and the sha512",
+    "integrity the registry publishes for that tarball (the `dist.integrity` npm writes into a",
+    "package-lock.json). nix/pinned-release-fetches.nix fetches each `resolved` with `integrity` as",
+    "its fixed-output hash, so a tarball whose bytes differ fails the fetch, and unpacks only",
+    "`package.json` and `artifacts/*.json` from it. No file of the tarball is executed: there is no",
+    "install, no lifecycle script and no build step.",
+    "",
+    "replay/tools/artifact_sources.mjs `pinnedReleaseFetches` reads the unpacked tree the dev shell",
+    "names in AZTEC_PINNED_RELEASE_FETCHES and offers each release's artifacts as candidates of",
+    "source type `pinned-package` with the pin `{name, version, integrity}` below. The pin decides",
+    "nothing by itself: every candidate still has to reproduce the chain's class three ways.",
+    "",
+    "Why a fetch and not an install: a release an older network ran is not one this tree installs",
+    "(replay/ is on @aztec-labs/* 6.0.0), and the class that network registered is reproduced only",
+    "by that release's artifacts. `@aztec/protocol-contracts@5.3.0-nightly.20260819` reproduces",
+    "FeeJuice class 0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4, the class",
+    "replay/fixtures/chain_contract_classes.json records for testnet and mainnet (SEC-962)."
+  ],
+  "format": "aztec-avm-runtime/pinned-release-fetches@1",
+  "releases": [
+    {
+      "name": "@aztec/protocol-contracts",
+      "version": "5.3.0-nightly.20260819",
+      "resolved": "https://registry.npmjs.org/@aztec/protocol-contracts/-/protocol-contracts-5.3.0-nightly.20260819.tgz",
+      "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg=="
+    }
+  ]
+}

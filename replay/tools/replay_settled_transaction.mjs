@@ -55,6 +55,7 @@ import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 import {
   RUNG_BYTECODE_VALUE,
   RUNG_SOURCE_VALUE,
+  admittedForRecording,
   buildSettledRecording,
   classBindingsFor,
   contractSourcesFor,
@@ -63,19 +64,19 @@ import {
   encodeReplayInputs,
   fetchSettledTransaction,
   fetchVerifiedIntraBlockBody,
-  isSourceLevel,
   recordingIdFor,
   recordingPass,
   replaySettledTransaction,
   resolveContractArtifact,
-  sourceBundlesFor,
   sourceLevelResolutions,
 } from '../src/index.ts';
 import { CtWriter, ContractSourceMap, instantiateCtWriter, resolveTracingConfig,
   WRITER_PATH_B_NIM } from '../../ct-host/src/index.ts';
-import { artifactCrypto, contractClassPublicLike, liveChainProviders }
+import { artifactLoaders, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
 import { COMPONENTS_VERSION_FIELDS } from '../src/pinned_protocol_version.ts';
+import { artifactReportEntryFor, sourcesDocumentFor } from './capture_outputs.mjs';
+import { runtimeIdentity } from './runtime_identity.mjs';
 import { createNodeAvmHost } from './node_avm_host.ts';
 import {
   bodyStoreFetch,
@@ -322,13 +323,19 @@ if (ctOut) {
   // this loop asked for artifacts over the declared set alone, so a discovered contract was
   // unresolvable by construction however well published its source was. The replay has already
   // run by this point, so `outcome.seed.contracts` is exactly the set discovery found.
+  // ONE LOADER PER ARTIFACT RELEASE MAJOR (`artifact_sources.mjs` `artifactLoaders`): a 5.x
+  // release is read with a 5.x stdlib, a 6.x one exactly as before, and any other major is refused.
+  const loaders = await artifactLoaders();
+  for (const [major, why] of Object.entries(loaders.absent)) {
+    console.error(`replay: no ${major}.x artifact loader, so ${major}.x releases are refused: ${why}`);
+  }
   for (const contract of [...settled.contracts, ...outcome.seed.contracts.values()]) {
     if (!contract.resolved || contract.contractClass === undefined) continue;
     const resolution = await resolveContractArtifact(
       contract.address,
       contractClassPublicLike(contract.contractClass),
       providers,
-      artifactCrypto,
+      loaders,
     );
     artifactResolutions.push(resolution);
     console.error(`replay: artifact ${contract.address.slice(0, 14)}… class `
@@ -346,7 +353,9 @@ if (ctOut) {
 // SOURCE LEVEL ONLY FOR A BOUND CLASS. A class whose bytecode was proved but whose debug
 // information is `unbound` (an explorer's artifact alone, or a `debug-conflict`) is recorded at the
 // bytecode level: it contributes nothing to the session rung, gets no source map and no bundle.
-const anythingResolved = sourceLevelResolutions(artifactResolutions).length > 0;
+// And only for an ADMITTED one: a bound class whose pin is not on the source-display list is
+// recorded at the bytecode level too, so it does not open the session at rung 1 either.
+const anythingResolved = admittedForRecording(sourceLevelResolutions(artifactResolutions)).length > 0;
 
 let recording = null;
 if (ctOut) {
@@ -421,16 +430,16 @@ if (ctOut) {
 
   // ---- L5: THE SOURCE BUNDLE, KEYED BY CONTRACT CLASS ID ---------------------------------------
   //
-  // Written only for contracts whose debug information is BOUND (`sourceBundlesFor`, which keys by
+  // Written only for contracts whose debug information is BOUND and ADMITTED (`sourceBundlesFor`, which keys by
   // class id and keeps the artifact's own paths — see its doc). A bundle for an unbound class would
   // be source text nothing has bound to the deployed code, published beside a trace.
   if (sourcesPath) {
-    const bundles = sourceBundlesFor(artifactResolutions);
-    await writeFile(sourcesPath, `${JSON.stringify({
-      txHash: settled.txHash,
-      sourceLevel: recording.sourceLevel,
-      bundles,
-    }, null, 2)}\n`);
+    // Admitted classes only (`sourceBundlesFor` applies the source-display list); the file is
+    // still written, with an empty `bundles`, when no class is admitted.
+    const sourcesDoc = sourcesDocumentFor({
+      txHash: settled.txHash, sourceLevel: recording.sourceLevel, resolutions: artifactResolutions });
+    const { bundles } = sourcesDoc;
+    await writeFile(sourcesPath, `${JSON.stringify(sourcesDoc, null, 2)}\n`);
     console.error(`replay: wrote ${sourcesPath} — ${bundles.length} source bundle(s), `
       + `${bundles.reduce((n, b) => n + Object.keys(b.files).length, 0)} file(s)`);
   }
@@ -477,6 +486,8 @@ if (capturePath) {
 
 // ---- the report -------------------------------------------------------------------------------
 const report = {
+  // Which revision of this runtime made the decisions below (binding, pin, admission).
+  runtime: runtimeIdentity(),
   txHash: settled.txHash,
   l2BlockNumber: settled.l2BlockNumber,
   preStateReadAt: settled.l2BlockNumber - 1,
@@ -515,29 +526,7 @@ const report = {
   // L5: THE RESOLUTION ITSELF, INCLUDING EVERY REJECTION. A capture that recorded only successes
   // could not tell "we did not look" from "we looked and nothing matched", and the second is the
   // sentence a transaction page has to be able to say.
-  artifacts: artifactResolutions.map(r => (r.resolved
-    ? {
-      address: r.address, contractClassId: r.contractClassId, resolved: true,
-      origin: r.artifact.origin, shape: r.artifact.shape,
-      artifactHash: r.artifact.artifactHash, debugDigest: r.artifact.debugDigest,
-      // The binding and, for pinned-package, the lockfile pin: the resolver's one decision for
-      // this class. `origin` above is descriptive and the same for a pinned and an unpinned release.
-      binding: r.binding, bindingRefusal: r.bindingRefusal, pin: r.pin,
-      corroboration: r.corroboration,
-      agreeingDistributors: r.agreeingDistributors, agreeingSourceTypes: r.agreeingSourceTypes,
-      // The source files only for a bound class: an unbound one is recorded at the bytecode level.
-      ...(!isSourceLevel(r) ? {} : {
-        sourceFiles: r.artifact.files.size,
-        sources: [...r.artifact.files.values()].map(f => ({ path: f.path, bytes: f.source.length })),
-      }),
-      reason: r.reason,
-      rejected: r.rejected.map(x => ({ origin: x.origin, fault: x.fault })),
-    }
-    : {
-      address: r.address, contractClassId: r.contractClassId, resolved: false,
-      candidatesConsidered: r.candidatesConsidered, reason: r.reason,
-      rejected: r.rejected.map(x => ({ origin: x.origin, fault: x.fault })),
-    })),
+  artifacts: artifactResolutions.map(artifactReportEntryFor),
   roots: outcome.roots.declarations,
   rootsAnyAgree: outcome.roots.anyAgrees,
   skipped: outcome.rounds.flatMap(r => r.skipped.map(s => ({ value: s.value, reason: s.reason }))),

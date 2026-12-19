@@ -60,6 +60,41 @@
 //       `unbound` with no pin; the source bundle, the contract source, the class bindings and the
 //       container's provenance record carry the same values; a `pinned-package` claim without a
 //       complete pin is type `other`; the driver reports the resolution's binding and pin.
+//   T14 a release pinned as a fixed-output fetch of its registry tarball
+//       (replay/pinned-release-fetches.json, nix/pinned-release-fetches.nix, read from
+//       AZTEC_PINNED_RELEASE_FETCHES): the tree carries exactly the reviewed pin; its FeeJuice passes
+//       the three checks against the class the chain registered (replay/fixtures/
+//       chain_contract_classes.json, class 0x1f85d8b9…11a4) under a 5.x loader, and resolves
+//       `pinned-package` with pin { name, version, integrity } exactly; the shipped provider list
+//       offers it as `pinned-package`; a tree whose pin.json differs from the list is refused.
+//   T15 control for T16: an admitted class (the installed 6.0.0 and the fetched 5.3.0-nightly)
+//       keeps its Noir function frames, frame paths, positions and its pin in the provenance.
+//   T16 a class bound `pinned-package` by a release that is NOT on the source-display list
+//       (version, integrity or name different, or nothing matching) is recorded with the
+//       recorder's own frames only: no Noir frame, no frame path, no position, rung 3, no source
+//       map built, and no origin, pin, path or function name in any record the recording writes;
+//       a hand-built such source is refused as ContractSourceNotAdmitted before any rung;
+//       `isAdmittedPin` compares every field and fails closed; the driver opens rung 1 only over
+//       admitted classes; such a class gets no source bundle, an empty `--sources` file when it is
+//       the only bound class, and a report entry that keeps its binding and pin but lists no sources.
+//   T18 over a mixed set (admitted, bound and not admitted, unbound, unresolved), the recorded
+//       admission (report, class binding, container) equals bundle published, sources listed and
+//       Noir names emitted, for every class.
+//   T19 the loader for each release major (artifact_sources.mjs `artifactLoaders`): exactly {5, 6},
+//       each recorded as `verifiedWith` {name, version, integrity} from its own lockfile; the 5.x one
+//       is orchestration/'s pinned @aztec/stdlib 5.0.0-nightly.20260626 and is not loaded when any
+//       part of its lock record fails (stdlib, foundation, any @aztec package the recursive walk
+//       reaches, @aztec/noir-types included); through
+//       the driver's resolver path the chain's FeeJuice 0x1f85d8b9… resolves pinned-package,
+//       admitted, all three checks; a 6.x class is unchanged; a 5.x pin not on the list is not
+//       admitted; an unknown major is refused; each artifact is refused through the other major's
+//       loader, and both majors work in one process in either load order
+//       (_loader_isolation_probe.mjs).
+//   T20 the runtime names its exact commit (runtime_identity.mjs) and the report carries it.
+//   T17 the vendored source-display list equals blocktracer's tools/chain/source-display.json:
+//       always against an embedded canonical form kept in this file, and against the file's exact
+//       bytes (sha256) and releases when BLOCKTRACER_SOURCE_DISPLAY names it; each one-sided edit
+//       of either leg goes red.
 //
 // MOCKS, AND WHY EACH IS NEEDED
 //   * THE EXPLORER'S HTTP ANSWER is a `fetchImpl` handed to the SHIPPED `aztecscanArtifactProvider`,
@@ -81,6 +116,11 @@
 //     asserts the same precondition.
 //   * THE OUT-OF-RANGE DEBUG MAP (T10) is a two-pc map over a one-line file, hand-built because no
 //     shipped artifact carries that defect; the map and the recorder that read it are the real ones.
+//   * THE 5.x LOADER (T14) is orchestration/'s @aztec/stdlib, bound through the shipped
+//     `stdlibArtifactCrypto`: the shipped 6.x loader cannot load a 5.x artifact (T14 asserts that
+//     too), so the checks are the real ones over the install that can read the artifact.
+//   * THE NOT-LISTED RELEASES (T16) are the installed artifacts re-labelled with another pin, so the
+//     only thing that differs from the admitted control is the pin.
 //   * THE LOCKFILE TREE (T12) is a scratch copy of the real manifest, lockfile, installed
 //     package.json and npm install record, each changed one field at a time, because the real
 //     files must not be edited by a check.
@@ -106,6 +146,18 @@
 //     pinned-package from its package.json fields                             -> T6, T13
 //   * drop the pin from the contract source or the source bundle, or accept
 //     a pinned-package claim without a pin                                    -> T13
+//   * drop the admission check from contractSourcesFor / buildSettledRecording -> T16
+//   * drop the admission filter from sourceBundlesFor, or the admission gate
+//     on the report's `sources` (capture_outputs.mjs)                         -> T16
+//   * state the report's `admitted` (or the container's admitted=yes) from
+//     any expression other than admissionOf                                   -> T16, T18
+//   * read every candidate with the 6.x loader, map 5 to the 6.x loader, give
+//     an unknown major a loader, or admit any 5.x pin                          -> T19
+//   * drop any of the 5.x loader's lock checks                                -> T19
+//   * admit a pin by its name only, or ignore its integrity                    -> T16
+//   * drop the pin.json comparison from pinnedReleaseFetches                   -> T14
+//   * drop the list comparison or the sha256 comparison from
+//     sourceDisplayAgreement                                                  -> T17
 //
 // Offline: no network, no avm.wasm, no ct writer. Writes only scratch copies of a lockfile and its
 // neighbours under $TMPDIR (or the OS temp directory) for T6 and T12.
@@ -127,6 +179,8 @@ const recording = await mod('replay/src/recording.ts');
 const sourceMapModule = await mod('ct-host/src/source_map.ts');
 const { ContractSourceMap } = sourceMapModule;
 const sources = await mod('replay/tools/artifact_sources.mjs');
+const sourceDisplay = await mod('replay/src/source_display_releases.ts');
+const agreement = await mod('replay/tools/source_display_agreement.mjs');
 const { resolveContractArtifact } = resolution;
 const { artifactCrypto } = sources;
 const { A, arm, done } = harness('verify_aztec_debug_info_binding');
@@ -227,16 +281,23 @@ const logs = new Map();
 function recordThrough(sourceList, stepsByAddress, bindings = []) {
   const rungs = new Map();
   const pushes = [];
+  // Every frame the recorder opens, with the contract and the options it was opened with, and
+  // every text the recording writes (rung reasons and log events), so an arm can assert what a
+  // class did NOT get.
+  const calls = [];
+  const texts = [];
   let pathIds = 0;
   const writer = {
     declareRung: (address, rung, reason) => {
       rungs.set(Buffer.from(address).toString('hex'), rung);
       reasons.set(Buffer.from(address).toString('hex'), reason);
+      texts.push(reason);
     },
-    call: () => {},
+    call: (name, opts = {}) => calls.push({ name, pathId: opts.pathId, line: opts.line,
+      address: opts.contractAddress === undefined ? null : Buffer.from(opts.contractAddress).toString('hex') }),
     returnFrame: () => {},
     push: (event, position) => pushes.push({ address: Buffer.from(event.contractAddress).toString('hex'), position }),
-    logEvent: (key, text) => logs.set(key, text),
+    logEvent: (key, text) => { logs.set(key, text); texts.push(text); },
     internPath: () => pathIds++,
     close: () => ({ container: new Uint8Array(0), events: pushes.length, callsOpened: 0, logEvents: 0,
       stepsPositioned: pushes.filter((p) => p.position !== undefined).length,
@@ -264,7 +325,7 @@ function recordThrough(sourceList, stepsByAddress, bindings = []) {
     rounds: [],
   };
   recording.buildSettledRecording(writer, settled, outcome, steps, sourceList, bindings);
-  return { rungs, pushes, hexOf: (address) => address.slice(2).padStart(64, '0') };
+  return { rungs, pushes, calls, texts, hexOf: (address) => address.slice(2).padStart(64, '0') };
 }
 
 const makeMap = (debugInfo, length, files) => new ContractSourceMap(debugInfo, length, files, () => 0);
@@ -383,7 +444,10 @@ await arm('T5 the driver resolves with the default policy and records only throu
   A.equal(args.length, 4, `the driver passes ${args.length} argument(s); the default policy is four`);
   A.match(driver, /sourceLevelResolutions\(artifactResolutions\)/, 'the session rung is not taken from sourceLevelResolutions');
   A.match(driver, /contractSourcesFor\(artifactResolutions,/, 'the source maps are not built by contractSourcesFor');
-  A.match(driver, /sourceBundlesFor\(artifactResolutions\)/, 'the source bundles are not built by sourceBundlesFor');
+  A.match(driver, /sourcesDocumentFor\(\{\s*txHash: settled\.txHash, sourceLevel: recording\.sourceLevel, resolutions: artifactResolutions \}\)/,
+    'the --sources file is not built by sourcesDocumentFor over the resolutions');
+  A.match(readFileSync(join(root, 'replay/tools/capture_outputs.mjs'), 'utf8'), /bundles: sourceBundlesFor\(resolutions\)/,
+    'the source bundles are not built by sourceBundlesFor');
   A.doesNotMatch(driver, /artifact\.debugInfo/, 'the driver reads debugInfo directly, around the binding');
 });
 
@@ -450,7 +514,8 @@ await arm('T6 a package release without a pin is type other and resolves unbound
 function handBuiltSource(fields) {
   const a = pinned.artifact;
   return { address: ADDRESS_A, map: makeMap(a.debugInfo, a.bytecode.length, a.files),
-    proof: pinned.reason, corroboration: pinned.corroboration, origin: a.origin, ...fields };
+    proof: pinned.reason, corroboration: pinned.corroboration, origin: a.origin, pin: pinned.pin,
+    admitted: true, ...fields };
 }
 
 await arm('T7 buildSettledRecording refuses, by name, a source that is not bound', async () => {
@@ -626,7 +691,8 @@ await arm('T10 the recorder leaves a step whose location is outside its file unp
   A.equal(map.framesFor(1), null, 'the out-of-range pc was given frames');
   A.equal(map.outOfRangeLocations, 2, `outOfRangeLocations is ${map.outOfRangeLocations}`);
   const source = { address: ADDRESS_A, map: makeMap(OUT_OF_RANGE_DEBUG_INFO, 2, files), proof: 'test',
-    corroboration: 'single-distributor', binding: 'pinned-package', bindingRefusal: null, origin: 'test' };
+    corroboration: 'single-distributor', binding: 'pinned-package', bindingRefusal: null, origin: 'test',
+    pin: pinned.pin, admitted: true };
   const { rungs, pushes, hexOf } = recordThrough([source], [[ADDRESS_A, [0, 1]]]);
   A.notEqual(pushes[0].position, undefined, 'the in-range step lost its position');
   A.equal(pushes[1].position, undefined, 'the out-of-range step carries a position');
@@ -773,7 +839,10 @@ await arm('T13 a pinned and an unpinned release with identical package.json fiel
 
 await arm('T13 the driver reports binding and pin from the resolution, not from the origin', async () => {
   const driver = readFileSync(join(root, 'replay/tools/replay_settled_transaction.mjs'), 'utf8');
-  A.match(driver, /binding: r\.binding, bindingRefusal: r\.bindingRefusal, pin: r\.pin,/,
+  A.match(driver, /artifacts: artifactResolutions\.map\(artifactReportEntryFor\),/,
+    'the --json artifact entries are not built by artifactReportEntryFor');
+  A.match(readFileSync(join(root, 'replay/tools/capture_outputs.mjs'), 'utf8'),
+    /binding: r\.binding, bindingRefusal: r\.bindingRefusal, pin: r\.pin,/,
     'the --json artifact entry does not carry the resolution\'s binding and pin');
   A.match(driver, /sources, classBindingsFor\(artifactResolutions\)\)/,
     'the recording is not handed the resolutions\' bindings');
@@ -801,6 +870,665 @@ await arm('T13 a pinned-package claim without a complete pin is type other and r
     integrity: `sha512-${Buffer.alloc(64).toString('base64')}`, lockfile: 'x' } };
   const r = await resolve(ADDRESS_A, [providers.packageArtifactProvider([mismatched])]);
   A.equal(r.binding, 'unbound', `a pin for another version bound the class: ${r.binding}`);
+});
+
+// ---------------------------------------------------------------------------------------------
+// T14 — a release pinned as a fixed-output fetch reproduces the chain's FeeJuice class
+// ---------------------------------------------------------------------------------------------
+// The release is replay/pinned-release-fetches.json's, unpacked by nix/pinned-release-fetches.nix
+// and named by the dev shell in AZTEC_PINNED_RELEASE_FETCHES. Its artifacts are read as JSON data
+// only. The class is the one the chain registered, from a committed capture: privateFunctionsRoot
+// comes from the chain, not from the artifact, so the class id recomputed here is a check and not
+// a restatement.
+const FETCHED_PIN = Object.freeze({
+  name: '@aztec/protocol-contracts',
+  version: '5.3.0-nightly.20260819',
+  integrity: 'sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==',
+});
+const CHAIN_FEE_JUICE = JSON.parse(readFileSync(join(root, 'replay/fixtures/chain_contract_classes.json'), 'utf8'))
+  .chains['aztec-testnet'].contracts.feeJuice;
+const CHAIN_FEE_JUICE_CLASS = {
+  id: CHAIN_FEE_JUICE.class.id,
+  artifactHash: CHAIN_FEE_JUICE.class.artifactHash,
+  privateFunctionsRoot: CHAIN_FEE_JUICE.class.privateFunctionsRoot,
+  packedBytecode: CHAIN_FEE_JUICE.class.packedBytecode,
+};
+const FEE_JUICE_CLASS_ID = '0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4';
+
+// THE LOADER IS A v5 ONE, AND THAT IS A MEASURED CONSTRAINT, NOT A CHOICE OF CONVENIENCE. The
+// working tree's @aztec-labs/stdlib 6.0.0 cannot load a 5.x artifact at all: its storage-layout
+// reader expects `outputs.globals.storage` entries of the 6.x shape and throws on the 5.x one
+// ("Cannot read properties of undefined (reading 'kind')"), so `verifyCandidate` under the
+// shipped `artifactCrypto` rejects the fetched FeeJuice as `unrecognised-key-shape` before any
+// check runs. The checks below therefore run the real `verifyCandidate` and
+// `resolveContractArtifact` over an `ArtifactCrypto` bound to the 5.x @aztec/stdlib of
+// orchestration/'s install (pins.json `npm.deletion_era`), the same binding helper the shipped one
+// uses. Measured 2026-12-19: that install, and the 5.3.0-nightly.20260819 install of the pinned
+// historical runtime, both reproduce the chain's artifact hash, public bytecode and class id.
+const OM = 'orchestration/node_modules/@aztec';
+const v5Abi = await mod(`${OM}/stdlib/dest/abi/index.js`);
+const v5Contract = await mod(`${OM}/stdlib/dest/contract/index.js`);
+const v5Crypto = providers.stdlibArtifactCrypto({
+  loadContractArtifact: v5Abi.loadContractArtifact,
+  parseDebugSymbols: v5Abi.parseDebugSymbols,
+  computeArtifactHash: v5Contract.computeArtifactHash,
+  computePublicBytecodeCommitment: v5Contract.computePublicBytecodeCommitment,
+  computeContractClassId: v5Contract.computeContractClassId,
+  Fr: (await mod(`${OM}/foundation/dest/curves/bn254/index.js`)).Fr,
+  sha256: (await mod(`${OM}/foundation/dest/crypto/sha256/index.js`)).sha256,
+});
+
+/** The fetched releases, or a failure naming the remedy. Never a skip. */
+function fetchedReleases() {
+  if (!process.env.AZTEC_PINNED_RELEASE_FETCHES) {
+    throw new Error('AZTEC_PINNED_RELEASE_FETCHES is not set: run this check in the dev shell '
+      + '(nix develop), which builds nix/pinned-release-fetches.nix and names its output');
+  }
+  return sources.pinnedReleaseFetches();
+}
+
+let fetched;
+await arm('T14 the reviewed fetch list pins the release by its registry tarball and sha512', async () => {
+  const manifest = JSON.parse(readFileSync(join(root, 'replay/pinned-release-fetches.json'), 'utf8'));
+  A.deepEqual(manifest.releases.map((r) => ({ name: r.name, version: r.version, integrity: r.integrity })),
+    [FETCHED_PIN], 'the reviewed list names another release');
+  A.equal(manifest.releases[0].resolved,
+    'https://registry.npmjs.org/@aztec/protocol-contracts/-/protocol-contracts-5.3.0-nightly.20260819.tgz');
+  const releases = fetchedReleases();
+  A.equal(releases.length, 1);
+  [fetched] = releases;
+  A.deepEqual(fetched.pin, FETCHED_PIN, 'the fetched release does not carry the reviewed pin');
+  A.equal(fetched.packageName, FETCHED_PIN.name);
+  A.equal(fetched.version, FETCHED_PIN.version);
+  A.ok('FeeJuice' in fetched.artifacts, `the fetched release has no FeeJuice (${Object.keys(fetched.artifacts)})`);
+});
+
+await arm('T14 the fetched FeeJuice passes all three checks against the chain\'s registered class', async () => {
+  A.equal(CHAIN_FEE_JUICE_CLASS.id, FEE_JUICE_CLASS_ID, 'the committed capture names another class');
+  const v = await resolution.verifyCandidate({ distributor: 'npm', sourceType: 'pinned-package', pin: FETCHED_PIN,
+    origin: 'test', raw: fetched.artifacts.FeeJuice }, CHAIN_FEE_JUICE_CLASS, v5Crypto);
+  A.equal(v.fault, undefined, `the fetched FeeJuice did not verify: ${v.fault} ${v.detail}`);
+  A.equal(Buffer.from(v.bytecode).toString('base64'), CHAIN_FEE_JUICE_CLASS.packedBytecode,
+    'the public bytecode is not byte-equal to the chain\'s');
+  A.equal(v.artifactHash, CHAIN_FEE_JUICE_CLASS.artifactHash, 'the recomputed artifact hash differs');
+  A.equal(v.contractClassId, FEE_JUICE_CLASS_ID, 'the recomputed class id differs');
+});
+
+let fetchedResolution;
+await arm('T14 the shipped loader cannot load the 5.x artifact (why the checks above use a 5.x one)', async () => {
+  const v = await resolution.verifyCandidate({ distributor: 'npm', sourceType: 'pinned-package', pin: FETCHED_PIN,
+    origin: 'test', raw: fetched.artifacts.FeeJuice }, CHAIN_FEE_JUICE_CLASS, artifactCrypto);
+  A.equal(v.fault, 'unrecognised-key-shape', `the 6.x loader now answers ${v.fault}: re-measure and revisit T14`);
+});
+
+await arm('T14 the shipped provider list offers the fetched FeeJuice as pinned-package with exactly the fetch pin', async () => {
+  const offered = await sources.liveChainProviders()[0](CHAIN_FEE_JUICE_CLASS);
+  const fromFetch = offered.filter((c) => c.pin?.name === FETCHED_PIN.name);
+  A.ok(fromFetch.length > 0, 'the default provider list does not offer the fetched release');
+  for (const c of fromFetch) {
+    A.equal(c.sourceType, 'pinned-package');
+    A.deepEqual(c.pin, FETCHED_PIN, 'a fetched candidate carries another pin');
+  }
+});
+
+await arm('T14 the resolver resolves the chain\'s FeeJuice pinned-package with exactly the fetch pin', async () => {
+  const providerList = sources.liveChainProviders({ pinnedFetches: fetchedReleases() });
+  fetchedResolution = await resolveContractArtifact(CHAIN_FEE_JUICE.address, CHAIN_FEE_JUICE_CLASS, providerList, v5Crypto);
+  A.equal(fetchedResolution.resolved, true, `not resolved: ${fetchedResolution.reason}`);
+  A.equal(fetchedResolution.contractClassId, FEE_JUICE_CLASS_ID);
+  A.equal(fetchedResolution.binding, 'pinned-package', `binding is ${fetchedResolution.binding}`);
+  A.equal(fetchedResolution.bindingRefusal, null);
+  A.deepEqual(fetchedResolution.pin, FETCHED_PIN, 'the resolution does not state the fetch pin exactly');
+  A.equal(fetchedResolution.artifact.sourceType, 'pinned-package');
+});
+
+await arm('T14 a fetched tree whose pin.json differs from the reviewed list is refused, not offered', async () => {
+  const store = join(process.env.AZTEC_PINNED_RELEASE_FETCHES, sources.pinnedReleaseDirName(FETCHED_PIN));
+  const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'pinned-fetch-'));
+  try {
+    const dir = join(scratch, sources.pinnedReleaseDirName(FETCHED_PIN));
+    mkdirSync(join(dir, 'artifacts'), { recursive: true });
+    writeFileSync(join(dir, 'package.json'), readFileSync(join(store, 'package.json')));
+    writeFileSync(join(dir, 'artifacts', 'FeeJuice.json'), readFileSync(join(store, 'artifacts', 'FeeJuice.json')));
+    const pinJson = JSON.parse(readFileSync(join(store, 'pin.json'), 'utf8'));
+    writeFileSync(join(dir, 'pin.json'), JSON.stringify(pinJson));
+    A.equal(sources.pinnedReleaseFetches({ root: scratch }).length, 1, 'the unchanged scratch copy is refused (control)');
+    for (const field of ['name', 'version', 'resolved', 'integrity']) {
+      writeFileSync(join(dir, 'pin.json'), JSON.stringify({ ...pinJson, [field]: `${pinJson[field]}x` }));
+      A.throws(() => sources.pinnedReleaseFetches({ root: scratch }), new RegExp(`records ${field}=`),
+        `a pin.json with another ${field} was offered`);
+    }
+    A.throws(() => sources.pinnedReleaseFetches({ root: join(scratch, 'absent') }), /no readable pin\.json/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// T15 — an admitted class keeps its Noir names and paths (the control for T16)
+// ---------------------------------------------------------------------------------------------
+const RECORDER_FRAME = /^(?:enqueued-call-\d+|context\d+)$/;
+
+/** A `makeMap` that counts its calls, so an arm can assert no path of a class was interned. */
+function countingMakeMap() {
+  const counter = { calls: 0 };
+  return { counter, makeMap: (d, n, f) => { counter.calls += 1; return makeMap(d, n, f); } };
+}
+
+/** The file paths and function names a resolution's debug information carries. */
+function debugTextsOf(raw, files) {
+  const paths = [...files.values()].map((f) => f.path).filter((p) => p.length > 0);
+  const names = Object.values(raw.file_map).flatMap((e) => (e.function_locations ?? []).map((l) => l.name))
+    .filter((n) => n.length >= 8);
+  return { paths: [...new Set(paths)], names: [...new Set(names)] };
+}
+
+for (const [label, get, raw] of [
+  ['the installed 6.0.0 release', () => pinned, genuine],
+  ['the fetched 5.3.0-nightly release', () => fetchedResolution, () => fetched.artifacts.FeeJuice],
+]) {
+  await arm(`T15 an admitted class (${label}) is recorded with its Noir names, paths and lines`, async () => {
+    const r = get();
+    A.equal(sourceDisplay.isAdmittedForDisplay(r), true, `${label}: not admitted (pin ${JSON.stringify(r.pin)})`);
+    const { counter, makeMap: mm } = countingMakeMap();
+    const list = recording.contractSourcesFor([r], mm);
+    A.equal(list.length, 1, `${label}: contractSourcesFor dropped an admitted class`);
+    A.equal(counter.calls, 1);
+    const pcs = mappedPcsOf(r.artifact.debugInfo).slice(0, 24);
+    const { rungs, pushes, calls, hexOf } = recordThrough(list, [[r.address, pcs]]);
+    A.equal(rungs.get(hexOf(r.address)), recording.RUNG_SOURCE_VALUE);
+    A.ok(pushes.every((p) => p.position !== undefined), `${label}: a step lost its position`);
+    const noirFrames = calls.filter((c) => !RECORDER_FRAME.test(c.name));
+    A.ok(noirFrames.length > 0, `${label}: no Noir function frame was opened (${calls.map((c) => c.name)})`);
+    A.ok(calls.some((c) => c.pathId !== undefined), `${label}: no frame carries a path`);
+    const { names } = debugTextsOf(raw(), r.artifact.files);
+    A.ok(noirFrames.some((c) => names.some((n) => c.name.includes(n))),
+      `${label}: no frame is named from the artifact's function table (detector control)`);
+    const provenance = logs.get(recording.RECORDING_METADATA_KEYS.sourceProvenance) ?? '';
+    A.ok(provenance.includes(`artifact=${r.artifact.origin}`)
+      && provenance.includes(`pin=${r.pin.name}@${r.pin.version} integrity=${r.pin.integrity}`),
+    `${label}: the provenance does not name the admitted release`);
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// T16 — a class bound from a release NOT on the list gets only the recorder's own frames
+// ---------------------------------------------------------------------------------------------
+const OTHER_INTEGRITY = `sha512-${Buffer.alloc(64, 7).toString('base64')}`;
+const INSTALLED_PIN = () => pinned.pin;
+const NOT_LISTED = [
+  ['its version differs', () => ({ ...INSTALLED_PIN(), version: '6.0.1' })],
+  ['its integrity differs', () => ({ ...INSTALLED_PIN(), integrity: OTHER_INTEGRITY })],
+  ['its name differs', () => ({ ...INSTALLED_PIN(), name: '@aztec-labs/protocol-contracts-fork' })],
+  ['no field matches', () => ({ name: '@example/protocol-contracts', version: '1.0.0', integrity: OTHER_INTEGRITY })],
+];
+
+/** The installed artifacts, re-labelled as a release that carries `pin` (so it is bound by it). */
+const releaseWith = (pin) => ({ packageName: pin.name, version: pin.version,
+  artifacts: sources.readPackageArtifacts(PACKAGE_ROOT, PIN_NAME).artifacts, pin: { ...pin, lockfile: 'test' } });
+
+for (const [label, pinOf] of NOT_LISTED) {
+  await arm(`T16 a class bound from a release whose ${label.replace(/^its /, '')} is recorded without debug information`, async () => {
+    const pin = pinOf();
+    const r = await resolve(ADDRESS_B, [providers.packageArtifactProvider([releaseWith(pin)])]);
+    // Precondition: the class IS bound, by exactly that pin; only admission can withhold it.
+    A.equal(r.binding, 'pinned-package', `${label}: binding is ${r.binding}`);
+    A.deepEqual(r.pin, pin, `${label}: the resolution states another pin`);
+    A.equal(sourceDisplay.isAdmittedPin(pin), false, `${label}: the pin is admitted`);
+    // The recording first: what reaches the container is the property; the helpers after it are how.
+    const { counter, makeMap: mm } = countingMakeMap();
+    const list = recording.contractSourcesFor([pinned, r], mm);
+    const pcs = mappedPcsOf(r.artifact.debugInfo).slice(0, 24);
+    const { rungs, pushes, calls, texts, hexOf } = recordThrough(list, [[ADDRESS_A, pcs], [ADDRESS_B, pcs]],
+      resolution.classBindingsFor([pinned, r]));
+    const ofB = calls.filter((c) => c.address === hexOf(ADDRESS_B));
+    A.ok(ofB.length > 0, 'precondition: no frame was opened for the class');
+    A.deepEqual(ofB.filter((c) => !RECORDER_FRAME.test(c.name)).map((c) => c.name), [],
+      `${label}: a Noir function frame was opened for a class that is not admitted`);
+    A.ok(ofB.every((c) => c.pathId === undefined), `${label}: a frame of the class carries a path`);
+    A.ok(pushes.filter((p) => p.address === hexOf(ADDRESS_B)).every((p) => p.position === undefined),
+      `${label}: a step of the class carries a source position`);
+    A.equal(rungs.get(hexOf(ADDRESS_B)), recording.RUNG_BYTECODE_VALUE);
+    // The admitted class beside it keeps its frames (control within the same recording).
+    A.ok(calls.some((c) => c.address === hexOf(ADDRESS_A) && !RECORDER_FRAME.test(c.name)),
+      `${label}: the admitted class lost its Noir frames`);
+    // No text the recording writes carries this class's debug information or its origin.
+    const { paths, names } = debugTextsOf(genuine(), pinned.artifact.files);
+    const provenance = logs.get(recording.RECORDING_METADATA_KEYS.sourceProvenance) ?? '';
+    const entryOfB = provenance.split(' || ').find((e) => e.startsWith(`${ADDRESS_B} `)) ?? '';
+    A.equal(entryOfB, `${ADDRESS_B} rung=${recording.RUNG_BYTECODE_VALUE} artifact=BYTECODE-ONLY binding=pinned-package admitted=no`,
+      `${label}: the provenance entry is ${JSON.stringify(entryOfB)}`);
+    const step = logs.get(recording.RECORDING_METADATA_KEYS.stepProducer) ?? '';
+    A.ok(paths.length > 0 && names.length > 0, 'precondition: the artifact carries paths and names');
+    // Every text but the admitted class's own provenance entry: the class's origin, any source path
+    // or function name of its artifact, and (unless shared with the admitted class) its integrity.
+    const entryOfA = provenance.split(' || ').find((e) => e.startsWith(`${ADDRESS_A} `)) ?? '';
+    // The admitted class shares this artifact, so its own rung reason and provenance entry are left
+    // out; everything else the recording wrote is searched.
+    const reasonOfA = reasons.get(hexOf(ADDRESS_A));
+    const others = texts.filter((t) => t !== reasonOfA).map((t) => t.replace(entryOfA, ''))
+      .concat([entryOfB, reasons.get(hexOf(ADDRESS_B)) ?? '', step]);
+    for (const text of others) {
+      A.ok(!text.includes(r.artifact.origin), `${label}: the class's origin reached a record`);
+      if (pin.integrity !== INSTALLED_PIN().integrity) {
+        A.ok(!text.includes(pin.integrity), `${label}: the class's pin reached a record`);
+      }
+      A.deepEqual(paths.filter((p) => text.includes(p)), [], `${label}: a source path reached a record`);
+      A.deepEqual(names.filter((n) => text.includes(n)), [], `${label}: a function name reached a record`);
+    }
+    A.deepEqual(list.map((x) => x.address), [ADDRESS_A], `${label}: contractSourcesFor kept a class that is not admitted`);
+    A.equal(counter.calls, 1, `${label}: a source map (and so its paths) was built for the class that is not admitted`);
+    A.equal(typeof recording.admittedForRecording, 'function', 'recording.ts exports no admittedForRecording');
+    A.deepEqual(recording.admittedForRecording([pinned, r]).map((x) => x.address), [ADDRESS_A]);
+  });
+}
+
+await arm('T16 buildSettledRecording refuses a hand-built source that is bound and not admitted, before any rung', async () => {
+  A.equal(typeof recording.ContractSourceNotAdmitted, 'function', 'recording.ts exports no ContractSourceNotAdmitted');
+  const pcs = mappedPcsOf(pinned.artifact.debugInfo).slice(0, 4);
+  for (const [label, pinOf] of [...NOT_LISTED, ['it has no pin', () => null],
+    ['it carries an extra field', () => ({ ...INSTALLED_PIN(), lockfile: 'x' })]]) {
+    const declared = [];
+    const writer = { declareRung: (a, rr) => declared.push(rr), call() {}, returnFrame() {}, push() {},
+      logEvent() {}, internPath: () => 0, close() { throw new Error('closed'); } };
+    const steps = pcs.map((pc) => ({ contextId: 0, pc, opcode: 1, gasUsed: { l2Gas: 1, daGas: 0 },
+      contractAddress: new Uint8Array(Buffer.from(ADDRESS_A.slice(2).padStart(64, '0'), 'hex')) }));
+    A.throws(() => recording.buildSettledRecording(writer, {
+      txHash: `0x${'3'.repeat(64)}`, contracts: [{ address: ADDRESS_A }],
+    }, { instructionsExecuted: steps.length }, steps, [handBuiltSource({ binding: 'pinned-package',
+      bindingRefusal: null, pin: pinOf() })]), (err) => err.name === 'ContractSourceNotAdmitted',
+    `${label}: not refused as ContractSourceNotAdmitted`);
+    A.deepEqual(declared, [], `${label}: a rung was declared before the refusal`);
+  }
+});
+
+await arm('T16 a class that is bound and not admitted publishes no source bundle and no report sources', async () => {
+  const outputs = await mod('replay/tools/capture_outputs.mjs');
+  const r = await resolve(ADDRESS_B, [providers.packageArtifactProvider([releaseWith({ ...INSTALLED_PIN(), version: '6.0.1' })])]);
+  A.deepEqual([r.binding, sourceDisplay.isAdmittedPin(r.pin)], ['pinned-package', false], 'precondition: bound and not admitted');
+  // The bundles: only the admitted address, through the function itself.
+  A.deepEqual(resolution.sourceBundlesFor([pinned, r]).map((b) => b.address), [ADDRESS_A],
+    'sourceBundlesFor kept a class that is not admitted');
+  // The --sources file: for a transaction whose only bound class is not admitted it is written
+  // with an EMPTY bundles array (the driver always writes the file when --sources is given).
+  const doc = outputs.sourcesDocumentFor({ txHash: '0xtx', sourceLevel: false, resolutions: [r] });
+  A.deepEqual(doc, { txHash: '0xtx', sourceLevel: false, bundles: [] }, `the --sources file is ${JSON.stringify(doc).slice(0, 200)}`);
+  const { paths } = debugTextsOf(genuine(), pinned.artifact.files);
+  const docText = JSON.stringify(outputs.sourcesDocumentFor({ txHash: '0xtx', sourceLevel: false, resolutions: [pinned, r] }));
+  A.equal(JSON.parse(docText).bundles.length, 1);
+  A.ok(!docText.includes(ADDRESS_B), 'the not-admitted class appears in the --sources file');
+  // The report: binding and pin kept, source files not listed.
+  const entry = outputs.artifactReportEntryFor(r);
+  A.deepEqual([entry.binding, entry.bindingRefusal, entry.pin], ['pinned-package', null, r.pin],
+    'the report lost the binding or the pin of the class that is not admitted');
+  A.equal(entry.admitted, false, `the report states admitted=${entry.admitted} for a class that is not admitted`);
+  A.equal(resolution.classBindingsFor([r])[0].admitted, false, 'classBindingsFor admits the class');
+  A.ok(!('sources' in entry) && !('sourceFiles' in entry), 'the report lists the source files of a class that is not admitted');
+  A.deepEqual(paths.filter((p) => JSON.stringify(entry).includes(p)), [], 'a source path reached the report');
+  // Control: an admitted class's report entry lists its files.
+  const admitted = outputs.artifactReportEntryFor(pinned);
+  A.ok(Array.isArray(admitted.sources) && admitted.sources.length === pinned.artifact.files.size,
+    'the admitted class lost its report sources (control)');
+  A.equal(admitted.admitted, true, 'the report does not state admitted=true for the admitted class');
+  A.equal(resolution.sourceBundlesFor([pinned])[0].admitted, true, 'the admitted bundle does not state admitted');
+});
+
+await arm('T16 isAdmittedPin admits exactly the listed releases, every field compared', async () => {
+  for (const r of sourceDisplay.SOURCE_DISPLAY_RELEASES) {
+    const exact = { name: r.name, version: r.version, integrity: r.integrity };
+    A.equal(sourceDisplay.isAdmittedPin(exact), true, `${r.name}@${r.version} is not admitted`);
+    for (const field of ['name', 'version', 'integrity']) {
+      A.equal(sourceDisplay.isAdmittedPin({ ...exact, [field]: `${exact[field]}x` }), false,
+        `${r.name}@${r.version} with another ${field} is admitted`);
+      const without = { ...exact };
+      delete without[field];
+      A.equal(sourceDisplay.isAdmittedPin(without), false, `${r.name}@${r.version} without ${field} is admitted`);
+    }
+    A.equal(sourceDisplay.isAdmittedPin({ ...exact, extra: 1 }), false, 'a pin with an extra field is admitted');
+    A.equal(sourceDisplay.isAdmittedForDisplay({ binding: 'unbound', bindingRefusal: null, pin: exact }), false);
+    A.equal(sourceDisplay.isAdmittedForDisplay({ binding: 'rebuilt', bindingRefusal: null, pin: exact }), false);
+    A.equal(sourceDisplay.isAdmittedForDisplay({ binding: 'pinned-package', bindingRefusal: 'debug-conflict', pin: exact }), false);
+    A.equal(sourceDisplay.isAdmittedForDisplay({ binding: 'pinned-package', pin: exact }), false, 'a missing refusal field is admitted');
+    A.equal(sourceDisplay.isAdmittedForDisplay({ binding: 'pinned-package', bindingRefusal: null, pin: exact }), true);
+  }
+  for (const v of [null, undefined, 'x', [], { name: 1, version: 2, integrity: 3 }]) {
+    A.equal(sourceDisplay.isAdmittedPin(v), false, `${JSON.stringify(v)} is admitted`);
+  }
+  // The two pins this tree produces are on the list: the installed release and the fetched one.
+  A.equal(sourceDisplay.isAdmittedPin(INSTALLED_PIN()), true, 'the installed release is not admitted');
+  A.equal(sourceDisplay.isAdmittedPin(FETCHED_PIN), true, 'the fetched release is not admitted');
+});
+
+await arm('T16 the driver opens the session at rung 1 only for an admitted class', async () => {
+  const driver = readFileSync(join(root, 'replay/tools/replay_settled_transaction.mjs'), 'utf8');
+  A.match(driver, /const anythingResolved = admittedForRecording\(sourceLevelResolutions\(artifactResolutions\)\)\.length > 0;/,
+    'the session rung is not decided over the admitted resolutions');
+});
+
+// ---------------------------------------------------------------------------------------------
+// T18 — the recorded admission always agrees with the debug data recorded beside it
+// ---------------------------------------------------------------------------------------------
+// The runtime RECORDS its admission (the report's `admitted`, a class binding's `admitted`, the
+// container's `admitted=yes|no`) so a consumer can intersect it with its own current list. Over a
+// mixed set (admitted, bound and not admitted, unbound, unresolved) every record of admission must
+// equal whether a bundle was published, whether the report lists sources and whether Noir names
+// reached the recording, for every class.
+await arm('T18 over a mixed set, recorded admission === bundle published === sources listed === names emitted', async () => {
+  const outputs = await mod('replay/tools/capture_outputs.mjs');
+  const ADDRESS_C = `0x${'0'.repeat(63)}7`;
+  const ADDRESS_D = `0x${'0'.repeat(63)}8`;
+  const notAdmitted = await resolve(ADDRESS_B,
+    [providers.packageArtifactProvider([releaseWith({ ...INSTALLED_PIN(), integrity: OTHER_INTEGRITY })])]);
+  const unbound = { ...explorerOnly, address: ADDRESS_C };
+  const unresolved = await resolve(ADDRESS_D, []);
+  A.equal(unresolved.resolved, false, 'precondition: the class with no candidate resolved');
+  const set = [pinned, notAdmitted, unbound, unresolved];
+  const expected = new Map([[ADDRESS_A, true], [ADDRESS_B, false], [ADDRESS_C, false], [ADDRESS_D, false]]);
+  const bundled = new Set(resolution.sourceBundlesFor(set).map((b) => b.address));
+  const reportOf = new Map(set.map((r) => [r.address, outputs.artifactReportEntryFor(r)]));
+  const bindingOf = new Map(resolution.classBindingsFor(set).map((b) => [b.address, b]));
+  const pcs = mappedPcsOf(pinned.artifact.debugInfo).slice(0, 24);
+  const { calls, hexOf } = recordThrough(recording.contractSourcesFor(set, makeMap),
+    set.map((r) => [r.address, pcs]), resolution.classBindingsFor(set));
+  const provenance = logs.get(recording.RECORDING_METADATA_KEYS.sourceProvenance) ?? '';
+  for (const r of set) {
+    const want = expected.get(r.address);
+    const report = reportOf.get(r.address);
+    const named = calls.some((c) => c.address === hexOf(r.address) && !RECORDER_FRAME.test(c.name));
+    const entry = provenance.split(' || ').find((e) => e.startsWith(`${r.address} `)) ?? '';
+    const facts = {
+      reportAdmitted: report.admitted,
+      bindingAdmitted: r.resolved ? bindingOf.get(r.address).admitted : false,
+      bundle: bundled.has(r.address),
+      sourcesListed: 'sources' in report,
+      namesEmitted: named,
+      provenanceAdmitted: / admitted=yes( |$)/.test(entry) ? true : / admitted=no( |$)/.test(entry) ? false : 'absent',
+    };
+    for (const [k, v] of Object.entries(facts)) {
+      A.equal(v, want, `${r.address}: ${k} is ${v}, expected ${want} (${JSON.stringify(facts)})`);
+    }
+    A.equal(typeof report.admitted, 'boolean', `${r.address}: the report entry states no admission`);
+  }
+  // Bound and not admitted keeps its binding and pin in the report.
+  A.deepEqual([reportOf.get(ADDRESS_B).binding, reportOf.get(ADDRESS_B).pin], ['pinned-package', notAdmitted.pin]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// T19 — the loader for each release major: 5.x from orchestration/'s pinned stdlib, 6.x as before
+// ---------------------------------------------------------------------------------------------
+// The driver resolves with `artifactLoaders()` (artifact_sources.mjs): a closed map {5, 6}. These
+// arms drive that exact object through the real resolver.
+const ORCH_LOCK = JSON.parse(readFileSync(join(root, 'orchestration/package-lock.json'), 'utf8'));
+const REPLAY_LOCK = JSON.parse(readFileSync(join(root, 'replay/package-lock.json'), 'utf8'));
+const lockPinOf = (lock, name) => {
+  const e = lock.packages[`node_modules/${name}`];
+  return { name, version: e.version, integrity: e.integrity };
+};
+const V5_STDLIB = lockPinOf(ORCH_LOCK, '@aztec/stdlib');
+const V6_STDLIB = lockPinOf(REPLAY_LOCK, '@aztec-labs/stdlib');
+let loaders;
+
+await arm('T19 the loader map is exactly {5, 6}, each verified against its own lockfile at load', async () => {
+  loaders = await sources.artifactLoaders();
+  A.deepEqual(loaders.absent, {}, `a loader is absent: ${JSON.stringify(loaders.absent)}`);
+  A.deepEqual([...loaders.byMajor.keys()].sort(), [5, 6]);
+  A.equal(loaders.unpinnedMajor, 6);
+  A.deepEqual(V5_STDLIB.version, '5.0.0-nightly.20260626', 'orchestration/ pins another 5.x stdlib');
+  A.deepEqual(loaders.byMajor.get(5).verifiedWith, V5_STDLIB, 'the 5.x loader records another stdlib');
+  A.deepEqual(loaders.byMajor.get(6).verifiedWith, V6_STDLIB, 'the 6.x loader records another stdlib');
+  // 6.x is the very crypto the resolver used before loaders existed.
+  A.equal(loaders.byMajor.get(6).crypto, artifactCrypto, 'the 6.x loader is not the shipped artifactCrypto');
+});
+
+/**
+ * A scratch copy of orchestration/'s manifest, lock, npm install record and the installed
+ * package.json of @aztec/stdlib, @aztec/foundation and every @aztec/* package the recursive walk
+ * reaches from that stdlib (taken from the walk over the real install): exactly the files the 5.x
+ * loader's lock check reads, so each can be changed alone.
+ */
+const ORCH_CLOSURE = sources.lockedTransitiveOf(join(root, 'orchestration'), '@aztec/stdlib');
+function scratchV5Install() {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'v5-loader-'));
+  const deps = Object.keys(ORCH_LOCK.packages['node_modules/@aztec/stdlib'].dependencies)
+    .filter((d) => d.startsWith('@aztec/'));
+  const keys = [...new Set(['node_modules/@aztec/stdlib', 'node_modules/@aztec/foundation', ...(ORCH_CLOSURE.checked ?? [])])];
+  for (const key of keys) {
+    mkdirSync(join(dir, key), { recursive: true });
+    writeFileSync(join(dir, key, 'package.json'), readFileSync(join(root, 'orchestration', key, 'package.json')));
+  }
+  for (const rel of ['package.json', 'package-lock.json', 'node_modules/.package-lock.json']) {
+    writeFileSync(join(dir, rel), readFileSync(join(root, 'orchestration', rel)));
+  }
+  const edit = (rel, f) => {
+    const json = JSON.parse(readFileSync(join(dir, rel), 'utf8'));
+    f(json);
+    writeFileSync(join(dir, rel), JSON.stringify(json));
+  };
+  return { dir, deps, edit };
+}
+
+await arm('T19 the 5.x lock check passes on an unchanged copy of orchestration/ (control)', async () => {
+  const t = scratchV5Install();
+  try {
+    A.ok(t.deps.length > 0, 'precondition: the lock lists no @aztec dependency of @aztec/stdlib');
+    A.equal(ORCH_CLOSURE.ok, true, `the real install fails the walk: ${ORCH_CLOSURE.reason}`);
+    A.deepEqual(sources.lockedTransitiveOf(t.dir, '@aztec/stdlib'), ORCH_CLOSURE);
+    // The walk is recursive: it reaches @aztec/noir-types, which the stdlib does not list directly.
+    const noirTypes = ORCH_CLOSURE.checked.find((k) => k.endsWith('/@aztec/noir-types'));
+    A.ok(noirTypes !== undefined, `the walk does not reach @aztec/noir-types: ${ORCH_CLOSURE.checked}`);
+    A.ok(!t.deps.includes('@aztec/noir-types'), 'precondition: noir-types is a direct dependency, so this proves nothing');
+  } finally {
+    rmSync(t.dir, { recursive: true, force: true });
+  }
+});
+
+for (const [label, change, reason] of [
+  ['the lock records another integrity for @aztec/stdlib',
+    (t) => t.edit('package-lock.json', (l) => { l.packages['node_modules/@aztec/stdlib'].integrity = OTHER_INTEGRITY; }),
+    /@aztec\/stdlib: .*integrity or the source does not match/],
+  ['the lock records another integrity for @aztec/foundation',
+    (t) => t.edit('package-lock.json', (l) => { l.packages['node_modules/@aztec/foundation'].integrity = OTHER_INTEGRITY; }),
+    /@aztec\/foundation: .*integrity or the source does not match/],
+  ['npm\'s install record of a transitive @aztec dependency differs from the lock',
+    (t) => t.edit('node_modules/.package-lock.json', (r) => {
+      r.packages[`node_modules/${t.deps.find((d) => d !== '@aztec/foundation')}`].integrity = OTHER_INTEGRITY;
+    }), /install record of node_modules\/@aztec\/\S+ differs from the lock/],
+  ['npm\'s install record of @aztec/noir-types (reached only through @aztec/noir-noirc_abi) differs from the lock',
+    (t) => t.edit('node_modules/.package-lock.json', (r) => {
+      r.packages[ORCH_CLOSURE.checked.find((k) => k.endsWith('/@aztec/noir-types'))].integrity = OTHER_INTEGRITY;
+    }), /install record of \S*@aztec\/noir-types differs from the lock/],
+]) {
+  await arm(`T19 the 5.x loader is not loaded when ${label} (its candidates are then refused)`, async () => {
+    const t = scratchV5Install();
+    try {
+      change(t);
+      const v5 = await sources.v5Loader({ installRoot: t.dir });
+      A.ok('absent' in v5, `${label}: the 5.x loader was loaded`);
+      A.match(v5.absent, reason, `${label}: refused for another reason: ${v5.absent}`);
+      const without = await sources.artifactLoaders({ v5InstallRoot: t.dir });
+      A.deepEqual([...without.byMajor.keys()], [6]);
+      const r = await resolveContractArtifact(CHAIN_FEE_JUICE.address, CHAIN_FEE_JUICE_CLASS,
+        [providers.packageArtifactProvider(fetchedReleases())], without);
+      A.equal(r.resolved, false);
+      A.deepEqual(r.rejected.map((x) => x.fault), ['no-loader-for-release']);
+    } finally {
+      rmSync(t.dir, { recursive: true, force: true });
+    }
+  });
+}
+
+await arm('T19 the chain\'s FeeJuice 0x1f85d8b9… resolves pinned-package, admitted, through the driver\'s resolver path', async () => {
+  const r = await resolveContractArtifact(CHAIN_FEE_JUICE.address, CHAIN_FEE_JUICE_CLASS, sources.liveChainProviders(), loaders);
+  A.equal(r.resolved, true, `not resolved: ${r.reason}`);
+  A.equal(r.contractClassId, FEE_JUICE_CLASS_ID);
+  A.equal(r.artifact.artifactHash, CHAIN_FEE_JUICE_CLASS.artifactHash, 'artifact hash');
+  A.equal(Buffer.from(r.artifact.bytecode).toString('base64'), CHAIN_FEE_JUICE_CLASS.packedBytecode, 'public bytecode');
+  A.deepEqual([r.binding, r.bindingRefusal, r.pin], ['pinned-package', null, FETCHED_PIN]);
+  A.deepEqual(r.verifiedWith, V5_STDLIB, 'the resolution does not record the 5.x stdlib that verified it');
+  A.equal(r.admitted, true, 'the chain\'s FeeJuice is not admitted');
+  const outputs = await mod('replay/tools/capture_outputs.mjs');
+  const entry = outputs.artifactReportEntryFor(r);
+  A.deepEqual([entry.admitted, entry.verifiedWith], [true, V5_STDLIB]);
+  A.equal(resolution.sourceBundlesFor([r]).length, 1, 'no bundle for the admitted class');
+  const list = recording.contractSourcesFor([r], makeMap);
+  const { calls, hexOf } = recordThrough(list, [[r.address, mappedPcsOf(r.artifact.debugInfo).slice(0, 24)]],
+    resolution.classBindingsFor([r]));
+  A.ok(calls.some((c) => c.address === hexOf(r.address) && !RECORDER_FRAME.test(c.name)), 'no Noir names emitted');
+  A.match(logs.get(recording.RECORDING_METADATA_KEYS.sourceProvenance) ?? '', /admitted=yes /);
+});
+
+await arm('T19 a 6.x class is unchanged: same answer as the bare shipped crypto, recorded as the 6.x stdlib', async () => {
+  const before = await resolve(ADDRESS_A, [packageProvider()]);
+  const now = await resolveContractArtifact(ADDRESS_A, contractClass, [packageProvider()], loaders);
+  A.equal(outcomeOf(now), outcomeOf(before));
+  A.deepEqual([now.contractClassId, now.artifact.debugDigest, now.pin, now.admitted],
+    [before.contractClassId, before.artifact.debugDigest, before.pin, before.admitted]);
+  A.equal(before.verifiedWith, null);
+  A.deepEqual(now.verifiedWith, V6_STDLIB);
+  // An explorer's candidate carries no pin and is read with the 6.x stdlib, as before.
+  const viaExplorer = await resolveContractArtifact(ADDRESS_B, contractClass, [explorerProvider(genuine())], loaders);
+  A.deepEqual([viaExplorer.resolved, viaExplorer.binding, viaExplorer.verifiedWith], [true, 'unbound', V6_STDLIB]);
+});
+
+await arm('T19 a 5.x release NOT on the list verifies and is not admitted: no bundle, no sources, no names', async () => {
+  const pin = { ...FETCHED_PIN, integrity: OTHER_INTEGRITY };
+  const r = await resolveContractArtifact(CHAIN_FEE_JUICE.address, CHAIN_FEE_JUICE_CLASS,
+    [providers.packageArtifactProvider([{ ...fetched, pin: { ...pin, lockfile: 'test' } }])], loaders);
+  A.deepEqual([r.resolved, r.binding, r.pin, r.verifiedWith], [true, 'pinned-package', pin, V5_STDLIB]);
+  A.equal(r.admitted, false, 'a 5.x pin not on the list is admitted');
+  const outputs = await mod('replay/tools/capture_outputs.mjs');
+  const entry = outputs.artifactReportEntryFor(r);
+  A.deepEqual([entry.admitted, 'sources' in entry, entry.binding, entry.pin], [false, false, 'pinned-package', pin]);
+  A.deepEqual(resolution.sourceBundlesFor([r]), []);
+  A.deepEqual(recording.contractSourcesFor([r], makeMap), []);
+});
+
+await arm('T19 an unknown or unparsable major is refused as no-loader-for-release, never defaulted', async () => {
+  for (const version of ['7.0.0', '4.9.9', '0.1.0', 'latest']) {
+    const pin = { name: FETCHED_PIN.name, version, integrity: FETCHED_PIN.integrity, lockfile: 'test' };
+    const r = await resolveContractArtifact(CHAIN_FEE_JUICE.address, CHAIN_FEE_JUICE_CLASS,
+      [providers.packageArtifactProvider([{ ...fetched, version, pin }])], loaders);
+    A.equal(r.resolved, false, `major of ${version} was given a loader`);
+    A.deepEqual(r.rejected.map((x) => x.fault), ['no-loader-for-release'], `${version}: ${JSON.stringify(r.rejected)}`);
+  }
+  A.equal(resolution.majorOf('5.3.0-nightly.20260819'), 5);
+  A.equal(resolution.majorOf('6.0.0'), 6);
+  A.equal(resolution.majorOf('latest'), null);
+});
+
+await arm('T19 isolation: each artifact refused through the other major\'s loader; both work in one process, either order', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const artifact = join(process.env.AZTEC_PINNED_RELEASE_FETCHES, sources.pinnedReleaseDirName(FETCHED_PIN), 'artifacts', 'FeeJuice.json');
+  for (const order of ['v6-first', 'v5-first']) {
+    const out = JSON.parse(execFileSync(process.execPath,
+      [join(root, 'verification/_loader_isolation_probe.mjs'), order, artifact], { encoding: 'utf8' }).trim().split('\n').at(-1));
+    A.deepEqual([out.majors, out.absent], [[5, 6], {}], `${order}: loaders ${JSON.stringify(out)}`);
+    A.deepEqual(out.v6, { classId: '0x1fa4d16bbcc242b144b07ee9a424083ee404ed9ce11037b24c465057b6a92c59',
+      verifiedWith: '6.0.0', digest: out.v6.digest }, `${order}: v6 ${JSON.stringify(out.v6)}`);
+    A.deepEqual(out.v5, { classId: FEE_JUICE_CLASS_ID, verifiedWith: '5.0.0-nightly.20260626', digest: out.v5.digest },
+      `${order}: v5 ${JSON.stringify(out.v5)}`);
+    A.deepEqual(out.firstAgain, out[order.slice(0, 2)], `${order}: the first class answered differently after the second loaded`);
+    A.ok(Array.isArray(out.v5ThroughV6.refused), `${order}: a v5 artifact verified through the v6 loader`);
+    A.ok(Array.isArray(out.v6ThroughV5.refused), `${order}: a v6 artifact verified through the v5 loader`);
+    A.equal(out.distinctCrypto, true);
+    A.deepEqual(out.newGlobals.filter((g) => !['__zod_globalConfig', '__zod_globalRegistry'].includes(g)), [],
+      `${order}: a global other than zod's registry appeared: ${out.newGlobals}`);
+    A.equal(out.bbBinaryPath, null, `${order}: BB_BINARY_PATH is set`);
+    console.log(`    ${order}: v6 ${out.v6.classId.slice(0, 12)}… v5 ${out.v5.classId.slice(0, 12)}… `
+      + `v5-via-v6 ${out.v5ThroughV6.refused} v6-via-v5 ${out.v6ThroughV5.refused} globals ${out.newGlobals}`);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// T20 — the runtime names its exact commit
+// ---------------------------------------------------------------------------------------------
+await arm('T20 runtimeIdentity names this checkout\'s commit, takes a packager\'s full commit, refuses anything else', async () => {
+  const { runtimeIdentity } = await mod('replay/tools/runtime_identity.mjs');
+  const { execFileSync } = await import('node:child_process');
+  const head = execFileSync('git', ['-C', root, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const here = runtimeIdentity({ env: {} });
+  A.deepEqual([here.commit, here.source], [head, 'git']);
+  A.equal(typeof here.dirty, 'boolean');
+  A.deepEqual(runtimeIdentity({ env: { AZTEC_AVM_RUNTIME_COMMIT: 'a'.repeat(40) } }),
+    { commit: 'a'.repeat(40), dirty: false, source: 'AZTEC_AVM_RUNTIME_COMMIT' });
+  A.equal(runtimeIdentity({ env: { AZTEC_AVM_RUNTIME_COMMIT: 'abc123' } }).commit, null, 'a short commit was passed on');
+  A.equal(runtimeIdentity({ env: {}, root: join(process.env.TMPDIR ?? tmpdir()) }).commit, null, 'a non-checkout named a commit');
+  const driver = readFileSync(join(root, 'replay/tools/replay_settled_transaction.mjs'), 'utf8');
+  A.match(driver, /runtime: runtimeIdentity\(\),/, 'the report does not carry the runtime identity');
+  A.match(driver, /const loaders = await artifactLoaders\(\);/, 'the driver does not resolve with artifactLoaders');
+});
+
+// ---------------------------------------------------------------------------------------------
+// T17 — the vendored source-display list equals the explorer's, and the check fails closed
+// ---------------------------------------------------------------------------------------------
+// DESIGN. The list lives in two repositories: blocktracer's tools/chain/source-display.json (the
+// source) and replay/src/source_display_releases.ts (the reviewed copy the recorder reads). The
+// copy records the sha256 of the exact source bytes it was taken from. This file EMBEDS, in a
+// file of its own, the canonical form of that source's {format, releases} and the same sha256.
+// So, offline, the copy is checked against the embedded form: an edit to the copy, to the embedded
+// form or to either digest alone goes red, and only an edit to both, which a reviewer sees as a
+// change to the list, goes through. When the source file is reachable (BLOCKTRACER_SOURCE_DISPLAY
+// names it) its bytes are hashed and its releases compared too, so a change on the blocktracer
+// side goes red here until the copy is reviewed and re-recorded. A path that is named and cannot be
+// read fails; it never falls back to the offline leg.
+const EMBEDDED_SOURCE_DISPLAY = Object.freeze({
+  fileSha256: 'cd6b9c41946a8a111af91f7c01e632acc20de7badc5be68371ba0e4b8ca0600e',
+  canonical: '{"format":"blocktracer/source-display@2","releases":['
+    + '{"integrity":"sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==",'
+    + '"measuredFrom":"aztec-avm-runtime 238a3a5b9fe9346868cc7fab84a8aa54513287dd (flake input aztec-avm-runtime-historical), replay/package-lock.json node_modules/@aztec/protocol-contracts",'
+    + '"name":"@aztec/protocol-contracts","version":"5.3.0-nightly.20260819"},'
+    + '{"integrity":"sha512-8wcD7vDKr7XxQDGpa1YOJTFioHmcRqQ7C5SNjs+3DWOQ37yqBWakkTJEcUOfTEwHElt5bzRmqKlOXhZFw8GzVA==",'
+    + '"measuredFrom":"aztec-avm-runtime c53f4ee4417c9eca3534b754cd821435a52a179f (flake input aztec-avm-runtime), replay/package-lock.json node_modules/@aztec-labs/protocol-contracts; f12b2495 records the same version and integrity",'
+    + '"name":"@aztec-labs/protocol-contracts","version":"6.0.0"}]}',
+});
+const vendored = () => ({ format: sourceDisplay.SOURCE_DISPLAY_FORMAT,
+  releases: sourceDisplay.SOURCE_DISPLAY_RELEASES.map((r) => ({ ...r })),
+  derivedFrom: { ...sourceDisplay.SOURCE_DISPLAY_DERIVED_FROM } });
+
+await arm('T17 the vendored list equals the explorer\'s list (embedded form, and the file when reachable)', async () => {
+  const path = process.env.BLOCKTRACER_SOURCE_DISPLAY;
+  const fileBytes = path ? readFileSync(path) : null;
+  const verdict = agreement.sourceDisplayAgreement({ vendored: vendored(), embedded: EMBEDDED_SOURCE_DISPLAY, fileBytes });
+  A.deepEqual(verdict.faults, [], 'the vendored list disagrees');
+  A.equal(verdict.ok, true);
+  console.log(fileBytes === null
+    ? '    note: BLOCKTRACER_SOURCE_DISPLAY is not set, so the blocktracer file was NOT compared; '
+      + 'the vendored list was compared with the embedded canonical form only'
+    : `    blocktracer file compared: ${path} (sha256 ${agreement.sha256Hex(fileBytes)})`);
+  A.equal(sourceDisplay.SOURCE_DISPLAY_FORMAT, 'blocktracer/source-display@2');
+});
+
+await arm('T17 the agreement check fails closed on a one-sided edit (each leg)', async () => {
+  const check = (v, e, f = null) => agreement.sourceDisplayAgreement({ vendored: v, embedded: e, fileBytes: f });
+  const extra = { name: '@example/protocol-contracts', version: '1.0.0', integrity: OTHER_INTEGRITY, measuredFrom: 'x' };
+  // Offline leg.
+  const added = vendored();
+  added.releases.push(extra);
+  A.equal(check(added, EMBEDDED_SOURCE_DISPLAY).ok, false, 'a release added to the vendored list alone passed');
+  const changed = vendored();
+  changed.releases[1] = { ...changed.releases[1], integrity: OTHER_INTEGRITY };
+  A.equal(check(changed, EMBEDDED_SOURCE_DISPLAY).ok, false, 'a vendored integrity changed alone passed');
+  const digest = vendored();
+  digest.derivedFrom.sha256 = '0'.repeat(64);
+  A.equal(check(digest, EMBEDDED_SOURCE_DISPLAY).ok, false, 'the recorded sha256 changed alone passed');
+  A.equal(check(vendored(), { ...EMBEDDED_SOURCE_DISPLAY, canonical: EMBEDDED_SOURCE_DISPLAY.canonical.replace('6.0.0', '6.0.1') }).ok,
+    false, 'the embedded form changed alone passed');
+  A.equal(check(vendored(), { canonical: EMBEDDED_SOURCE_DISPLAY.canonical }).ok, false, 'a missing embedded digest passed');
+  // File leg, over synthetic files whose digests the vendored copy is re-pointed at, so each arm
+  // isolates one comparison.
+  const asFile = (obj) => Buffer.from(JSON.stringify(obj, null, 2));
+  const same = asFile({ format: sourceDisplay.SOURCE_DISPLAY_FORMAT, releases: vendored().releases });
+  const pointAt = (bytes) => {
+    const v = vendored();
+    v.derivedFrom.sha256 = agreement.sha256Hex(bytes);
+    return [v, { ...EMBEDDED_SOURCE_DISPLAY, fileSha256: v.derivedFrom.sha256 }];
+  };
+  A.deepEqual(check(...pointAt(same), same).faults, [], 'the file-leg control does not pass');
+  const touched = Buffer.concat([same, Buffer.from(' ')]);
+  A.equal(check(...pointAt(same), touched).ok, false, 'a file whose bytes changed (releases unchanged) passed');
+  const more = asFile({ format: sourceDisplay.SOURCE_DISPLAY_FORMAT, releases: [...vendored().releases, extra] });
+  A.equal(check(...pointAt(more), more).ok, false, 'a file with another release set passed');
+  A.equal(check(...pointAt(Buffer.from('{')), Buffer.from('{')).ok, false, 'a file that is not JSON passed');
 });
 
 done();
