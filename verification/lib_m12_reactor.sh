@@ -143,8 +143,9 @@ l1_to_l2_msg_exists
 pad_trees
 as_unconstrained"
 
-# The complete export list, sorted: the two toolchain exports plus the thirty-seven this module
-# names in its own link line.
+# The complete export list, sorted: the two toolchain exports plus the thirty-nine this module
+# names in its own link line (M12's thirty-seven and the L1-to-L2 overlay's two:
+# avm_l1_to_l2_message_reads and avm_merkle_db_seed_l1_to_l2_message).
 M12_EXPECTED_EXPORTS="_initialize
 avm_abi_version
 avm_alloc
@@ -161,6 +162,7 @@ avm_contract_db_register_class
 avm_contract_db_register_instance
 avm_contract_db_revert_checkpoint
 avm_free
+avm_l1_to_l2_message_reads
 avm_merkle_db_append_leaves
 avm_merkle_db_commit_checkpoint
 avm_merkle_db_create
@@ -177,6 +179,7 @@ avm_merkle_db_insert_indexed_leaves_nullifier_tree
 avm_merkle_db_insert_indexed_leaves_public_data_tree
 avm_merkle_db_pad_tree
 avm_merkle_db_revert_checkpoint
+avm_merkle_db_seed_l1_to_l2_message
 avm_result_len
 avm_result_ptr
 avm_simulate
@@ -185,7 +188,7 @@ avm_steps_batch
 avm_steps_count
 memory"
 
-M12_EXPECTED_EXPORT_COUNT=39
+M12_EXPECTED_EXPORT_COUNT=41
 M12_EXPECTED_IMPORT_COUNT=12
 M12_EXPECTED_WASI_IMPORT_COUNT=11
 
@@ -245,6 +248,25 @@ M12_OUR_ONLY_TYPE=AvmReactorError
 
 export M12_PATCH_9 M12_TREE_NAME M12_WASM_BUILD M12_NATIVE_BUILD M12_HOST
 
+# THE L1-TO-L2 OVERLAY ON THE v6 TREE, as patches ten to twelve on M12's nine. This tree is the one
+# the node-host job publishes avm.wasm from, so the overlay is part of the published module.
+#   0001  records each L1TOL2MSGEXISTS check (leaf index, message hash, answer) and adds a seed export
+#         for the resident L1-to-L2 tree. Its added lines are identical to verification/l7/0001-*.patch,
+#         which applies on the 233d8e0993 anchor's thirteen-patch tree; only the context differs.
+#   0002  tests the reads on the HINT-COLLECTION path, which is the path a replay takes
+#         (collect_hints = true -> simulate_for_witgen_internal -> the gadgets MerkleDB). 0001 alone
+#         reported reads only from the fast path's PureMerkleDB, so every live replay got an empty
+#         record list (measured 2026-12-19 on six testnet transactions).
+#   0003  the fix: the gadgets MerkleDB reports reads too.
+# L7_V6_THROUGH (default 3) is how many of the three apply. 2 is the RED arm of
+# test_l7_v6_sim_tests.sh: the hint-path tests WITHOUT their fix, which must fail. Set it together
+# with a different M12_TREE_NAME, because a tree whose patch set changes is rebuilt in place.
+L7_V6_PATCH_1="$REPO_ROOT/verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch"
+L7_V6_PATCH_2="$REPO_ROOT/verification/l7-v6/0002-test-vm2-L1-to-L2-message-reads-on-the-hint-collecti.patch"
+L7_V6_PATCH_3="$REPO_ROOT/verification/l7-v6/0003-fix-vm2-report-L1-to-L2-message-reads-on-the-hint-co.patch"
+L7_V6_THROUGH="${L7_V6_THROUGH:-2}"
+export L7_V6_PATCH_1 L7_V6_PATCH_2 L7_V6_PATCH_3 L7_V6_THROUGH
+
 # ---------------------------------------------------------------------------
 # m12_tree -> the prepared worktree, or die.
 #
@@ -254,9 +276,18 @@ export M12_PATCH_9 M12_TREE_NAME M12_WASM_BUILD M12_NATIVE_BUILD M12_HOST
 m12_tree() {
   m9_require_patches
   [ -f "$M12_PATCH_9" ] || die "M12's overlay patch is missing: $M12_PATCH_9"
+  local -a l7=()
+  case "$L7_V6_THROUGH" in
+    1) l7=("$L7_V6_PATCH_1") ;;
+    2) l7=("$L7_V6_PATCH_1" "$L7_V6_PATCH_2") ;;
+    3) l7=("$L7_V6_PATCH_1" "$L7_V6_PATCH_2" "$L7_V6_PATCH_3") ;;
+    *) die "L7_V6_THROUGH must be 1, 2 or 3, not '$L7_V6_THROUGH'" ;;
+  esac
+  local p
+  for p in "${l7[@]}"; do [ -f "$p" ] || die "an L1-to-L2 overlay patch is missing: $p"; done
   M12_TREE=$(m6_prepare_tree "$M12_TREE_NAME" \
     "$M6_PATCH_1" "$M6_PATCH_2" "$M6_PATCH_3" "$M6_PATCH_4" \
-    "$M9_OBSERVER_PATCH" "$M7_PATCH_5" "$M8_PATCH_6" "$M9_PATCH_7" "$M12_PATCH_9")
+    "$M9_OBSERVER_PATCH" "$M7_PATCH_5" "$M8_PATCH_6" "$M9_PATCH_7" "$M12_PATCH_9" "${l7[@]}")
   # A command substitution swallows `die`, so the tree can come back empty and every later
   # `git -C ""` would run in the CALLER's repository. M6 was bitten by exactly this.
   m6_tree_or_die M12_TREE

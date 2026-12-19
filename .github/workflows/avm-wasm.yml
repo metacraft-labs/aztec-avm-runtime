@@ -1754,12 +1754,29 @@ jobs:
         shell: bash
         run: dev-exec just verify-m17 2>&1 | tee verify-m17.log
 
+      # The L1-to-L2 overlay's ten C++ tests, on the SAME tree the module above was built from, in a
+      # separate build directory so the module's bytes are not touched; then the RED arm, the tree
+      # without the overlay's fix (verification/l7-v6/0003), on which exactly the two hint-path tests
+      # must fail. `always()` so a failing M17 check does not hide whether the overlay's tests pass.
+      - name: Run the L1-to-L2 overlay's C++ tests on the module's tree, and the RED arm
+        if: always()
+        working-directory: aztec-avm-runtime
+        env:
+          M17_WORK: ${{ github.workspace }}/m17-work
+        shell: bash
+        run: |
+          set -o pipefail
+          dev-exec bash verification/test_l7_v6_sim_tests.sh 2>&1 | tee l7-v6-sim-tests.log; green=$?
+          dev-exec bash verification/test_l7_v6_sim_tests.sh --red 2>&1 | tee l7-v6-sim-tests-red.log; red=$?
+          [ "$green" = 0 ] && [ "$red" = 0 ]
+
       - name: Collect the transcripts and the engine probes
         if: always()
         run: |
           set -uo pipefail
           mkdir -p artifacts-m17
           cp aztec-avm-runtime/verify-m17.log artifacts-m17/ 2>/dev/null || true
+          cp aztec-avm-runtime/l7-v6-sim-tests.log aztec-avm-runtime/l7-v6-sim-tests-red.log "${{ github.workspace }}"/m17-work/l7-v6-sim-tests.out "${{ github.workspace }}"/m17-work/l7-v6-sim-tests-red.out artifacts-m17/ 2>/dev/null || true
           for f in "${{ github.workspace }}"/m17-work/node-host.* \
                    "${{ github.workspace }}"/m17-work/engine-*.txt \
                    "${{ github.workspace }}"/m17-work/reuse-sites.txt \

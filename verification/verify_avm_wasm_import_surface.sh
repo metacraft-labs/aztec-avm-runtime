@@ -307,9 +307,9 @@ for back in path_open path_create_directory path_unlink_file fd_readdir sock_acc
   assert_ge "the no-gc control DOES import $back" 1 \
     "$(printf '%s\n' "$nogc_imports" | grep -cx "wasi_snapshot_preview1\.$back")"
 done
-assert_eq "and its export list is still the thirty-nine the link line names — only the collector changed" \
+assert_eq "and its export list is still the $M12_EXPECTED_EXPORT_COUNT the link line names — only the collector changed" \
   "$M12_EXPECTED_EXPORT_COUNT" "$(m12_wasm_module_exports "$NOGC" | grep -c .)"
-note "no-gc control: $NOGC_WASI WASI imports against the reactor's $M12_EXPECTED_WASI_IMPORT_COUNT, with the same 39 exports"
+note "no-gc control: $NOGC_WASI WASI imports against the reactor's $M12_EXPECTED_WASI_IMPORT_COUNT, with the same $M12_EXPECTED_EXPORT_COUNT exports"
 
 # --- the OTHER artefact in this tree, so M7's number and this one are measured together ---------
 SIMTESTS="$M12_TREE/barretenberg/cpp/$M12_WASM_BUILD/bin/vm2_sim_tests"
