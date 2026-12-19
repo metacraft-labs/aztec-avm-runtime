@@ -2,15 +2,17 @@
 # test_checks_run_only_the_locked_bb — a check runs bb.js on the locked bb wrapper or on its WASM
 # backend, never on a bb it inherits, and its receipt says which.
 #
-# THE DEFECT. The Linux dev shell exports the locked wrapper (nix/bb-native-runtime.nix) as
-# BB_BINARY_PATH, but keeps a value the caller already had: that precedence is for developers.
+# THE DEFECT. The Linux dev shell used to export the locked wrapper (nix/bb-native-runtime.nix) as
+# BB_BINARY_PATH, keeping a value the caller already had. It now names it only as AZTEC_LOCKED_BB:
+# the wrapper is the diffsim's v5 oracle, and a shell-wide BB_BINARY_PATH also reached the replay's
+# bb.js 6.x (flake.nix). A caller's own BB_BINARY_PATH still passes through the shell untouched.
 # Every check sources lib.sh, whose `_force_bbjs_wasm_backend` used to start with
 # `[ -n "${BB_BINARY_PATH:-}" ] && return 0`, and nothing compared the effective bb with the
 # locked wrapper or recorded which executable ran. So a check run with an inherited override ran
 # on that bb — however protocol-compatible — and its result read as a result of the locked one.
 #
 # WHAT IS ASSERTED, all against the real dev shell and the real wrapper:
-#   1. the dev shell names its wrapper under AZTEC_LOCKED_BB as well as BB_BINARY_PATH's default;
+#   1. the dev shell names its wrapper under AZTEC_LOCKED_BB and exports no BB_BINARY_PATH itself;
 #   2. a working copy of that wrapper exists elsewhere, with a different digest (the control bb);
 #   3. a check that inherits BB_BINARY_PATH=<copy> is refused by name, and so is a real check run
 #      inside a dev shell entered with that override — the reproducer, end to end;
@@ -210,13 +212,16 @@ arm_rc() { cat "$SCRATCH/$1.rc"; }
 echo "== 1. the locked wrapper, as the dev shell names it to a caller that brings no bb"
 # ---------------------------------------------------------------------------
 NAMES="$(devshell -u BB_BINARY_PATH -u AZTEC_LOCKED_BB -- \
-  'printf "default-bb=%s\nlocked-bb=%s\n" "${BB_BINARY_PATH-}" "${AZTEC_LOCKED_BB-}"' 2>"$SCRATCH/names.err")" \
+  'printf "default-bb=%s\nlocked-bb=%s\n" "${BB_BINARY_PATH-<unset>}" "${AZTEC_LOCKED_BB-}"' 2>"$SCRATCH/names.err")" \
   || die "nix develop failed in $REPO_ROOT: $(tail -5 "$SCRATCH/names.err")"
-WRAPPER="$(printf '%s\n' "$NAMES" | sed -n 's/^default-bb=//p' | tail -1)"
+DEFAULT="$(printf '%s\n' "$NAMES" | sed -n 's/^default-bb=//p' | tail -1)"
 LOCKED="$(printf '%s\n' "$NAMES" | sed -n 's/^locked-bb=//p' | tail -1)"
-assert_nix_store "the dev shell's default BB_BINARY_PATH is a store path" "$WRAPPER"
-[ -x "$WRAPPER" ] || die "the dev shell's default bb is not an executable: [$WRAPPER]"
-assert_eq "…and the dev shell names the same wrapper under AZTEC_LOCKED_BB" "$WRAPPER" "$LOCKED"
+# The shell exports no BB_BINARY_PATH of its own: the wrapper is the diffsim's v5 oracle, and as a
+# shell-wide default it reached the replay's bb.js 6.x as well (flake.nix, replay/src/bb_binary.ts).
+assert_eq "the dev shell exports no BB_BINARY_PATH of its own" "<unset>" "$DEFAULT"
+WRAPPER="$LOCKED"
+assert_nix_store "the dev shell names its locked wrapper under AZTEC_LOCKED_BB, a store path" "$WRAPPER"
+[ -x "$WRAPPER" ] || die "the dev shell's locked bb is not an executable: [$WRAPPER]"
 
 # The wrapper's shape, read here with sed rather than with lib.sh's reader, so the digests below
 # are an independent computation and not lib.sh agreeing with itself.

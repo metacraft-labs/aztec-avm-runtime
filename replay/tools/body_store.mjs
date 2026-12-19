@@ -48,6 +48,7 @@
 import { readFile } from 'node:fs/promises';
 
 import { Barretenberg, BarretenbergSync } from '@aztec-foundation/bb.js';
+import { assertNoForeignBbBinary } from '../src/bb_binary.ts';
 import { jsonStringify } from '@aztec-labs/foundation/json-rpc';
 import { BufferReader } from '@aztec-labs/foundation/serialize';
 import { computeCalldataHash } from '@aztec-labs/stdlib/hash';
@@ -147,6 +148,9 @@ export async function storeBaseFor(network, { fetchImpl = liveFetch } = {}) {
 }
 
 export async function initializeReplayCrypto() {
+  // A foreign native `bb` decodes no body of this bb.js (../src/bb_binary.ts). Refused by name
+  // here, before either singleton is created, rather than as a "point not on curve" per body.
+  assertNoForeignBbBinary();
   // Tx parsing decompresses points synchronously; transaction hashing uses the
   // async singleton. Neither operation proves or verifies a proof, so the
   // upstream hash-only option avoids fetching an unused proving CRS when the
@@ -365,9 +369,10 @@ export function bodyStoreFetch(inner, answer) {
 
 /**
  * The block driver's prefetch: every body of a block, fetched and verified BEFORE the block pass,
- * so that a body the store refuses is a NAMED per-transaction refusal (`BodyStoreRefused`) rather
- * than a transport failure. A throw inside a `JsonRpcFetch` reaches the caller as
- * `NodeUnreachable` (node_client.ts wraps every fetch failure), which would name the wrong thing.
+ * so that a body the store refuses is a per-transaction refusal (`BodyStoreRefused`) the block pass
+ * can record against its transaction. (A refusal thrown inside a `JsonRpcFetch` now keeps its own
+ * name as well — node_client.ts no longer wraps it in `NodeUnreachable` — but it would still end
+ * the whole block pass rather than one transaction.)
  *
  * Returns `served` (hash -> `getTxByHash` result, for `bodyStoreFetch`'s `answer`), `refused`
  * (hash -> the `BodyStoreRefused`), and `absent` (hashes the store answered 404 for; the node is

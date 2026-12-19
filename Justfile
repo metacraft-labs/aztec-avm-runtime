@@ -1124,6 +1124,16 @@ test-locked-bb:
     @verification/test_checks_run_only_the_locked_bb.sh
     @verification/test_checks_run_only_the_locked_bb.sh --mutate
 
+# The replay refuses, by name, a native bb that is not its own bb.js's (the dev shell's v5 diffsim
+# oracle made every v6 body fail to decode), and a body the store's verifier refuses is reported as
+# `body-store-refused`, not as an unreachable node. Controls: unset, bb.js's own bb and a missing
+# path all run; a dead transport is still `replay-node-unreachable`. The second line re-runs the
+# test against copies of the replay with one piece disabled each; every one must make it fail.
+# Light: no network, no build. Linux dev shell (it needs AZTEC_LOCKED_BB).
+test-replay-foreign-bb:
+    @verification/test_replay_refuses_a_foreign_bb.sh
+    @verification/test_replay_refuses_a_foreign_bb.sh --mutate
+
 # The gate that the step-stream check (and test_observer_disabled_is_free) consult before timing:
 # it must pass where this job is not starved of CPU and refuse (exit 3) where it is, judged by PSI
 # or schedstat rather than by the host's load average. Needs no build and no work directory; the

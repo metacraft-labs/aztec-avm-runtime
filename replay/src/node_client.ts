@@ -60,6 +60,7 @@ import {
   PINNED_NETWORK,
   PINNED_PROTOCOL_VERSION,
 } from './pinned_protocol_version.ts';
+import { assertNoForeignBbBinary } from './bb_binary.ts';
 import type { AssertReplayClientIsAWitnessSource } from './membership_witness_source.ts';
 import { REPLAY_NODE_SURFACE, type ReplayNodeMethod, type ReplayNodeSurface } from './node_surface.ts';
 import { ReplayNodeSurfaceExceeded, strictSurface } from './strict_surface.ts';
@@ -239,6 +240,28 @@ function isComponentsVersionsError(err: unknown): boolean {
   return !!err && typeof err === 'object' && (err as { name?: unknown }).name === 'ComponentsVersionsError';
 }
 
+/**
+ * A refusal this replay raised itself, BELOW the transport: the body store's `BodyStoreRefused`
+ * (a body that does not decode, or decodes to another transaction) is the one that reaches here
+ * today. Every such refusal carries a string `kind`; a transport failure (`fetch` rejecting, a
+ * socket reset) carries none. It must keep its own name: wrapping it in `NodeUnreachable` reported
+ * a body that would not decode as "the Aztec node did not answer", while the node was answering
+ * every call (measured 2026-12-19, testnet, six subjects).
+ */
+function isOwnRefusal(err: unknown): err is Error & { kind: string } {
+  return err instanceof Error && !(err instanceof NodeUnreachable)
+    && typeof (err as { kind?: unknown }).kind === 'string';
+}
+
+function unwrapOwnRefusal(err: unknown): (Error & { kind: string }) | undefined {
+  // The same identity path as `unwrapTransportFailure` below: the instance `wrappedFetch` threw is
+  // the JSON-RPC error object's `data`.
+  if (isOwnRefusal(err)) return err;
+  const cause = err && typeof err === 'object' ? (err as { cause?: unknown }).cause : undefined;
+  const data = cause && typeof cause === 'object' ? (cause as { data?: unknown }).data : undefined;
+  return isOwnRefusal(data) ? data : undefined;
+}
+
 function unwrapTransportFailure(err: unknown): NodeUnreachable | undefined {
   // `sendBatch` puts the ORIGINAL error into the JSON-RPC error object's `data`, and `request`
   // throws `new Error(message, { cause: errorObject })`. So the instance we constructed is at
@@ -271,6 +294,9 @@ function unwrapTransportFailure(err: unknown): NodeUnreachable | undefined {
  */
 export function createReplayNodeClient(options: ReplayNodeClientOptions): ReplayNodeClient {
   const { url } = options;
+  // Before anything can initialise bb.js: every networked replay tool builds this client, and a
+  // foreign `bb` would make every body it fetches fail to decode (bb_binary.ts).
+  assertNoForeignBbBinary();
   const expected = options.expectedProtocolVersion ?? PINNED_PROTOCOL_VERSION;
   const fetchImpl = options.fetchImpl ?? defaultFetch;
 
@@ -284,6 +310,8 @@ export function createReplayNodeClient(options: ReplayNodeClientOptions): Replay
     try {
       answer = await fetchImpl(host, body, extraHeaders, noRetry, config);
     } catch (err) {
+      // A refusal of our own (a body that did not decode) is not the node failing to answer.
+      if (isOwnRefusal(err)) throw err;
       throw new NodeUnreachable(host, err);
     }
     for (const field of COMPONENTS_VERSION_FIELDS) {
@@ -308,6 +336,10 @@ export function createReplayNodeClient(options: ReplayNodeClientOptions): Replay
   const raw: AztecNode = createAztecNodeClient(url, { versions: expected, fetch: wrappedFetch });
 
   const classify = (err: unknown): never => {
+    const own = unwrapOwnRefusal(err);
+    if (own) {
+      throw own;
+    }
     const unreachable = unwrapTransportFailure(err);
     if (unreachable) {
       throw unreachable;

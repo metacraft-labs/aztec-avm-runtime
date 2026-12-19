@@ -152,10 +152,20 @@
 
             shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               # The locked native CLI needs the owning libc loader as well
-              # as the NAPI module's existing library path. Explicit caller
-              # overrides remain authoritative in bb.js's supported API.
-              export BB_BINARY_PATH="''${BB_BINARY_PATH:-${bbNativeRuntime}/bin/bb}"
-              # That precedence is for developers, not for the checks:
+              # as the NAPI module's existing library path.
+              #
+              # IT IS NOT EXPORTED AS BB_BINARY_PATH. That wrapper is the
+              # diffsim's oracle `bb`, built for the bb.js diffsim/package-lock
+              # locks (a 5.x), and bb.js reads BB_BINARY_PATH before it looks
+              # for the `bb` it ships. Exported to the whole shell it reached
+              # the replay's bb.js 6.x too, which then decoded no transaction
+              # body ("proof_compression: BN254 point not on curve"), on every
+              # network: measured 2026-12-19, and replay/src/bb_binary.ts now
+              # refuses such a `bb` by name. The checks never needed the export:
+              # verification/lib.sh sets BB_BINARY_PATH for each check itself,
+              # from the name below. A caller's own BB_BINARY_PATH still passes
+              # through untouched.
+              #
               # verification/lib.sh runs bb.js on no bb but this wrapper,
               # which it learns from AZTEC_LOCKED_BB. So the hook sets that
               # name from the flake whatever the caller brought, and makes
