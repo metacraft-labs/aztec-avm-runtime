@@ -265,6 +265,7 @@ export {
   VERIFICATION_FAULTS,
   classBindingsFor,
   debugDigestOf,
+  debugDigestPreimageOf,
   isArtifactPin,
   isBound,
   isSourceLevel,

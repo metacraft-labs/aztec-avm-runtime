@@ -144,6 +144,14 @@ export const VERIFICATION_FAULTS = [
   // No loader is declared for the release's major version (see `ArtifactLoaders`). Refused rather
   // than read with another major's stdlib, which can misread the artifact or fail to load it.
   'no-loader-for-release',
+  // `public_dispatch`'s debug symbols carry other than exactly one `debug_infos` entry. The digest,
+  // the source map and the recording all read `debug_infos[0]`, so a second entry would be bytes
+  // that are published and never checked; refused rather than ignored.
+  'debug-infos-count',
+  // The digest recomputed from the inputs AS STORED (the raw debug symbols and file map a bundle
+  // publishes) differs from the digest of what the loader produced, so a bundle could not
+  // reproduce its own digest.
+  'debug-digest-unreproducible',
 ] as const;
 export type VerificationFault = (typeof VERIFICATION_FAULTS)[number];
 
@@ -272,6 +280,14 @@ export interface VerifiedArtifact {
   /** `fileId -> { path, source }`, the input rung 1 needs and rung 2 does not have. */
   readonly files: ReadonlyMap<number, SourceFile>;
   /**
+   * The `public_dispatch` function's `debug_symbols` EXACTLY as the artifact stores it (base64 of a
+   * raw-DEFLATE JSON `{ debug_infos }`), the input {@link debugDigest} decodes `debugInfo` from.
+   * Published in an admitted class's {@link SourceBundle} so a consumer can recompute the digest.
+   */
+  readonly rawDebugSymbols: { readonly public_dispatch: string };
+  /** The artifact's `file_map` (`fileMap` in the camelCase shape) exactly as stored: id -> entry. */
+  readonly rawFileMap: Readonly<Record<string, unknown>>;
+  /**
    * A digest over exactly the two things `artifactHash` does NOT commit to.
    *
    * This is the number corroboration and conflicts are decided on, and it is deliberately NOT
@@ -296,7 +312,7 @@ export interface VerifiedArtifact {
  * at all, so no consumer can read the debug symbols, the source texts or the function locations of
  * a class whose debug information is not bound.
  */
-export type BytecodeLevelArtifact = Omit<VerifiedArtifact, 'debugInfo' | 'files'>;
+export type BytecodeLevelArtifact = Omit<VerifiedArtifact, 'debugInfo' | 'files' | 'rawDebugSymbols' | 'rawFileMap'>;
 
 /** The fields every resolved resolution carries, whatever its binding. */
 interface ResolvedFields {
@@ -594,7 +610,11 @@ export async function verifyCandidate(
   let debugInfo: DebugInfoLike;
   try {
     const infos = crypto.parseDebugSymbols(String(dispatch.debugSymbols ?? ''));
-    if (!Array.isArray(infos) || infos.length === 0) throw new Error('no debug_infos');
+    if (!Array.isArray(infos)) throw new Error('debug_infos is not an array');
+    if (infos.length !== 1) {
+      return reject('debug-infos-count',
+        `public_dispatch's debug symbols carry ${infos.length} debug_infos entries, not exactly 1`);
+    }
     debugInfo = infos[0] as DebugInfoLike;
   } catch (err) {
     return reject('undecodable-debug-symbols',
@@ -628,6 +648,38 @@ export async function verifyCandidate(
     });
   }
 
+  // The digest's inputs as the ARTIFACT stores them, taken from the candidate's own payload rather
+  // than from the loaded artifact, so a consumer given them decodes the same bytes this did.
+  const rawObj = candidate.raw as { functions?: { name?: string; debug_symbols?: unknown; debugSymbols?: unknown }[];
+    file_map?: unknown; fileMap?: unknown };
+  const rawDispatch = rawObj.functions?.find(f => f?.name === 'public_dispatch');
+  const rawSymbols = shape === 'snake_case' ? rawDispatch?.debug_symbols : rawDispatch?.debugSymbols;
+  if (typeof rawSymbols !== 'string' || rawSymbols !== String(dispatch.debugSymbols ?? '')) {
+    return reject('undecodable-debug-symbols',
+      'the stored public_dispatch debug_symbols is not a string, or is not the one the loader decoded');
+  }
+  const rawFileMap = JSON.parse(JSON.stringify((shape === 'snake_case' ? rawObj.file_map : rawObj.fileMap) ?? {}));
+  // THE PUBLISHED GUARANTEE: the digest recomputes from the stored inputs a bundle carries. The
+  // debug symbols are the same string (checked above); the file map is recomputed from the stored
+  // one by the same rule a consumer follows (`SourceBundle`'s doc), and must give the same digest.
+  const debugDigest = debugDigestOf(debugInfo, files, crypto);
+  const rawFiles = new Map<number, SourceFile>(Object.entries(rawFileMap as Record<string, {
+    path: string; source: string;
+    function_locations?: { name: string; start: number }[]; functionLocations?: { name: string; start: number }[];
+  }>).map(([id, e]) => [Number(id), { path: e?.path, source: e?.source,
+    functionLocations: e?.function_locations ?? e?.functionLocations ?? [] }]));
+  let fromStored: string | null = null;
+  try {
+    fromStored = debugDigestOf(debugInfo, rawFiles, crypto);
+  } catch {
+    fromStored = null;
+  }
+  if (fromStored !== debugDigest) {
+    return reject('debug-digest-unreproducible',
+      'the debug digest recomputed from the stored debug_symbols and file_map differs from the '
+      + 'digest of what the loader produced, so a published bundle could not reproduce it');
+  }
+
   const sourceType = sourceTypeOf(candidate);
   const pin = sourceType === 'pinned-package' && isArtifactPin(candidate.pin)
     ? { name: candidate.pin.name, version: candidate.pin.version, integrity: candidate.pin.integrity }
@@ -643,8 +695,10 @@ export async function verifyCandidate(
     bytecode,
     debugInfo,
     files,
-    debugDigest: debugDigestOf(debugInfo, files, crypto),
+    debugDigest,
     verifiedWith,
+    rawDebugSymbols: { public_dispatch: rawSymbols },
+    rawFileMap,
   };
 }
 
@@ -664,6 +718,18 @@ export function debugDigestOf(
   files: ReadonlyMap<number, SourceFile>,
   crypto: Pick<ArtifactCrypto, 'sha256Hex'>,
 ): string {
+  return crypto.sha256Hex(new TextEncoder().encode(debugDigestPreimageOf(debugInfo, files)));
+}
+
+/**
+ * The exact text {@link debugDigestOf} hashes (its sha256 over the UTF-8 bytes is the digest):
+ * `JSON.stringify({ debugInfo, files })` with `files` as `[id, path, source, [[start, name]…]]`
+ * sorted as described there. Exported so a shared test vector can pin its length and hash.
+ */
+export function debugDigestPreimageOf(
+  debugInfo: DebugInfoLike,
+  files: ReadonlyMap<number, SourceFile>,
+): string {
   const functionLocationsOf = (f: SourceFile): [number, string][] =>
     (f.functionLocations ?? [])
       .map((l): [number, string] => [l.start, l.name])
@@ -673,7 +739,7 @@ export function debugDigestOf(
     files: [...files.entries()].sort((a, b) => a[0] - b[0])
       .map(([id, f]) => [id, f.path, f.source, functionLocationsOf(f)]),
   });
-  return crypto.sha256Hex(new TextEncoder().encode(canonical));
+  return canonical;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -897,7 +963,8 @@ export function isBound(resolution: ArtifactResolution): boolean {
 
 /** A verified artifact without its debug information; see {@link BytecodeLevelArtifact}. */
 export function withoutDebugInformation(artifact: VerifiedArtifact): BytecodeLevelArtifact {
-  const { debugInfo: _debugInfo, files: _files, ...bytecodeLevel } = artifact;
+  const { debugInfo: _debugInfo, files: _files, rawDebugSymbols: _rawDebugSymbols, rawFileMap: _rawFileMap,
+    ...bytecodeLevel } = artifact;
   return bytecodeLevel;
 }
 
@@ -936,7 +1003,21 @@ export function admittedOf(resolution: ArtifactResolution): boolean {
   return resolution.admitted === true;
 }
 
-/** One contract class's published source, keyed by class id. */
+/**
+ * One contract class's published source, keyed by class id. Only an ADMITTED class has one.
+ *
+ * HOW A CONSUMER RECOMPUTES `debugDigest` FROM THE BUNDLE ALONE (no Aztec stdlib needed; this is the
+ * definition {@link debugDigestOf} implements, and `verify_aztec_debug_info_binding` T23 follows it
+ * with Node's zlib and crypto only):
+ *   1. `debugInfo` = `JSON.parse(inflateRaw(base64decode(debugSymbols.public_dispatch))).debug_infos[0]`
+ *      (the runtime refuses an artifact whose `debug_infos` has other than exactly one entry)
+ *      (raw DEFLATE, RFC 1951; the parsed object's key order is kept as `JSON.parse` yields it);
+ *   2. `files` = the entries of `fileMap`, sorted by `Number(id)`, each
+ *      `[Number(id), path, source, locs]`, where `locs` is `function_locations` (or, if an entry has
+ *      none, `functionLocations`, or else `[]`) mapped to
+ *      `[start, name]` and sorted by `start`, then by `name` (UTF-16 code-unit order);
+ *   3. `debugDigest` = lower-case hex of `sha256(UTF-8(JSON.stringify({ debugInfo, files })))`.
+ */
 export interface SourceBundle {
   readonly address: string;
   /** The class id, which is the chain's code hash. */
@@ -955,6 +1036,14 @@ export interface SourceBundle {
   readonly debugDigest: string;
   /** `path -> content`, with the artifact's own paths, which are the strings the container interned. */
   readonly files: Readonly<Record<string, string>>;
+  /**
+   * `{ public_dispatch: <base64> }`: that function's `debug_symbols` exactly as the artifact stores
+   * it. Only `public_dispatch` is carried: it is the only function whose debug symbols the digest,
+   * the source map and the recording use (the artifact carries them on its other functions too).
+   */
+  readonly debugSymbols: { readonly public_dispatch: string };
+  /** The artifact's `file_map` exactly as stored: id -> `{ path, source, function_locations }`. */
+  readonly fileMap: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -988,6 +1077,8 @@ export function sourceBundlesFor(resolutions: readonly ArtifactResolution[]): So
     agreeingSourceTypes: r.agreeingSourceTypes,
     debugDigest: r.artifact.debugDigest,
     files: Object.fromEntries([...r.artifact.files.values()].map(f => [f.path, f.source])),
+    debugSymbols: r.artifact.rawDebugSymbols,
+    fileMap: r.artifact.rawFileMap,
   }));
 }
 

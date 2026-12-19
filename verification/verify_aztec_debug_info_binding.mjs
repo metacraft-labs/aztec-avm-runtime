@@ -96,6 +96,17 @@
 //       refused); a tampered deep record refuses the 5.x loader. The real 5.x stdlib's closure has an
 //       alias (viem = npm:@aztec/viem), which T19's control asserts is checked.
 //   T20 the runtime names its exact commit (runtime_identity.mjs) and the report carries it.
+//   T23 an admitted class's source bundle carries `debugSymbols.public_dispatch` (the stored base64)
+//       and `fileMap` (the stored file_map), and its debugDigest recomputes from them alone without
+//       the stdlib; altering either breaks the recomputation; a non-admitted or unbound class
+//       carries none of them.
+//   T24 verifyCandidate refuses stored debug symbols that are not a string (camelCase shape:
+//       an array, a number, an object) as undecodable-debug-symbols, a public_dispatch with other
+//       than exactly one debug_infos entry as debug-infos-count, and inputs whose stored form does
+//       not reproduce the digest as debug-digest-unreproducible; a camelCase functionLocations
+//       entry is read by both the digest and the bundle recipe.
+//   T25 the shared digest vector verification/fixtures/debug-digest-vector.json (synthetic cases,
+//       and the real releases' preimage length, sha256 and digest through the real resolver).
 //   T17 the vendored source-display list equals blocktracer's tools/chain/source-display.json:
 //       always against an embedded canonical form kept in this file, and against the file's exact
 //       bytes (sha256) and releases when BLOCKTRACER_SOURCE_DISPLAY names it; each one-sided edit
@@ -151,6 +162,9 @@
 //     pinned-package from its package.json fields                             -> T6, T13
 //   * drop the pin from the contract source or the source bundle, or accept
 //     a pinned-package claim without a pin                                    -> T13
+//   * drop the non-string debug_symbols refusal, the debug_infos count check, the
+//     stored-inputs reproducibility check or its functionLocations fallback    -> T24
+//   * order the digest preimage's files lexically                             -> T23, T24, T25
 //   * drop the admission check from contractSourcesFor / buildSettledRecording -> T16
 //   * drop the admission filter from sourceBundlesFor, or the admission gate
 //     on the report's `sources` (capture_outputs.mjs)                         -> T16
@@ -1827,6 +1841,205 @@ await arm('T22 the 5.x loader\'s decode of the 5.3.0-nightly FeeJuice debug symb
   A.deepEqual(viaLoader.verifiedWith, V5_STDLIB, 'precondition: not verified by the 5.x loader');
   A.equal(await canonicalDigest(viaLoader.artifact.debugInfo), FEE_JUICE_53_DEBUG_INFO_SHA256,
     'the 5.x loader decodes the debug symbols differently from the format');
+});
+
+// ---------------------------------------------------------------------------------------------
+// T23 — an admitted class's bundle carries the digest's own inputs, so a consumer recomputes it
+// ---------------------------------------------------------------------------------------------
+// The recipe a consumer follows, from the bundle ALONE and without the Aztec stdlib (Node's zlib and
+// crypto only). It is the definition `debugDigestOf` implements, written out a second time on
+// purpose: if the two ever differ, these arms go red.
+//   1. debugInfo = JSON.parse(rawInflate(base64decode(bundle.debugSymbols.public_dispatch)))
+//      .debug_infos[0]   (RFC 1951 raw DEFLATE; key order kept as JSON.parse yields it)
+//   2. files = entries of bundle.fileMap, sorted by Number(id), each
+//      [Number(id), path, source, locs] with locs = (function_locations ?? functionLocations ?? [])
+//      as [start, name] pairs,
+//      sorted by start, then by name (UTF-16 code-unit order)
+//   3. debugDigest = hex(sha256(utf8(JSON.stringify({ debugInfo, files }))))
+async function recomputeDigestFromBundle(bundle) {
+  const { createHash } = await import('node:crypto');
+  const encoded = bundle.debugSymbols?.public_dispatch;
+  if (typeof encoded !== 'string') throw new Error('the bundle carries no debugSymbols.public_dispatch');
+  const debugInfo = JSON.parse(inflateRawSync(Buffer.from(encoded, 'base64')).toString('utf8')).debug_infos[0];
+  const files = Object.entries(bundle.fileMap ?? {}).map(([id, e]) => [Number(id), e]).sort((a, b) => a[0] - b[0])
+    .map(([id, e]) => [id, e.path, e.source, (e.function_locations ?? e.functionLocations ?? [])
+      .map((l) => [l.start, l.name]).sort((a, b) => a[0] - b[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0))]);
+  return createHash('sha256').update(JSON.stringify({ debugInfo, files }), 'utf8').digest('hex');
+}
+
+for (const [label, get, rawOf] of [
+  ['the installed 6.0.0 release', () => pinned, () => genuine()],
+  ['the fetched 5.3.0-nightly release (5.x loader)', async () => resolveContractArtifact(CHAIN_FEE_JUICE.address,
+    CHAIN_FEE_JUICE_CLASS, [providers.packageArtifactProvider(fetchedReleases())], await sources.artifactLoaders()),
+  () => fetched.artifacts.FeeJuice],
+]) {
+  await arm(`T23 an admitted class's bundle (${label}) carries the artifact's raw debug_symbols and file_map, and its digest recomputes from them`, async () => {
+    const r = await get();
+    A.equal(r.admitted, true, `${label}: precondition (admitted)`);
+    const [bundle] = resolution.sourceBundlesFor([r]);
+    A.ok(bundle !== undefined, `${label}: no bundle`);
+    const raw = rawOf();
+    A.deepEqual(Object.keys(bundle.debugSymbols ?? {}), ['public_dispatch'], `${label}: debugSymbols keys`);
+    A.equal(bundle.debugSymbols.public_dispatch, raw.functions.find((f) => f.name === 'public_dispatch').debug_symbols,
+      `${label}: debugSymbols.public_dispatch is not the artifact's stored string`);
+    A.deepEqual(bundle.fileMap, raw.file_map, `${label}: fileMap is not the artifact's file_map`);
+    A.equal(await recomputeDigestFromBundle(bundle), bundle.debugDigest,
+      `${label}: the digest does not recompute from the bundle alone`);
+    A.equal(bundle.debugDigest, r.artifact.debugDigest);
+    // The bundle survives JSON (it is published as a file) and still recomputes.
+    A.equal(await recomputeDigestFromBundle(JSON.parse(JSON.stringify(bundle))), bundle.debugDigest,
+      `${label}: the published (JSON) bundle does not recompute`);
+  });
+}
+
+await arm('T23 a changed debugSymbols or fileMap no longer recomputes to the bundle\'s digest', async () => {
+  const [bundle] = resolution.sourceBundlesFor([pinned]);
+  const altered = JSON.parse(JSON.stringify(bundle));
+  const dispatch = JSON.parse(inflateRawSync(Buffer.from(altered.debugSymbols.public_dispatch, 'base64')).toString('utf8'));
+  dispatch.debug_infos[0].location_tree.locations[1].value.span.start += 1;
+  altered.debugSymbols.public_dispatch = deflateRawSync(Buffer.from(JSON.stringify(dispatch))).toString('base64');
+  A.notEqual(await recomputeDigestFromBundle(altered), bundle.debugDigest, 'a changed debug span recomputes to the same digest');
+  const renamed = JSON.parse(JSON.stringify(bundle));
+  const someFile = Object.values(renamed.fileMap).find((e) => (e.function_locations ?? []).length > 0);
+  someFile.function_locations[0].name = `x_${someFile.function_locations[0].name}`;
+  A.notEqual(await recomputeDigestFromBundle(renamed), bundle.debugDigest, 'a renamed function recomputes to the same digest');
+  const dropped = JSON.parse(JSON.stringify(bundle));
+  delete dropped.debugSymbols;
+  await A.rejects(() => recomputeDigestFromBundle(dropped), /no debugSymbols/);
+});
+
+await arm('T23 a non-admitted or unbound class carries none of the raw debug inputs, anywhere', async () => {
+  const notAdmitted = await resolve(ADDRESS_B, [providers.packageArtifactProvider([releaseWith({ ...INSTALLED_PIN(), version: '6.0.1' })])]);
+  for (const [label, r] of [['bound, not admitted', notAdmitted], ['unbound (explorer only)', explorerOnly]]) {
+    A.deepEqual(resolution.sourceBundlesFor([r]), [], `${label}: a bundle`);
+    for (const a of [r.artifact, ...r.agreeing]) {
+      A.deepEqual(['rawDebugSymbols', 'rawFileMap', 'debugSymbols', 'fileMap'].filter((k) => k in a), [],
+        `${label}: the resolution carries raw debug inputs`);
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// T24 — what verifyCandidate refuses about the stored debug inputs
+// ---------------------------------------------------------------------------------------------
+// MEASURED (2026-12-19): in the SNAKE_CASE shape both loaders' schemas refuse a non-string
+// `debug_symbols` (6.x and 5.x alike throw, so the candidate is `unrecognised-key-shape`) and require
+// `function_locations`. The camelCase shape is read as stored (`reviveBuffers`, no schema), so there
+// a non-string `debugSymbols` such as `["<base64>"]` reaches the decoder, and `String([s]) === s`
+// decodes. These arms therefore use a camelCase candidate: the installed FeeJuice as the 6.x loader
+// itself produces it, round-tripped through JSON.
+const camelFeeJuice = () => JSON.parse(JSON.stringify(loadContractArtifact(genuine())));
+const camelDispatch = (raw) => raw.functions.find((f) => f.name === 'public_dispatch');
+const verifyRaw = (raw, c = artifactCrypto) => resolution.verifyCandidate(
+  { distributor: 'test', sourceType: 'other', origin: 'test', raw }, contractClass, c);
+
+await arm('T24 a camelCase candidate as the loader produces it verifies (control)', async () => {
+  const v = await verifyRaw(camelFeeJuice());
+  A.equal(v.fault, undefined, `the camelCase control did not verify: ${v.fault} ${v.detail}`);
+  A.equal(v.shape, 'camelCase');
+  A.equal(v.debugDigest, pinned.artifact.debugDigest);
+});
+
+for (const [what, change] of [
+  ['an ARRAY ["<base64>"]', (s) => [s]],
+  ['a number', () => 123],
+  ['an object', (s) => ({ s })],
+]) {
+  await arm(`T24 public_dispatch debug symbols stored as ${what} are refused as undecodable-debug-symbols`, async () => {
+    const raw = camelFeeJuice();
+    camelDispatch(raw).debugSymbols = change(camelDispatch(raw).debugSymbols);
+    const v = await verifyRaw(raw);
+    A.equal(v.fault, 'undecodable-debug-symbols', `${what}: ${v.fault ?? 'verified'} ${v.detail ?? ''}`);
+  });
+}
+
+await arm('T24 a camelCase functionLocations entry: the digest and the bundle recipe both read it', async () => {
+  const raw = camelFeeJuice();
+  let moved = 0;
+  for (const e of Object.values(raw.fileMap)) {
+    if (e.function_locations !== undefined) { e.functionLocations = e.function_locations; delete e.function_locations; moved += 1; }
+  }
+  A.ok(moved > 0, 'precondition: no entry to move');
+  const r = await resolve(ADDRESS_A, [async () => [{ distributor: 'npm', sourceType: 'pinned-package', pin: INSTALLED_PIN(),
+    origin: 'test', raw }]]);
+  A.deepEqual([r.resolved, r.binding, r.admitted], [true, 'pinned-package', true], r.reason);
+  A.equal(r.artifact.debugDigest, pinned.artifact.debugDigest, 'functionLocations changed the digest');
+  const [bundle] = resolution.sourceBundlesFor([r]);
+  A.ok(Object.values(bundle.fileMap).some((e) => e.functionLocations !== undefined), 'precondition: the bundle keeps the camelCase key');
+  A.equal(await recomputeDigestFromBundle(bundle), bundle.debugDigest, 'the recipe misses the camelCase key');
+});
+
+await arm('T24 a candidate whose stored inputs do not reproduce its digest is refused as debug-digest-unreproducible', async () => {
+  // A loader that loses one function location: what it hands the digest differs from what the
+  // artifact stores, so the published bundle could not reproduce the digest. Built over the
+  // shipped crypto, changing only `loadContractArtifact`.
+  const lossy = { ...artifactCrypto, loadContractArtifact: (raw) => {
+    const a = artifactCrypto.loadContractArtifact(raw);
+    const e = Object.values(a.fileMap).find((x) => (x.function_locations ?? []).length > 0);
+    e.function_locations = e.function_locations.slice(1);
+    return a;
+  } };
+  const v = await verifyRaw(genuine(), lossy);
+  A.equal(v.fault, 'debug-digest-unreproducible', `${v.fault ?? 'verified'} ${v.detail ?? ''}`);
+  A.equal((await verifyRaw(genuine())).fault, undefined, 'the shipped crypto no longer verifies (control)');
+});
+
+await arm('T24 a public_dispatch whose debug symbols carry other than exactly one debug_infos entry is refused', async () => {
+  for (const [what, edit] of [['two entries', (j) => { j.debug_infos.push(j.debug_infos[0]); }],
+    ['no entry', (j) => { j.debug_infos = []; }]]) {
+    const raw = genuine();
+    const d = fnOf(raw, 'public_dispatch');
+    const j = JSON.parse(inflateRawSync(Buffer.from(d.debug_symbols, 'base64')).toString('utf8'));
+    edit(j);
+    d.debug_symbols = deflateRawSync(Buffer.from(JSON.stringify(j))).toString('base64');
+    const v = await verifyRaw(raw);
+    A.equal(v.fault, 'debug-infos-count', `${what}: ${v.fault ?? 'verified'} ${v.detail ?? ''}`);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// T25 — the shared digest vector (verification/fixtures/debug-digest-vector.json)
+// ---------------------------------------------------------------------------------------------
+const vectorFixture = () => JSON.parse(readFileSync(join(root, 'verification/fixtures/debug-digest-vector.json'), 'utf8'));
+await arm('T25 every synthetic case of the shared vector recomputes to its preimage length, sha256 and digest', async () => {
+  const { createHash } = await import('node:crypto');
+  const VECTOR = vectorFixture();
+  A.equal(VECTOR.format, 'aztec-avm-runtime/debug-digest-vector@1');
+  A.ok(VECTOR.cases.length >= 5, 'precondition: the vector has its cases');
+  for (const c of VECTOR.cases) {
+    const bundle = { debugSymbols: c.debugSymbols, fileMap: c.fileMap };
+    const digest = await recomputeDigestFromBundle(bundle);
+    // The runtime's own definition over the same inputs: decode with Node (as a consumer does) and
+    // hand the result to debugDigestPreimageOf.
+    const debugInfo = JSON.parse(inflateRawSync(Buffer.from(c.debugSymbols.public_dispatch, 'base64')).toString('utf8')).debug_infos[0];
+    const files = new Map(Object.entries(c.fileMap).map(([id, e]) => [Number(id),
+      { path: e.path, source: e.source, functionLocations: e.function_locations ?? e.functionLocations ?? [] }]));
+    const preimage = resolution.debugDigestPreimageOf(debugInfo, files);
+    A.equal(Buffer.byteLength(preimage, 'utf8'), c.expected.preimageUtf8Length, `${c.name}: preimage length`);
+    A.equal(createHash('sha256').update(preimage, 'utf8').digest('hex'), c.expected.preimageSha256, `${c.name}: preimage sha256`);
+    A.equal(digest, c.expected.debugDigest, `${c.name}: the recipe's digest`);
+    A.equal(resolution.debugDigestOf(debugInfo, files, artifactCrypto), c.expected.debugDigest, `${c.name}: debugDigestOf`);
+    A.equal(c.expected.preimage, preimage, `${c.name}: the preimage text`);
+  }
+});
+
+await arm('T25 the real releases\' preimage length, sha256 and digest, through the real resolver', async () => {
+  const { createHash } = await import('node:crypto');
+  const VECTOR = vectorFixture();
+  const real = {
+    '@aztec-labs/protocol-contracts@6.0.0': pinned,
+    '@aztec/protocol-contracts@5.3.0-nightly.20260819': await resolveContractArtifact(CHAIN_FEE_JUICE.address,
+      CHAIN_FEE_JUICE_CLASS, [providers.packageArtifactProvider(fetchedReleases())], await sources.artifactLoaders()),
+  };
+  A.deepEqual(Object.keys(VECTOR.realReleases).sort(), Object.keys(real).sort());
+  for (const [release, r] of Object.entries(real)) {
+    const preimage = resolution.debugDigestPreimageOf(r.artifact.debugInfo, r.artifact.files);
+    const want = VECTOR.realReleases[release];
+    A.deepEqual(Object.keys(want).sort(), ['debugDigest', 'preimageSha256', 'preimageUtf8Length'], `${release}: only the three numbers`);
+    A.equal(Buffer.byteLength(preimage, 'utf8'), want.preimageUtf8Length, `${release}: preimage length`);
+    A.equal(createHash('sha256').update(preimage, 'utf8').digest('hex'), want.preimageSha256, `${release}: preimage sha256`);
+    A.equal(r.artifact.debugDigest, want.debugDigest, `${release}: debugDigest`);
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
