@@ -5,15 +5,36 @@
 // hashes land at `parent.noteHashTree.nextAvailableLeafIndex + k*MAX_NOTE_HASHES_PER_TX`.
 //
 // Spec: codetracer-pm milestones/Aztec-Live-Chain-Replay.milestones.org, L6 note-hash deliverable,
-// "Correction (Manager decision 2026-12-19)", and spec/Planned-Features/Aztec-AVM-Runtime.md §6.8.
+// and spec/Planned-Features/Aztec-AVM-Runtime.md §6.8.
 // Code: replay/tools/note_hash_host_methods.ts (both hosts spread it), `applySeed` and
 // `ownNoteHashStartOf` in replay/src/replay_execution.ts.
 //
 // MOCKS: the modelled module note-hash tree (`modelledNoteHashTree`) and the fake AVM `feeHost`, both
 // justified in `_intra_block_fixtures.mjs`'s header. The host methods under test are the SHIPPED ones,
 // fed the exact msgpack bytes they would send to avm.wasm; the loop, the seed and the padding are the
-// real `replay/src` code. The real module's cost and behaviour at a live chain's index are measured
-// separately, by `replay/tools/measure_place_note_hash.mjs` over a real avm.wasm.
+// real `replay/src` code. The real module's behaviour through the hosts is the R* arm below (with
+// AVM_WASM_PATH); its cost at a live chain's index is timed by `replay/tools/measure_place_note_hash.mjs`.
+//
+// THE REAL-MODULE ARM (R*), RUN ONLY WHEN AVM_WASM_PATH NAMES A MODULE. Every arm above runs the
+// methods over a modelled tree, so none of them can see whether a host actually CARRIES the methods:
+// `placeNoteHash` is optional on `ReplayAvmInstance`, so a host that dropped the spread would still
+// typecheck, and every offline arm would still pass. R* instantiates the shipped Node host
+// (`createNodeAvmHost`) on the real avm.wasm and drives placement, the three refusals and the
+// own-start padding through the instance it returns, reading the resident tree back from the module.
+//   * THE ONE INSTRUMENT is a spy on `Reactor.prototype.createMerkleDb` that RECORDS the reactor and
+//     the handle each instance opens and changes nothing, so the arm can read a leaf back through
+//     `avm_merkle_db_get_leaf_value` and append one through `avm_merkle_db_append_leaves`, exports
+//     the instance does not expose. Everything under test runs on the real module.
+//   * THE BROWSER HOST is driven the same way when the module carries the poseidon2 exports
+//     `createBrowserAvmHost` requires (it refuses any other module as `Poseidon2NotExported`, DD-11).
+//     Under Node it needs two things a page gets from its bundle: `globalThis.fetch` answering the
+//     module URL with the module's bytes, and `browser/src`'s `@aztec/*` imports resolved to
+//     replay's `@aztec-labs/*` install, the single install a replay page carries (browser/ has no
+//     install of its own). Both are set up only for that arm. Over a module without the poseidon2
+//     exports the browser host is reported NOT RUN, its refusal is asserted by name, and the arm
+//     checks that it wires the same `noteHashHostMethods` the Node host's run just exercised.
+//   * UNSET, the arm prints NOT RUN and the check passes on its offline arms, saying so. A path that
+//     is SET and names no module is a failure, not a NOT RUN.
 //
 // MUTATIONS THAT MUST TURN THIS RED (each measured by hand when the check was written):
 //   * delete the zero-hash guard in `placeNoteHash`                 -> G1
@@ -22,11 +43,22 @@
 //   * delete the `padNoteHashTreeTo` call in `applySeed`             -> O1, O2, O3, O4
 //   * move that call above the placements                            -> O2 (the placement is refused)
 //   * delete the `sizeBefore >= target` early return                 -> O5
+//   * delete `...noteHashHostMethods(reactor, merkleDb)` from node_avm_host.ts -> R1..R4 (with a
+//     module); every offline arm stays green, which is why R* exists
+//   * delete the same spread from browser_avm_host.ts                 -> RB (over a module without
+//     the poseidon2 exports, RB's wiring check is a SOURCE-TEXT match: it shows the import and the
+//     spread are there, not that a browser instance ran them)
 //
-// OFFLINE. No network, no module. Every arm has a timeout; the summary counts every assertion.
+// OFFLINE BY DEFAULT. No network; a module only through AVM_WASM_PATH. Every arm has a timeout; the
+// summary counts every assertion.
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { resolve as resolvePath } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
 import {
   N, PAD, PARENT_COUNTS, Fr,
-  blockEffects, boundaryStates, chainModel, encode, feeHost, h, harness, mod, modelledNoteHashTree, refusal, settledAt,
+  blockEffects, boundaryStates, chainModel, encode, feeHost, h, harness, mod, modelledNoteHashTree, refusal, root, settledAt,
 } from './_intra_block_fixtures.mjs';
 
 const ib = await mod('replay/src/intra_block_prestate.ts');
@@ -181,4 +213,170 @@ await arm('C. control: a host with neither method replays as before, unpadded', 
   A.equal(calls.trees.length, 0);
 });
 
+
+// ---- the real module: the hosts' own wiring over avm.wasm (AVM_WASM_PATH) -------------------------
+
+const WASM = process.env.AVM_WASM_PATH;
+const LIVE_INDEX = 1_246_336; // a committed testnet fixture's parent note-hash leaf count
+const LEAF_VALUE_EXPORT = 'avm_merkle_db_get_leaf_value';
+const POSEIDON2_EXPORTS = ['avm_poseidon2_hash', 'avm_poseidon2_permutation'];
+let realModule = 'NOT RUN';
+
+if (WASM === undefined || WASM === '') {
+  console.log('NOT RUN R. real-module arm: AVM_WASM_PATH is unset, so no host was instantiated on a real avm.wasm');
+} else {
+  realModule = 'RUN';
+  const wasmPath = resolvePath(WASM);
+  const { Reactor } = await mod('node-host/src/reactor.ts');
+  const { serializeWithMessagePack } = await mod('replay/node_modules/@aztec-labs/stdlib/dest/avm/index.js');
+  const hostMethods = await mod('replay/tools/note_hash_host_methods.ts');
+  const TREE = hostMethods.NOTE_HASH_TREE_ID;
+
+  // The spy: record each merkle DB an instance opens, on the real reactor, and change nothing.
+  const opened = [];
+  const createMerkleDb = Reactor.prototype.createMerkleDb;
+  Reactor.prototype.createMerkleDb = function spiedCreateMerkleDb() {
+    const db = createMerkleDb.call(this);
+    opened.push({ reactor: this, db });
+    return db;
+  };
+  /** A fresh instance from `host`, with the reactor and the DB handle it opened. */
+  const freshOn = async (host) => {
+    const before = opened.length;
+    const instance = await host.freshInstance();
+    A.equal(opened.length, before + 1, 'the instance opened exactly one merkle DB');
+    return { instance, ...opened.at(-1) };
+  };
+  const hex = (v) => (v instanceof Uint8Array ? `0x${Buffer.from(v).toString('hex')}` : `not bytes: ${String(v)}`);
+  const leafAt = ({ reactor, db }, i) => hex(reactor.callWithBlob(LEAF_VALUE_EXPORT, db, serializeWithMessagePack([TREE, i])));
+  const sizeOf = ({ instance }) => Number(instance.treeRoots().noteHashTree.nextAvailableLeafIndex);
+  const rootOf = ({ instance }) => String(instance.treeRoots().noteHashTree.root);
+  const appendRaw = ({ reactor, db }, value) => reactor.callWithBlob(hostMethods.APPEND_LEAVES_EXPORT, db,
+    serializeWithMessagePack([TREE, [value]]));
+  const ZERO = h(0);
+  const HASH = fr(0x5eedc0ffee);
+
+  /** R1..R4 over one host. `label` names the host in every arm. */
+  const realArms = async (label, makeHost) => {
+    let host;
+    await arm(`R0. ${label}: created over ${wasmPath}`, async () => {
+      A.ok(existsSync(wasmPath) && statSync(wasmPath).size > 0, `AVM_WASM_PATH names no module: ${wasmPath}`);
+      host = await makeHost();
+      A.equal(typeof host.freshInstance, 'function');
+    });
+    if (host === undefined) return;
+
+    await arm(`R1. ${label}: placeNoteHash(${LIVE_INDEX}) lands the leaf there, zero below, size = index + 1`, async () => {
+      const t = await freshOn(host);
+      A.equal(typeof t.instance.placeNoteHash, 'function', 'the host instance carries no placeNoteHash');
+      A.equal(typeof t.instance.padNoteHashTreeTo, 'function', 'the host instance carries no padNoteHashTreeTo');
+      A.equal(sizeOf(t), 0, 'a fresh instance starts with an empty note-hash tree');
+      t.instance.placeNoteHash(LIVE_INDEX, HASH);
+      A.equal(leafAt(t, LIVE_INDEX), h(0x5eedc0ffee));
+      A.equal(leafAt(t, LIVE_INDEX - 1), ZERO, 'the leaf below the placement is a pad leaf');
+      A.equal(leafAt(t, 0), ZERO);
+      A.equal(sizeOf(t), LIVE_INDEX + 1);
+    });
+
+    await arm(`R2. ${label}: a zero hash, an index below the size and 2^32 are refused by name, tree untouched`, async () => {
+      const t = await freshOn(host);
+      t.instance.padNoteHashTreeTo(100);
+      const size = sizeOf(t);
+      const root = rootOf(t);
+      A.equal(size, 100);
+      const zero = await refusal(A, () => t.instance.placeNoteHash(LIVE_INDEX, fr(0)), 'NoteHashPlacementRefused');
+      A.equal(zero.reason, 'zero-note-hash');
+      const below = await refusal(A, () => t.instance.placeNoteHash(50, HASH), 'NoteHashPlacementRefused');
+      A.equal(below.reason, 'index-below-tree-size');
+      A.equal(below.treeSize, 100);
+      for (const i of [LIMIT, LIMIT + 1]) {
+        const far = await refusal(A, () => t.instance.placeNoteHash(i, HASH), 'NoteHashPlacementRefused');
+        A.equal(far.reason, 'index-beyond-wasm32-pad-range');
+      }
+      const farPad = await refusal(A, () => t.instance.padNoteHashTreeTo(LIMIT), 'NoteHashPlacementRefused');
+      A.equal(farPad.reason, 'index-beyond-wasm32-pad-range');
+      A.equal(sizeOf(t), size, 'no refusal moved the size');
+      A.equal(rootOf(t), root, 'no refusal changed the tree');
+      A.equal(leafAt(t, 50), ZERO, 'nothing landed at the refused index');
+      A.equal(leafAt(t, 100), ZERO, 'nothing was appended at the size instead');
+    });
+
+    await arm(`R3. ${label}: the replay's own seeding pads to the own start; the next append lands there`, async () => {
+      const t = await freshOn(host);
+      const start = LIVE_INDEX + K * consts.MAX_NOTE_HASHES_PER_TX;
+      const predecessor = LIVE_INDEX + 1 * PAD;
+      const seed = { ...index.emptySeed(), noteHashes: new Map([[predecessor, fr(0xc1a)]]), ownNoteHashStart: start };
+      await exec.applySeed(t.instance, { contracts: [] }, seed);
+      A.equal(sizeOf(t), start, 'the tree was padded to the own start, after the placement');
+      A.equal(leafAt(t, predecessor), h(0xc1a), 'the predecessor sits at its index');
+      appendRaw(t, fr(0xc2a)); // the append the AVM makes for the transaction's first own note hash
+      A.equal(leafAt(t, start), h(0xc2a), 'the own note hash landed at the own start');
+      A.equal(leafAt(t, start - 1), ZERO);
+      A.equal(sizeOf(t), start + 1);
+    });
+
+    await arm(`R4. ${label}: padNoteHashTreeTo never pads backwards`, async () => {
+      const t = await freshOn(host);
+      A.deepEqual(t.instance.padNoteHashTreeTo(1000), { sizeBefore: 0, padded: 1000 });
+      const root = rootOf(t);
+      A.deepEqual(t.instance.padNoteHashTreeTo(10), { sizeBefore: 1000, padded: 0 });
+      A.deepEqual(t.instance.padNoteHashTreeTo(1000), { sizeBefore: 1000, padded: 0 });
+      A.equal(sizeOf(t), 1000);
+      A.equal(rootOf(t), root);
+      appendRaw(t, fr(0xc2b));
+      A.equal(leafAt(t, 1000), h(0xc2b), 'the next append still lands at the size, not at the lower target');
+    });
+  };
+
+  const { createNodeAvmHost } = await mod('replay/tools/node_avm_host.ts');
+  await realArms('Node host', () => createNodeAvmHost(wasmPath));
+
+  // The browser host: `browser/src`'s `@aztec/*` resolved to replay's `@aztec-labs/*` install, and a
+  // fetch that answers the module URL. See the header.
+  const browserSrc = pathToFileURL(`${root}/browser/src/`).href;
+  const replayBase = pathToFileURL(`${root}/replay/package.json`).href;
+  registerHooks({
+    resolve(specifier, context, next) {
+      if (specifier.startsWith('@aztec/') && context.parentURL?.startsWith(browserSrc)) {
+        return next(`@aztec-labs/${specifier.slice('@aztec/'.length)}`, { ...context, parentURL: replayBase });
+      }
+      return next(specifier, context);
+    },
+  });
+  const MODULE_URL = 'avm.wasm';
+  const createBrowserHost = async () => {
+    const { createBrowserAvmHost } = await mod('replay/tools/browser_avm_host.ts');
+    const bytes = readFileSync(wasmPath);
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      if (url !== MODULE_URL) throw new Error(`the browser host fetched ${url}, not the module`);
+      return new Response(bytes, { headers: { 'content-type': 'application/wasm' } });
+    };
+    try { return await createBrowserAvmHost({ moduleUrl: MODULE_URL }); } finally { globalThis.fetch = realFetch; }
+  };
+  const exported = existsSync(wasmPath)
+    ? WebAssembly.Module.exports(new WebAssembly.Module(readFileSync(wasmPath))).map((e) => e.name) : [];
+  const lacking = POSEIDON2_EXPORTS.filter((n) => !exported.includes(n));
+  if (lacking.length === 0) {
+    await realArms('browser host', createBrowserHost);
+  } else {
+    console.log(`NOT RUN R. browser host on the real module: ${wasmPath} lacks ${lacking.join(', ')}, which `
+      + 'createBrowserAvmHost requires (DD-11); its wiring is checked below instead');
+    await arm('RB. browser host: refuses this module by name, and wires the methods the Node host ran', async () => {
+      const err = await refusal(A, createBrowserHost, 'Poseidon2NotExported');
+      A.match(err.message, /avm_poseidon2/);
+      // The same function, from the same module, spread into each instance's method set.
+      const spread = /async freshInstance\(\)[\s\S]*\.\.\.noteHashHostMethods\(reactor, merkleDb\),\s*\};\s*\},\s*\};\s*\}\s*$/;
+      for (const file of ['replay/tools/browser_avm_host.ts', 'replay/tools/node_avm_host.ts']) {
+        const src = readFileSync(`${root}/${file}`, 'utf8');
+        A.match(src, /^import \{ noteHashHostMethods \} from '\.\/note_hash_host_methods\.ts';$/m, `${file} does not import it`);
+        A.match(src, spread, `${file} does not spread it into the instance`);
+      }
+    });
+  }
+  Reactor.prototype.createMerkleDb = createMerkleDb;
+}
+
+console.log(`verify_note_hash_placement_and_own_index: real-module arm ${realModule}`
+  + (realModule === 'RUN' ? ` on ${resolvePath(WASM)}` : ' (set AVM_WASM_PATH to a reactor avm.wasm); the result covers the offline arms only'));
 done();

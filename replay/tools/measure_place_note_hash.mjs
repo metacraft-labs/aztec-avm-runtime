@@ -3,8 +3,8 @@
 // the indexes a live chain needs. A LIGHT measurement, run by hand: no build, no network, no gate.
 //
 // Spec: codetracer-pm milestones/Aztec-Live-Chain-Replay.milestones.org, L6 note-hash deliverable,
-// "Correction (Manager decision 2026-12-19)", "Verified by: a light timing of the pre-built module
-// at index 0, 64, ~1.1*10^6, ~1.25*10^6 (expected flat) with the 2^32 case refused".
+// "Verified by: a light timing of the pre-built module at index 0, 64, ~1.1*10^6, ~1.25*10^6
+// (expected flat) with the 2^32 case refused".
 //
 // WHAT IT DOES. Loads the given module through the Node host's own loader, and for each index takes a
 // FRESH instance (an empty resident note-hash tree) and times ONE `placeNoteHash(index, h)` from

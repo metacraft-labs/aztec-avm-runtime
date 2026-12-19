@@ -3215,8 +3215,12 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 # tree's replay/ the same way: a hand-built block, a node model derived from it and a fake AVM, so
 # no fixture, no module and no network. They are the offline floor of L6's verification; its P1/N1/N6
 # over live-captured blocks needs avm.wasm (`verification/run_intra_block_live.sh`, capable host).
-# THE L6 PLACEMENT CHECK (2026-12-19, the manager's correction to L6 finding 2) runs the hosts' shipped
+# THE L6 PLACEMENT CHECK (2026-12-19, L6 note-hash deliverable) runs the hosts' shipped
 # `placeNoteHash` / `padNoteHashTreeTo` over a modelled module note-hash tree, through the same loop.
+# With AVM_WASM_PATH set it also runs its real-module arm: the shipped Node host instantiated on that
+# avm.wasm, placing, refusing and padding through the instance it returns (and the browser host the
+# same way when the module carries the poseidon2 exports; otherwise its wiring). Unset, that arm
+# prints NOT RUN and the check passes on its offline arms; a set path naming no module fails it.
 # Its real-module timing is `replay/tools/measure_place_note_hash.mjs`, which needs avm.wasm and is
 # run by hand, in no gate.
 # THE FOUR L6 v3 CHECKS (2026-12-19, plan items 1-4) are that run's offline floor: the history

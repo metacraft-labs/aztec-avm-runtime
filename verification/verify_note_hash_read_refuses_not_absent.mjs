@@ -18,7 +18,7 @@
 // run against. Both justified in `_intra_block_fixtures.mjs`'s header. The loop, the placement, the
 // host methods, the guard and the refusal are the real `replay/src` and `replay/tools` code.
 //
-// THE SHIPPED HOSTS NOW PLACE (L6 correction, manager decision 2026-12-19). `node_avm_host.ts` and
+// THE SHIPPED HOSTS NOW PLACE (L6 note-hash deliverable). `node_avm_host.ts` and
 // `browser_avm_host.ts` spread `noteHashHostMethods`, so a placeable read replays against them and
 // is answered present (arm 4a, over those very methods). `ReplayAvmInstance.placeNoteHash` stays
 // optional, and a host WITHOUT it must still refuse the same read by name, naming the index as
