@@ -14,6 +14,7 @@
 #   test_l1_to_l2_message_read_refuses_by_name   replay/src/replay_execution.ts        verify-replay-working-tree
 #   test_replay_driver_names_a_signal_death      replay/tools/runtime_crash_guard.mjs  verify-replay-working-tree
 #   test_wasi_fast_call_gc_is_not_a_sigsegv      node-host/src/loader.ts               verify-m17
+#   test_l1_to_l2_message_seed_decides_by_node   replay/src/l1_to_l2_message_seed.ts   verify-replay-working-tree
 #
 # and, added with the fix it guards (the hydration bound, 12 -> 64, 2026-12-19):
 #
@@ -105,6 +106,7 @@ OWNED = [
     ("test_replay_driver_names_a_signal_death", "verify-l2-signal-death", "verify-replay-working-tree"),
     ("test_wasi_fast_call_gc_is_not_a_sigsegv", "verify-node-wasi-fast-call-gc", "verify-m17"),
     ("test_hydration_bound_lets_a_long_run_converge", "verify-l2-hydration-bound", "verify-replay-working-tree"),
+    ("test_l1_to_l2_message_seed_decides_by_node", "verify-l2-l1-to-l2-seed", "verify-replay-working-tree"),
 ]
 REFUSAL_TEST, REFUSAL_RECIPE, REPLAY_GATE = OWNED[0]
 SIGNAL_TEST, SIGNAL_RECIPE, _ = OWNED[1]
