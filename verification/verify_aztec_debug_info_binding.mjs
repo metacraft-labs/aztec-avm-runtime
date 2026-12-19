@@ -90,6 +90,11 @@
 //       admitted; an unknown major is refused; each artifact is refused through the other major's
 //       loader, and both majors work in one process in either load order
 //       (_loader_isolation_probe.mjs).
+//   T21 the 5.x lock walk over a synthetic tree: an @aztec package at depth 4 behind non-@aztec
+//       ones, a nested layout, a cycle, optional and peer dependencies (absent ones allowed only when
+//       optional), and an npm alias checked under its real name (one that disagrees with the lock is
+//       refused); a tampered deep record refuses the 5.x loader. The real 5.x stdlib's closure has an
+//       alias (viem = npm:@aztec/viem), which T19's control asserts is checked.
 //   T20 the runtime names its exact commit (runtime_identity.mjs) and the report carries it.
 //   T17 the vendored source-display list equals blocktracer's tools/chain/source-display.json:
 //       always against an embedded canonical form kept in this file, and against the file's exact
@@ -154,6 +159,8 @@
 //   * read every candidate with the 6.x loader, map 5 to the 6.x loader, give
 //     an unknown major a loader, or admit any 5.x pin                          -> T19
 //   * drop any of the 5.x loader's lock checks                                -> T19
+//   * cap the lock walk at depth 2 or 3, drop its cycle guard (the step budget
+//     then fails it by name), or skip optionalDependencies                    -> T21
 //   * admit a pin by its name only, or ignore its integrity                    -> T16
 //   * drop the pin.json comparison from pinnedReleaseFetches                   -> T14
 //   * drop the list comparison or the sha256 comparison from
@@ -1317,6 +1324,8 @@ await arm('T19 the 5.x lock check passes on an unchanged copy of orchestration/ 
     const noirTypes = ORCH_CLOSURE.checked.find((k) => k.endsWith('/@aztec/noir-types'));
     A.ok(noirTypes !== undefined, `the walk does not reach @aztec/noir-types: ${ORCH_CLOSURE.checked}`);
     A.ok(!t.deps.includes('@aztec/noir-types'), 'precondition: noir-types is a direct dependency, so this proves nothing');
+    // …and it checks @aztec/viem, which the stdlib installs under the alias `viem`.
+    A.ok(ORCH_CLOSURE.checked.includes('node_modules/viem'), 'the aliased @aztec/viem is not checked');
   } finally {
     rmSync(t.dir, { recursive: true, force: true });
   }
@@ -1332,11 +1341,11 @@ for (const [label, change, reason] of [
   ['npm\'s install record of a transitive @aztec dependency differs from the lock',
     (t) => t.edit('node_modules/.package-lock.json', (r) => {
       r.packages[`node_modules/${t.deps.find((d) => d !== '@aztec/foundation')}`].integrity = OTHER_INTEGRITY;
-    }), /install record of node_modules\/@aztec\/\S+ differs from the lock/],
+    }), /install record of node_modules\/@aztec\/\S+ \(depth \d+\) differs from the lock/],
   ['npm\'s install record of @aztec/noir-types (reached only through @aztec/noir-noirc_abi) differs from the lock',
     (t) => t.edit('node_modules/.package-lock.json', (r) => {
       r.packages[ORCH_CLOSURE.checked.find((k) => k.endsWith('/@aztec/noir-types'))].integrity = OTHER_INTEGRITY;
-    }), /install record of \S*@aztec\/noir-types differs from the lock/],
+    }), /install record of \S*@aztec\/noir-types \(depth \d+\) differs from the lock/],
 ]) {
   await arm(`T19 the 5.x loader is not loaded when ${label} (its candidates are then refused)`, async () => {
     const t = scratchV5Install();
@@ -1436,6 +1445,149 @@ await arm('T19 isolation: each artifact refused through the other major\'s loade
     A.equal(out.bbBinaryPath, null, `${order}: BB_BINARY_PATH is set`);
     console.log(`    ${order}: v6 ${out.v6.classId.slice(0, 12)}… v5 ${out.v5.classId.slice(0, 12)}… `
       + `v5-via-v6 ${out.v5ThroughV6.refused} v6-via-v5 ${out.v6ThroughV5.refused} globals ${out.newGlobals}`);
+  }
+});
+
+// ---------------------------------------------------------------------------------------------
+// T21 — the 5.x lock walk over a SYNTHETIC tree: any depth, nested layout, cycle, optional, peers
+// ---------------------------------------------------------------------------------------------
+// On the real orchestration/ lock every @aztec package is within depth 2, so T19 cannot tell full
+// recursion from a capped walk. This tree is built here (lock, install record, package.json files,
+// no package code) so the deepest @aztec package sits at depth 4 behind non-@aztec packages:
+//
+//   @aztec/stdlib ─dep→ a ─dep→ a/node_modules/b ─dep→ c ─dep→ c/node_modules/@aztec/deep (depth 4)
+//        │                        │      (b is NESTED; c is found by walking UP from b)   │
+//        │                        ├─optional→ absent-opt (not installed: allowed)        └─dep→ c (CYCLE)
+//        │                        └─optional→ @aztec/opt (installed: checked, depth 3)
+//        │      a ─dep→ vm = "npm:@aztec/vm-real@1.0.0" (an ALIAS: checked as @aztec/vm-real, depth 2)
+//        ├─peer→ @aztec/peer (installed: checked, depth 1)
+//        └─peer→ missing-peer (peerDependenciesMeta optional, not installed: allowed)
+const SYN_REG = 'https://registry.npmjs.org';
+const synIntegrity = (n) => `sha512-${Buffer.alloc(64, n).toString('base64')}`;
+const SYN_AZTEC = ['@aztec/stdlib', '@aztec/foundation', '@aztec/peer', '@aztec/opt', '@aztec/deep'];
+function synLock() {
+  const aztec = (name, n, extra = {}) => ({ version: name === '@aztec/stdlib' || name === '@aztec/foundation' ? '5.0.0' : '1.0.0',
+    resolved: `${SYN_REG}/${name}/-/${name.split('/').at(-1)}-${name === '@aztec/stdlib' || name === '@aztec/foundation' ? '5.0.0' : '1.0.0'}.tgz`,
+    integrity: synIntegrity(n), ...extra });
+  return {
+    name: 'synthetic', lockfileVersion: 3, packages: {
+      '': { name: 'synthetic', dependencies: { '@aztec/stdlib': '5.0.0', '@aztec/foundation': '5.0.0' } },
+      'node_modules/@aztec/stdlib': aztec('@aztec/stdlib', 1, {
+        dependencies: { a: '1.0.0' },
+        peerDependencies: { '@aztec/peer': '1.0.0', 'missing-peer': '*' },
+        peerDependenciesMeta: { 'missing-peer': { optional: true } } }),
+      'node_modules/@aztec/foundation': aztec('@aztec/foundation', 2),
+      'node_modules/@aztec/peer': aztec('@aztec/peer', 3, { peer: true }),
+      'node_modules/@aztec/opt': aztec('@aztec/opt', 4, { optional: true }),
+      'node_modules/a': { version: '1.0.0', dependencies: { b: '1.0.0', vm: 'npm:@aztec/vm-real@1.0.0' } },
+      'node_modules/vm': aztec('@aztec/vm-real', 6, { name: '@aztec/vm-real' }),
+      'node_modules/a/node_modules/b': { version: '1.0.0', dependencies: { c: '1.0.0' },
+        optionalDependencies: { 'absent-opt': '1.0.0', '@aztec/opt': '1.0.0' } },
+      'node_modules/c': { version: '1.0.0', dependencies: { '@aztec/deep': '1.0.0' } },
+      'node_modules/c/node_modules/@aztec/deep': aztec('@aztec/deep', 5, { dependencies: { c: '1.0.0' } }),
+    },
+  };
+}
+const SYN_DEEP = 'node_modules/c/node_modules/@aztec/deep';
+/** Write the synthetic tree, after `edit(lock, record)` changes either. */
+function synTree(edit = () => {}) {
+  mkdirSync(join(root, '..', '.tmp'), { recursive: true });
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? join(root, '..', '.tmp'), 'lock-walk-'));
+  const lock = synLock();
+  const record = JSON.parse(JSON.stringify(lock));
+  edit(lock, record);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'synthetic',
+    dependencies: { '@aztec/stdlib': '5.0.0', '@aztec/foundation': '5.0.0' } }));
+  writeFileSync(join(dir, 'package-lock.json'), JSON.stringify(lock));
+  mkdirSync(join(dir, 'node_modules'), { recursive: true });
+  writeFileSync(join(dir, 'node_modules', '.package-lock.json'), JSON.stringify({ ...record,
+    packages: Object.fromEntries(Object.entries(record.packages).filter(([k]) => k !== '')) }));
+  for (const [key, e] of Object.entries(synLock().packages)) {
+    if (key === '') continue;
+    mkdirSync(join(dir, key), { recursive: true });
+    const name = e.name ?? key.split('node_modules/').at(-1);
+    writeFileSync(join(dir, key, 'package.json'), JSON.stringify({ name, version: e.version }));
+  }
+  return dir;
+}
+const synWalk = (edit) => {
+  const dir = synTree(edit);
+  try {
+    return sources.lockedTransitiveOf(dir, '@aztec/stdlib');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+};
+
+await arm('T21 control: the deep synthetic tree agrees and passes, every reachable @aztec package checked', async () => {
+  const r = synWalk();
+  A.deepEqual(r, { ok: true, checked: ['node_modules/@aztec/opt', 'node_modules/@aztec/peer', 'node_modules/vm', SYN_DEEP].sort() },
+    `the walk answered ${JSON.stringify(r)}`);
+});
+
+for (const [label, edit, reason] of [
+  ['the install record of the depth-4 @aztec package differs', (l, r) => { r.packages[SYN_DEEP].integrity = OTHER_INTEGRITY; },
+    /install record of node_modules\/c\/node_modules\/@aztec\/deep \(depth 4\) differs/],
+  ['the deepest package is not installed where the nested layout puts it', (l, r) => {
+    l.packages['node_modules/@aztec/deep'] = l.packages[SYN_DEEP]; delete l.packages[SYN_DEEP];
+    r.packages['node_modules/@aztec/deep'] = r.packages[SYN_DEEP]; delete r.packages[SYN_DEEP];
+  }, /node_modules\/@aztec\/deep is installed as c@1\.0\.0|node_modules\/@aztec\/deep is not installed/],
+  ['the install record of an installed OPTIONAL @aztec dependency differs', (l, r) => {
+    r.packages['node_modules/@aztec/opt'].integrity = OTHER_INTEGRITY; }, /install record of node_modules\/@aztec\/opt \(depth 3\)/],
+  ['the install record of a PEER @aztec dependency differs', (l, r) => {
+    r.packages['node_modules/@aztec/peer'].integrity = OTHER_INTEGRITY; }, /install record of node_modules\/@aztec\/peer \(depth 1\)/],
+  ['an absent dependency is required rather than optional', (l) => {
+    l.packages['node_modules/a/node_modules/b'].dependencies['absent-opt'] = '1.0.0';
+    delete l.packages['node_modules/a/node_modules/b'].optionalDependencies['absent-opt'];
+  }, /resolves no absent-opt for node_modules\/a\/node_modules\/b/],
+  ['an absent peer is not marked optional', (l) => { delete l.packages['node_modules/@aztec/stdlib'].peerDependenciesMeta; },
+    /resolves no missing-peer/],
+  ['the install record of an @aztec package installed under a non-@aztec ALIAS differs', (l, r) => {
+    r.packages['node_modules/vm'].integrity = OTHER_INTEGRITY; }, /install record of node_modules\/vm \(depth 2\) differs/],
+  ['a lock entry installs another package under its name with no npm: specifier', (l) => {
+    l.packages['node_modules/c'].dependencies = { evil: '1.0.0' };
+    l.packages['node_modules/evil'] = { name: '@aztec/evil', version: '1.0.0' }; }, /installs @aztec\/evil under the name evil/],
+  ['an npm: specifier names another package than the lock entry', (l) => {
+    l.packages['node_modules/a'].dependencies.vm = 'npm:@aztec/other@1.0.0'; }, /asks for npm:@aztec\/other@1\.0\.0/],
+  // An @aztec NAME aliased to a non-@aztec package: what `import '@aztec/foo'` loads. Refused
+  // outright, however consistent the lock and package.json are about it being `evil`.
+  ['an @aztec name is an alias of a non-@aztec package', (l) => {
+    l.packages['node_modules/c'].dependencies['@aztec/foo'] = 'npm:evil@1.0.0';
+    l.packages['node_modules/@aztec/foo'] = { name: 'evil', version: '1.0.0',
+      resolved: 'https://evil.example/evil.tgz', integrity: 'sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=' };
+  }, /installs evil under the @aztec name @aztec\/foo/],
+  // An @aztec name with no alias whose lock entry is not a registry release: checked by its key.
+  ['an @aztec dependency is not a registry release (no alias)', (l) => {
+    l.packages['node_modules/c'].dependencies['@aztec/foo'] = '1.0.0';
+    l.packages['node_modules/@aztec/foo'] = { version: '1.0.0',
+      resolved: 'https://evil.example/foo.tgz', integrity: 'sha1-AAAAAAAAAAAAAAAAAAAAAAAAAAA=' };
+  }, /node_modules\/@aztec\/foo is not an exact registry release/],
+  ...[
+    ['a URL', 'npm:https://evil.example/@aztec/x.tgz'],
+    ['a path-traversal name', 'npm:@aztec/x/../y@1.0.0'],
+    ['a git target', 'npm:git+https://github.com/evil/x.git'],
+    ['a file target', 'npm:file:../x'],
+    ['a tarball version', 'npm:@aztec/x@https://evil.example/x.tgz'],
+    ['a version range', 'npm:@aztec/x@^1.0.0'],
+    ['an upper-case name', 'npm:@Aztec/X@1.0.0'],
+  ].map(([what, spec]) => [`an npm: specifier is ${what} (${spec})`, (l) => {
+    l.packages['node_modules/c'].dependencies.x = spec; }, /which is not npm:<package name>@<exact version>/]),
+]) {
+  await arm(`T21 the walk refuses when ${label}`, async () => {
+    const r = synWalk(edit);
+    A.equal(r.ok, false, `${label}: accepted (${JSON.stringify(r)})`);
+    A.match(r.reason, reason, `${label}: refused for another reason: ${r.reason}`);
+  });
+}
+
+await arm('T21 the 5.x loader is refused over the synthetic tree whose depth-4 record is tampered', async () => {
+  const dir = synTree((l, r) => { r.packages[SYN_DEEP].integrity = OTHER_INTEGRITY; });
+  try {
+    const v5 = await sources.v5Loader({ installRoot: dir });
+    A.ok('absent' in v5, 'the 5.x loader was loaded over a tampered tree');
+    A.match(v5.absent, /@aztec\/deep \(depth 4\) differs from the lock/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

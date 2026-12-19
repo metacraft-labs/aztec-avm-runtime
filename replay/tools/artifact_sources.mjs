@@ -93,6 +93,14 @@ export function readPackageArtifacts(packageRoot, packageName, { pin } = {}) {
 
 const EXACT_VERSION = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SHA512_INTEGRITY = /^sha512-[A-Za-z0-9+/]+={0,2}$/;
+/**
+ * An npm alias specifier this repository accepts: `npm:` + a valid npm package name + `@` + an
+ * exact version. The name is `[@scope/]name`, each part lower-case `[a-z0-9-~][a-z0-9-._~]*`
+ * (npm's validate-npm-package-name rules for new packages: no leading `.` or `_`, no `/` beyond the
+ * scope's, so no URL and no `..`), and the version is an exact `x.y.z[-pre]`. Captures the name.
+ * https://docs.npmjs.com/cli/v10/configuring-npm/package-json#name
+ */
+const NPM_ALIAS = /^npm:((?:@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*)@\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const NPM_REGISTRY = 'https://registry.npmjs.org';
 
 /**
@@ -259,12 +267,32 @@ function lockKeyOf(packages, fromKey, dep) {
  * with a sha512 integrity in the lock, the same entry in npm's install record, and the installed
  * package.json at that lock path.
  *
- * The walk is RECURSIVE over `dependencies` and `optionalDependencies`, through packages of any
- * scope (an @aztec package reached through a non-@aztec one is still checked), resolving each edge
- * as npm lays the tree out ({@link lockKeyOf}), with a visited set so a cycle ends it. It covers,
- * for example, @aztec/noir-types, which the stdlib reaches only through @aztec/noir-noirc_abi. An
- * edge the lock cannot resolve is a failure, not a skip. Returns `{ ok: true, checked }` (the lock
- * keys checked) or `{ ok: false, reason }`.
+ * The walk is RECURSIVE, to any depth, over `dependencies`, `optionalDependencies` and
+ * `peerDependencies` (npm 7+ installs peers, so a peer is code the stdlib runs with), through
+ * packages of any scope (an @aztec package reached through a non-@aztec one is still checked),
+ * resolving each edge as npm lays the tree out ({@link lockKeyOf}), with a visited set so a cycle
+ * ends it. It covers, for example, @aztec/noir-types, which the stdlib reaches only through
+ * @aztec/noir-noirc_abi. An edge the lock cannot resolve is a failure, not a skip, unless it is an
+ * optional dependency or a peer `peerDependenciesMeta` marks optional, which npm may leave out.
+ *
+ * NPM ALIASES ARE FOLLOWED AND CHECKED UNDER THEIR REAL NAME. An alias (`"x": "npm:@aztec/y@1.0.0"`)
+ * installs @aztec/y under the key `node_modules/x`, so a check keyed on the dependency name would
+ * miss it. The pinned 5.x stdlib has one: `"viem": "npm:@aztec/viem@2.38.2"`. So an `npm:`
+ * specifier's target name is what decides whether a package is @aztec and what its registry
+ * tarball must be, and the lock entry must name that same package (`name`), as must the installed
+ * package.json. A lock entry that names another package without an `npm:` specifier saying so, or
+ * an `npm:` specifier the entry disagrees with, fails the walk.
+ *
+ * A package is checked when EITHER the name it is installed under OR its alias target is @aztec,
+ * and an @aztec name aliased to a non-@aztec package is refused. An `npm:` specifier must be
+ * exactly `npm:<valid package name>@<exact version>` (`NPM_ALIAS`); a URL, a path, a git or file
+ * target or a range after `npm:` is refused.
+ *
+ * The walk also carries a step budget equal to the lock's total edge count (dependencies,
+ * optional and peer, over every entry): a valid lock never exceeds it, and if the visited set ever
+ * fails to end a cycle the walk stops with a named failure instead of running forever.
+ *
+ * Returns `{ ok: true, checked }` (the lock keys checked) or `{ ok: false, reason }`.
  */
 export function lockedTransitiveOf(installRoot, parent) {
   const nm = join(installRoot, 'node_modules');
@@ -280,30 +308,57 @@ export function lockedTransitiveOf(installRoot, parent) {
   const rootKey = `node_modules/${parent}`;
   if (packages[rootKey] === undefined) return { ok: false, reason: `the lock has no entry ${rootKey}` };
   const seen = new Set([rootKey]);
-  const queue = [rootKey];
+  const queue = [{ key: rootKey, depth: 0 }];
   const checked = [];
+  // Exactly the lock's edge count: with the visited set each entry is expanded once, so a valid
+  // lock never takes more steps than it has edges, and a walk that does has lost its cycle guard.
+  let budget = Object.values(packages).reduce((n, e) => n + Object.keys({ ...e?.peerDependencies,
+    ...e?.optionalDependencies, ...e?.dependencies }).length, 0);
   while (queue.length > 0) {
-    const from = queue.shift();
+    const { key: from, depth } = queue.shift();
     const entry = packages[from];
-    for (const dep of Object.keys({ ...entry.dependencies, ...entry.optionalDependencies })) {
+    const edges = { ...entry.peerDependencies, ...entry.optionalDependencies, ...entry.dependencies };
+    for (const [dep, spec] of Object.entries(edges)) {
+      if ((budget -= 1) < 0) {
+        return { ok: false, reason: `the walk from ${rootKey} did not end within its step budget (a cycle not caught)` };
+      }
+      // `npm:<name>@<exact version>`: the package installed under `dep` is <name>. Anything else
+      // after `npm:` (a URL, a path, a git or file target, a range) is refused: see NPM_ALIAS.
+      const alias = typeof spec === 'string' && spec.startsWith('npm:') ? NPM_ALIAS.exec(spec)?.[1] ?? null : undefined;
+      if (alias === null) {
+        return { ok: false, reason: `${from} depends on ${dep} through ${spec}, which is not npm:<package name>@<exact version>` };
+      }
+      const real = alias ?? dep;
+      // An @aztec name aliased to a non-@aztec package is what `import '<the @aztec name>'` would
+      // load, and nothing about it is an @aztec release: refused outright.
+      if (dep.startsWith('@aztec/') && !real.startsWith('@aztec/')) {
+        return { ok: false, reason: `${from} installs ${real} under the @aztec name ${dep}` };
+      }
       const key = lockKeyOf(packages, from, dep);
       if (key === null) {
-        if (entry.optionalDependencies?.[dep] !== undefined) continue; // an optional dep npm did not install
+        const optional = entry.optionalDependencies?.[dep] !== undefined
+          || (entry.peerDependencies?.[dep] !== undefined && entry.peerDependenciesMeta?.[dep]?.optional === true);
+        if (optional) continue; // an optional dependency npm did not install
         return { ok: false, reason: `the lock resolves no ${dep} for ${from}` };
+      }
+      if ((packages[key].name ?? dep) !== real) {
+        return { ok: false, reason: `${key} installs ${packages[key].name ?? dep} under the name ${dep}, `
+          + `but ${from} asks for ${spec} (an npm alias the lock does not agree with)` };
       }
       if (seen.has(key)) continue;
       seen.add(key);
-      queue.push(key);
-      if (!dep.startsWith('@aztec/') || key === rootKey) continue;
+      queue.push({ key, depth: depth + 1 });
+      // Checked when EITHER the name it is installed under OR the package it is is @aztec.
+      if (!(dep.startsWith('@aztec/') || real.startsWith('@aztec/')) || key === rootKey) continue;
       const locked = packages[key];
-      const tarball = `${NPM_REGISTRY}/${dep}/-/${dep.split('/').at(-1)}-${locked.version}.tgz`;
+      const tarball = `${NPM_REGISTRY}/${real}/-/${real.split('/').at(-1)}-${locked.version}.tgz`;
       if (!EXACT_VERSION.test(locked.version ?? '') || !SHA512_INTEGRITY.test(locked.integrity ?? '')
         || locked.resolved !== tarball) {
         return { ok: false, reason: `${key} is not an exact registry release with a sha512 integrity in the lock` };
       }
       const r = record.packages?.[key];
       if (r?.version !== locked.version || r?.integrity !== locked.integrity || r?.resolved !== locked.resolved) {
-        return { ok: false, reason: `npm's install record of ${key} differs from the lock` };
+        return { ok: false, reason: `npm's install record of ${key} (depth ${depth + 1}) differs from the lock` };
       }
       let installed;
       try {
@@ -311,7 +366,7 @@ export function lockedTransitiveOf(installRoot, parent) {
       } catch (err) {
         return { ok: false, reason: `${key} is not installed: ${err?.message ?? err}` };
       }
-      if (installed.name !== dep || installed.version !== locked.version) {
+      if (installed.name !== real || installed.version !== locked.version) {
         return { ok: false, reason: `${key} is installed as ${installed.name}@${installed.version}` };
       }
       checked.push(key);
