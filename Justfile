@@ -3401,7 +3401,7 @@ verify-l7:
     failed=()
     for r in verify-l2-l1-to-l2-seed verify-l2-l1-to-l2-refusal verify-l7-converged-round \
              verify-l7-negative-controls verify-l7-seed-export verify-fixtures-no-local-paths \
-             verify-l7-reactor-r1r2; do
+             verify-l7-reactor-r1r2 verify-refusal-facts; do
       echo "== $r"
       just "$r" || failed+=("$r")
     done
@@ -3593,6 +3593,16 @@ verify-class-recomputation:
     fi
     node --experimental-strip-types verification/verify_class_recomputation.mjs || exit $?
     node --experimental-strip-types verification/verify_class_recomputation.mjs --mutate
+
+# A replay that refuses after resolving its contracts prints one `replay: refusal-facts` stderr line
+# naming their classes, each resolved as of the settling block; a refusal before resolution prints
+# none (verification/test_refusal_facts.mjs). The second line runs the driver without the line, which
+# must be caught. Needs AVM_WASM_PATH (a module with the L1-to-L2 overlay); a leg of verify-l7.
+verify-refusal-facts:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    node --experimental-strip-types verification/test_refusal_facts.mjs || exit $?
+    node --experimental-strip-types verification/test_refusal_facts.mjs --mutate
 
 # L6 v3: the history selector finds multi-transaction blocks below the window, within --max-scan.
 verify-l6-history-selector:

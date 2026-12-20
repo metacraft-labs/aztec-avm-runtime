@@ -65,3 +65,25 @@ export function artifactReportEntryFor(r) {
       ...(r.classAttempts === undefined ? {} : { classAttempts: r.classAttempts }),
     };
 }
+
+/**
+ * THE REFUSAL FACTS (Chain-Data-Ingestion §2): when a replay refuses AFTER it resolved the
+ * transaction's contracts, the classes those contracts ran, each as of the block it was resolved
+ * at (the settling block). Printed on stderr as ONE line starting {@link REFUSAL_FACTS_PREFIX}, so a
+ * consumer that never looks for it is unaffected and a runtime that predates it prints nothing.
+ * Not on stdout: a report there beside a non-zero exit is read as a replay, not a refusal.
+ */
+export const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';
+export const REFUSAL_FACTS_FORMAT = 'aztec-avm-runtime/refusal-facts@1';
+
+export function refusalFactsOf(settled) {
+  return {
+    format: REFUSAL_FACTS_FORMAT,
+    txHash: settled.txHash,
+    l2BlockNumber: Number(settled.l2BlockNumber),
+    contracts: (settled.contracts ?? [])
+      .filter((c) => typeof c.contractClassId === 'string')
+      .map((c) => ({ address: c.address, contractClassId: c.contractClassId,
+        originalContractClassId: c.originalContractClassId ?? null, resolvedAsOf: c.resolvedAsOf })),
+  };
+}

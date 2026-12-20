@@ -80,7 +80,7 @@ import { CtWriter, ContractSourceMap, instantiateCtWriter, resolveTracingConfig,
 import { artifactLoaders, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
 import { COMPONENTS_VERSION_FIELDS } from '../src/pinned_protocol_version.ts';
-import { artifactReportEntryFor, sourcesDocumentFor } from './capture_outputs.mjs';
+import { artifactReportEntryFor, sourcesDocumentFor, refusalFactsOf, REFUSAL_FACTS_PREFIX } from './capture_outputs.mjs';
 import { runtimeIdentity } from './runtime_identity.mjs';
 import { createNodeAvmHost } from './node_avm_host.ts';
 import {
@@ -331,6 +331,10 @@ try {
           + r.deferredL1ToL2Reads.map((d) => `leaf ${d.leafIndex}: ${d.reason}`).join('; ') + ')')),
   });
 } catch (err) {
+  // THE CONTRACTS THIS TRANSACTION RESOLVED BEFORE IT REFUSED, pinned to the settling block, so a
+  // refused row can record the classes it would have run (Chain-Data-Ingestion §2). One stderr
+  // line; the refusal below is unchanged.
+  console.error(`${REFUSAL_FACTS_PREFIX}${JSON.stringify(refusalFactsOf(settled))}`);
   if (capturePath) {
     const refusal = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     try {
