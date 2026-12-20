@@ -437,6 +437,94 @@ export async function artifactLoaders({ v5InstallRoot = V5_LOADER_INSTALL } = {}
   return { byMajor, unpinnedMajor: 6, absent };
 }
 
+// ────────────────────────────────────────────────────────────────────────────────────────────────
+// THE CLASS RECOMPUTERS (replay/src/class_recomputation.ts).
+//
+// A class the node no longer serves is recomputed from a pinned artifact with the stdlib OF THE
+// ARTIFACT'S OWN RELEASE. That release's stdlib is installed in THIS package (replay/), under the
+// @aztec/* names, which replay/ does not otherwise use (its own stdlib is @aztec-labs/*), at the
+// exact versions replay/package.json declares and replay/package-lock.json pins by sha512
+// integrity. It is verified exactly as the 5.x loader is, before anything is imported from it:
+// `lockfilePinOf` for @aztec/stdlib and @aztec/foundation, and `lockedTransitiveOf` for every
+// @aztec/* package the stdlib reaches, @aztec/bb.js included (it decodes the verification keys).
+// If any check fails there is no recomputer, and recomputation refuses every release.
+//
+// WHY NOT orchestration/'s 5.0 stdlib, which the 5.x LOADER uses: verifying an artifact against a
+// node's class takes the class's privateFunctionsRoot as given, and the 5.0 stdlib does that for
+// the 5.3-nightly FeeJuice. Recomputing the class has to compute that root, which means decoding
+// each private function's verification key, and the 5.0 bb.js refuses the 5.3-nightly keys
+// ("verification key has wrong size: expected 4576, got 5216").
+//
+// THIS STARTS bb.js (its synchronous wasm build, BarretenbergSync), which neither loader does. It
+// runs only when a recomputation is asked for: the imports are inside `recompute`, not at module
+// load.
+// ────────────────────────────────────────────────────────────────────────────────────────────────
+
+/** The install the class recomputers come from: this package, replay/. */
+export const RECOMPUTER_INSTALL = join(HERE, '..');
+
+/**
+ * The class recomputers, keyed by the exact stdlib release each recomputes with, or the reason
+ * there are none (`{ recomputers: Map, absent: { [name]: reason } }`). Verified as the header above
+ * says before anything is imported.
+ */
+export function classRecomputers({ installRoot = RECOMPUTER_INSTALL } = {}) {
+  const nm = join(installRoot, 'node_modules');
+  const lockOpts = { lockfilePath: join(installRoot, 'package-lock.json'), manifestPath: join(installRoot, 'package.json') };
+  const recomputers = new Map();
+  const stdlib = lockfilePinOf(join(nm, '@aztec', 'stdlib'), '@aztec/stdlib', lockOpts);
+  if (!stdlib.pinned) return { recomputers, absent: { '@aztec/stdlib': stdlib.reason } };
+  const foundation = lockfilePinOf(join(nm, '@aztec', 'foundation'), '@aztec/foundation', lockOpts);
+  if (!foundation.pinned) return { recomputers, absent: { '@aztec/foundation': foundation.reason } };
+  if (foundation.version !== stdlib.version) {
+    return { recomputers, absent: { '@aztec/foundation': `is ${foundation.version}, the stdlib ${stdlib.version}` } };
+  }
+  const transitive = lockedTransitiveOf(installRoot, '@aztec/stdlib');
+  if (!transitive.ok) return { recomputers, absent: { '@aztec/stdlib': transitive.reason } };
+  const at = (rel) => pathToFileURL(join(nm, '@aztec', rel)).href;
+  let modules = null;
+  const load = async () => {
+    modules ??= {
+      abi: await import(at('stdlib/dest/abi/index.js')),
+      contract: await import(at('stdlib/dest/contract/index.js')),
+      Fr: (await import(at('foundation/dest/curves/bn254/index.js'))).Fr,
+    };
+    return modules;
+  };
+  const revive = (v) => (v && typeof v === 'object'
+    ? (v.type === 'Buffer' && Array.isArray(v.data) ? Buffer.from(v.data)
+      : Array.isArray(v) ? v.map(revive) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, revive(x)])))
+    : v);
+  recomputers.set(stdlib.version, {
+    release: stdlib.version,
+    verifiedWith: [pinOfEvidence(stdlib), pinOfEvidence(foundation)],
+    async recompute(raw) {
+      const { abi, contract } = await load();
+      // The two key shapes `artifact_resolution.ts` names: snake_case is the compiled contract
+      // (`loadContractArtifact` converts it), camelCase arrived over JSON (Buffers revived).
+      const artifact = raw && typeof raw === 'object' && 'file_map' in raw ? abi.loadContractArtifact(raw) : revive(raw);
+      const cls = await contract.getContractClassFromArtifact(artifact);
+      const commitment = await contract.computePublicBytecodeCommitment(cls.packedBytecode);
+      return {
+        id: cls.id.toString(),
+        artifactHash: cls.artifactHash.toString(),
+        privateFunctionsRoot: cls.privateFunctionsRoot.toString(),
+        publicBytecodeCommitment: commitment.toString(),
+        packedBytecode: Buffer.from(cls.packedBytecode).toString('base64'),
+      };
+    },
+    async classIdOf({ artifactHash, privateFunctionsRoot, publicBytecodeCommitment }) {
+      const { contract, Fr } = await load();
+      return (await contract.computeContractClassId({
+        artifactHash: Fr.fromHexString(artifactHash),
+        privateFunctionsRoot: Fr.fromHexString(privateFunctionsRoot),
+        publicBytecodeCommitment: Fr.fromHexString(publicBytecodeCommitment),
+      })).toString();
+    },
+  });
+  return { recomputers, absent: {} };
+}
+
 /** The reviewed list of releases pinned as fixed-output fetches of their registry tarballs. */
 export const PINNED_RELEASE_FETCHES_MANIFEST = join(HERE, '..', 'pinned-release-fetches.json');
 const PINNED_RELEASE_FETCHES_FORMAT = 'aztec-avm-runtime/pinned-release-fetches@1';
@@ -559,6 +647,9 @@ export function pinnedReleaseFetches({
       || entry.resolved !== `${NPM_REGISTRY}/${entry.name}/-/${entry.name.split('/').at(-1)}-${entry.version}.tgz`) {
       fail(`the reviewed entry ${JSON.stringify(entry)} is not an exact registry release with a sha512 integrity`);
     }
+    if (!/^[0-9a-f]{64}$/.test(entry.sha256 ?? '')) {
+      fail(`the reviewed entry for ${entry.name}@${entry.version} records no sha256 of its tarball`);
+    }
     const dir = join(root, pinnedReleaseDirName(entry));
     let recorded;
     try {
@@ -581,6 +672,10 @@ export function pinnedReleaseFetches({
     if (actual !== entry.integrity) {
       fail(`${dir}/release.tgz hashes to ${actual}, not the reviewed ${entry.integrity}`);
     }
+    const sha256 = createHash('sha256').update(tgz).digest('hex');
+    if (sha256 !== entry.sha256) {
+      fail(`${dir}/release.tgz has sha256 ${sha256}, not the reviewed ${entry.sha256}`);
+    }
     let members;
     try {
       members = npmTarballMembers(tgz);
@@ -597,7 +692,7 @@ export function pinnedReleaseFetches({
       if (m !== null) artifacts[m[1]] = JSON.parse(bytes.toString('utf8'));
     }
     if (Object.keys(artifacts).length === 0) fail(`the tarball carries no artifacts/*.json`);
-    return { packageName: entry.name, version: entry.version, artifacts,
+    return { packageName: entry.name, version: entry.version, artifacts, tarballSha256: sha256,
       pin: { name: entry.name, version: entry.version, integrity: entry.integrity } };
   });
 }

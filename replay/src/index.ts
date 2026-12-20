@@ -316,6 +316,22 @@ export {
   type VerificationFault,
   type VerifiedArtifact,
 } from './artifact_resolution.ts';
+export {
+  RECOMPUTATION_REFUSALS,
+  classIdBinds,
+  contractClassFor,
+  recomputeContractClass,
+  resolveExecutedClass,
+  type ClassRecomputation,
+  type ClassRecomputer,
+  type ClassSource,
+  type NodeClassLookup,
+  type PinnedArtifactRelease,
+  type RecomputationAttempt,
+  type RecomputationRefusal,
+  type RecomputedClass,
+  type RecomputeOptions,
+} from './class_recomputation.ts';
 
 export {
   AZTECSCAN_BASE_URLS,

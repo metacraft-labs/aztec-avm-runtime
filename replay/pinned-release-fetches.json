@@ -19,7 +19,11 @@
     "(replay/ is on @aztec-labs/* 6.0.0), and the class that network registered is reproduced only",
     "by that release's artifacts. `@aztec/protocol-contracts@5.3.0-nightly.20260819` reproduces",
     "FeeJuice class 0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4, the class",
-    "replay/fixtures/chain_contract_classes.json records for testnet and mainnet (SEC-962)."
+    "replay/fixtures/chain_contract_classes.json records for testnet and mainnet (SEC-962).",
+    "",
+    "`sha256` is the same tarball's sha256, reviewed beside the registry's sha512 and checked at",
+    "load too. It is the digest a class RECOMPUTED from this release records in its provenance",
+    "(replay/src/class_recomputation.ts), so a reader can match it without converting encodings."
   ],
   "format": "aztec-avm-runtime/pinned-release-fetches@1",
   "releases": [
@@ -27,7 +31,8 @@
       "name": "@aztec/protocol-contracts",
       "version": "5.3.0-nightly.20260819",
       "resolved": "https://registry.npmjs.org/@aztec/protocol-contracts/-/protocol-contracts-5.3.0-nightly.20260819.tgz",
-      "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg=="
+      "integrity": "sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==",
+      "sha256": "808ea3d67e1b6aff9c9d1e691c8f89bf51b7af7df9d38ea9b265e6ed699a320c"
     }
   ]
 }

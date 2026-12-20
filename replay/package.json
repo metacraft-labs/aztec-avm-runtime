@@ -41,14 +41,25 @@
     "@aztec-labs/constants IS DIRECT SINCE L6, for MAX_NOTE_HASHES_PER_TX and MAX_NULLIFIERS_PER_TX:",
     "the per-transaction padding src/intra_block_prestate.ts places note hashes by and checks leaf",
     "counts against. It was already installed, at the same version, as @aztec-labs/stdlib's own",
-    "dependency; importing it without declaring it would have leaned on npm's hoisting."
+    "dependency; importing it without declaring it would have leaned on npm's hoisting.",
+    "",
+    "@aztec/stdlib AND @aztec/foundation AT 5.3.0-nightly.20260819, UNDER THE @aztec/* NAMES THIS",
+    "PACKAGE OTHERWISE DOES NOT USE, are the stdlib of the release whose FeeJuice artifact",
+    "replay/pinned-release-fetches.json pins. src/class_recomputation.ts recomputes a contract class",
+    "the node no longer serves from that artifact, and computing its private-functions root needs",
+    "bb.js OF THE SAME RELEASE to decode the verification keys (the 5.0 one refuses them). Nothing",
+    "imports them at load: tools/artifact_sources.mjs `classRecomputers` verifies them against this",
+    "lockfile first, and imports them only when a recomputation is asked for. They add about 370 MB",
+    "to the install, almost all of it @aztec/bb.js."
   ],
   "dependencies": {
     "@aztec-foundation/bb.js": "6.0.0",
     "@aztec-labs/constants": "6.0.0",
     "@aztec-labs/foundation": "6.0.0",
     "@aztec-labs/protocol-contracts": "6.0.0",
-    "@aztec-labs/stdlib": "6.0.0"
+    "@aztec-labs/stdlib": "6.0.0",
+    "@aztec/foundation": "5.3.0-nightly.20260819",
+    "@aztec/stdlib": "5.3.0-nightly.20260819"
   },
   "devDependencies": {
     "@aztec-labs/noir-protocol-circuits-types": "6.0.0"

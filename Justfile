@@ -3579,6 +3579,21 @@ verify-l5-debug-binding:
     fi
     node verification/verify_aztec_debug_info_binding.mjs
 
+# A class the node no longer serves is bound by recomputation from a pinned artifact, with the
+# stdlib of the artifact's own release, only when its recomputed preimage hashes to the executed
+# class id (verification/verify_class_recomputation.mjs). The second line runs it with that
+# comparison disabled, and two refusals must go red. Dev shell (AZTEC_PINNED_RELEASE_FETCHES).
+verify-class-recomputation:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec/stdlib ]; then
+      echo "verify-class-recomputation: replay/ has no install of the recomputing stdlib." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node --experimental-strip-types verification/verify_class_recomputation.mjs || exit $?
+    node --experimental-strip-types verification/verify_class_recomputation.mjs --mutate
+
 # L6 v3: the history selector finds multi-transaction blocks below the window, within --max-scan.
 verify-l6-history-selector:
     #!/usr/bin/env bash
@@ -3645,7 +3660,8 @@ verify-replay-working-tree:
       verify-l6-body-store \
       verify-l6-deploy-and-call \
       verify-l6-live-run-script \
-      verify-l5-debug-binding
+      verify-l5-debug-binding \
+      verify-class-recomputation
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1

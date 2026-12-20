@@ -118,6 +118,7 @@ import type { ContractClassPublic } from '@aztec-labs/stdlib/contract';
 
 import type { DebugInfoLike, SourceFile } from '../../ct-host/src/source_map.ts';
 import { isAdmittedForDisplay } from './source_display_releases.ts';
+import type { ClassSource } from './class_recomputation.ts';
 
 // ---------------------------------------------------------------------------------------------
 // The shapes
@@ -328,6 +329,8 @@ interface ResolvedFields {
   readonly verifiedWith: ArtifactPin | null;
   /** {@link admittedOf}: this runtime's admission, decided once by {@link resolveContractArtifact}. */
   readonly admitted?: boolean;
+  /** Where the class proved against came from: the node, or recomputed from a pinned artifact. */
+  readonly classSource?: ClassSource;
   readonly rejected: readonly RejectedCandidate[];
   readonly reason: string;
 }
@@ -388,6 +391,7 @@ export type ArtifactResolution =
       readonly contractClassId: string;
       readonly rejected: readonly RejectedCandidate[];
       readonly candidatesConsidered: number;
+      readonly classSource?: ClassSource;
       readonly reason: string;
     };
 
@@ -759,6 +763,12 @@ export interface ResolveOptions {
    * setting and stays at the bytecode level.
    */
   readonly requireCorroboration?: boolean;
+  /**
+   * Where `contractClass` came from, recorded on the resolution as `classSource`. Omitted, it is
+   * the node. `class_recomputation.ts` `resolveExecutedClass` passes the record of a class
+   * recomputed from a pinned artifact, so every resolution that rests on one says so.
+   */
+  readonly classSource?: ClassSource;
 }
 
 /**
@@ -784,7 +794,8 @@ export async function resolveContractArtifact(
   // recording or a capture states (the report's `admitted`, a bundle, a class binding, the
   // container's `admitted=yes|no`) and every filter that withholds debug information reads this
   // one value through `admittedOf`, so none of them can come to a different answer.
-  const r = await resolveUnrecorded(address, contractClass, providers, crypto, options);
+  const r0 = await resolveUnrecorded(address, contractClass, providers, crypto, options);
+  const r = { ...r0, classSource: options.classSource ?? { kind: 'node' } } as typeof r0;
   const admitted = admissionOf(r);
   // A BOUND class that is NOT ADMITTED loses its debug information here, exactly as an unbound one
   // does in `resolveUnrecorded`: what leaves the resolver for it is its bytecode-level proof, its
@@ -1094,12 +1105,15 @@ export interface ClassBinding {
   readonly pin: ArtifactPin | null;
   /** {@link admissionOf}: whether this runtime admitted the class's debug information. */
   readonly admitted: boolean;
+  /** Where the class came from (`node`, or `recomputed` with its release and tarball digest). */
+  readonly classSource: ClassSource;
 }
 
 /** The binding of every resolved class, for the records that describe a class without its source. */
 export function classBindingsFor(resolutions: readonly ArtifactResolution[]): ClassBinding[] {
   return resolutions.flatMap(r => (r.resolved
     ? [{ address: r.address, contractClassId: r.contractClassId, binding: r.binding,
-      bindingRefusal: r.bindingRefusal, pin: r.pin, admitted: admittedOf(r) }]
+      bindingRefusal: r.bindingRefusal, pin: r.pin, admitted: admittedOf(r),
+      classSource: r.classSource ?? { kind: 'node' } }]
     : []));
 }
