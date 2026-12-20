@@ -204,26 +204,34 @@ export class ModuleRefusedReplay extends Error {
 }
 
 /**
- * The execution READ THE L1->L2 MESSAGE TREE, which route 3 cannot seed. Refused by name.
+ * A converged run READ THE L1->L2 MESSAGE TREE in a way the L1-to-L2 seed could not decide.
+ * Refused by name.
  *
- * `UNANSWERABLE_TREES` below says why the tree cannot be answered (append-only: a leaf at index i
- * needs the i leaves before it) and that such a transaction "is refused by name rather than
- * replayed against an absent leaf". This is that refusal. Before it existed the promise could not
- * be kept: the AVM reports `L1TOL2MSGEXISTS` reads in the `getLeafValueHints` hint family, the
+ * WHAT IT COVERS NOW. Since L7 the tree IS answered, by the seed (`l1_to_l2_message_seed.ts`): a
+ * module with the L1-to-L2 overlay records each read as (index, hash), the node confirms it at the
+ * settling block, and the leaf is seeded; a read the node does not confirm is
+ * `L1ToL2MessageNotConfirmed` (on a round that changed nothing else; deferred otherwise). This
+ * refusal is what remains: the converged run's module keeps no records (a module without the
+ * overlay), a read the hints report has no record, or a record the seed does not hold
+ * (`checkConvergedL1ToL2Reads`).
+ *
+ * WHY IT EXISTED FIRST, kept for the history it records. `UNANSWERABLE_TREES` below says why route
+ * 3 cannot place a leaf in this tree (append-only: a leaf at index i needs the i leaves before it).
+ * Before this refusal existed nothing kept the promise to refuse such a read: the AVM reports `L1TOL2MSGEXISTS` reads in the `getLeafValueHints` hint family, the
  * loop read only `getPreviousValueIndexHints`, and nothing looked at the read at all. The resident
  * tree is empty, so the read answered 0, a bridge claim's `assert` failed, and the loop REPORTED a
  * replay that reverted where the chain had not. Measured on aztec-testnet on 2026-11-26: 43 of 276
  * attempted transactions, published revertCode 0, replayed 1, 1 of 21 effects matching.
  *
- * ANY READ OF THE TREE REFUSES, NOT ONLY ONE BELOW THE CHAIN'S TREE SIZE. An index at or past the
+ * ANY READ OF THE TREE REFUSED, NOT ONLY ONE BELOW THE CHAIN'S TREE SIZE (before L7). An index at or past the
  * chain's `nextAvailableLeafIndex` would be a correct "absent", but the size that matters is the
  * tree as the transaction saw it inside its block, after the block's messages were inserted, and
  * route 3 does not have that view. A refusal here loses a replay; a wrong guess publishes a wrong
  * one, which is the failure this campaign exists to prevent.
  *
- * WHAT WOULD LIFT IT: the message HASH at the index. The hint carries only `(index, value read)`,
- * and every permitted node method looks a message up BY VALUE. With the hash, `pad_tree` to the
- * index and an append would make the existence check hold.
+ * WHAT LIFTED IT: the message HASH at the index. The hint carries only `(index, value read)`, and
+ * every permitted node method looks a message up BY VALUE; the overlay's record supplies the hash,
+ * and the module's seed export places the leaf at the index without padding the tree.
  */
 export class L1ToL2MessageReadUnanswerable extends Error {
   readonly kind = 'replay-l1-to-l2-message-read-unanswerable' as const;
@@ -480,10 +488,15 @@ export const UNANSWERABLE_TREES: Readonly<Record<number, string>> = Object.freez
     + 'NOTEHASHEXISTS reads in `getLeafValueHints`, and a converged run that made one the '
     + 'intra-block overlay cannot place is refused as `NoteHashReadUnanswerable`.',
   [MerkleTreeId.L1_TO_L2_MESSAGE_TREE]:
-    'append-only, for the same reason as the note hash tree. L1TOL2MSGEXISTS is a real opcode, so '
-    + 'this is a real limit and not a theoretical one. The AVM reports these reads in '
-    + '`getLeafValueHints`, and a converged run that made one is refused as '
-    + '`L1ToL2MessageReadUnanswerable`.',
+    'append-only, for the same reason as the note hash tree, so this route cannot place a leaf '
+    + 'here. The L1-to-L2 seed answers these reads instead (`l1_to_l2_message_seed.ts`): a module '
+    + 'with the L1-to-L2 overlay records each L1TOL2MSGEXISTS read as (index, hash), the node '
+    + 'confirms that hash at that index at the settling block, and the leaf is seeded. A read the '
+    + 'node does not confirm is refused as `L1ToL2MessageNotConfirmed` on a round that changed '
+    + 'nothing else, and deferred to the next round on a round that seeded other state, since its '
+    + 'hash can depend on that state. What still refuses as `L1ToL2MessageReadUnanswerable`: a '
+    + 'converged run on a module without the record export, a read its records miss, or a record '
+    + 'the seed does not hold.',
   [MerkleTreeId.ARCHIVE]:
     'the AVM never reads the archive — L0 established this from the opcode set at anchors.cpp and '
     + 'verify_node_client_surface_narrow asserts it by name. A query here would mean that '

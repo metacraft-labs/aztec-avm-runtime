@@ -189,5 +189,36 @@
       "kind this campaign accepts."
     ],
     "aztec-revert-code-four-values": "M20's sixth candidate contribution (DRIFT.md D18): upstream's published RevertCodeEnum collapses the AVM's four-valued revert code to two. It is unrelated to the wasm work the five carry, this runtime does not depend on it landing \u2014 it reports the module's raw code itself \u2014 and taking a sixth is the user's decision. Committed in codetracer-specs 5ec32ac1, AFTER M20's own sweep, which is why that sweep did not see this."
+  },
+  "downstream_overlay": {
+    "_comment": [
+      "OURS: PATCHES THE PUBLISHED MODULE CARRIES THAT ARE NOT UPSTREAM CONTRIBUTIONS.",
+      "The carry set above is what we would file upstream and carry if it were declined. These are",
+      "different: downstream by design, never filed, carried for as long as the runtime needs them.",
+      "Each one is applied by the publish anchor (pins.json anchors.cpp_v6_publish), which pins its",
+      "sha256; `sha256` here must equal that pin, and verify_downstream_overlay_recorded holds every",
+      "anchor patch under verification/l7-v6/ to this list in both directions.",
+      "The anchor's other downstream test patches (verification/m7, m8, m9, m12) are not listed here yet."
+    ],
+    "patches": [
+      {
+        "path": "verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch",
+        "title": "test(vm2): record L1-to-L2 message reads and seed the leaves a replay confirmed",
+        "sha256": "e3b569bcb5f1832094cc0b94bbf5738976a8d8dc49fd897151d7e337c2a6be63",
+        "why": "L7. Records each L1TOL2MSGEXISTS read as (index, hash) and exports a seed that places a confirmed leaf at its index, so a replay can answer the read from the node's witness. Upstream's simulator answers from its own tree and has no use for either."
+      },
+      {
+        "path": "verification/l7-v6/0002-test-vm2-L1-to-L2-message-reads-on-the-hint-collecti.patch",
+        "title": "test(vm2): L1-to-L2 message reads on the hint-collection path",
+        "sha256": "74628359ed639eca2172231363586c72034316484738b57c9a0265f2bc4bc5d9",
+        "why": "L7. A test that the hint-collection simulation path reports the reads too, which the replay's hydration loop runs."
+      },
+      {
+        "path": "verification/l7-v6/0003-fix-vm2-report-L1-to-L2-message-reads-on-the-hint-co.patch",
+        "title": "fix(vm2): report L1-to-L2 message reads on the hint-collection path",
+        "sha256": "9c91fdad716b429c4b7d4e402c3115b529ca5d10ce23013e6479ade1b7af0c90",
+        "why": "L7. Makes the hint-collection path record the reads 0002 tests for; without it the loop would see no read there and could not seed one."
+      }
+    ]
   }
 }

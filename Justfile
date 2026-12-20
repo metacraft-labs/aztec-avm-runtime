@@ -1020,6 +1020,8 @@ verify-carry-applies:
 # The ledger is what the data renders to, and every entry is complete for its status.
 verify-carry-ledger:
     @verification/verify_carry_ledger_complete.sh
+    @verification/verify_downstream_overlay_recorded.sh
+    @verification/verify_downstream_overlay_recorded.sh --mutate
 
 # An accepted patch drops out of the carry set; positive and negative controls.
 verify-carry-drop:
