@@ -21,9 +21,9 @@ one of those misses was a directory *parallel* to the one being searched.
 
 ### The enumeration
 
-One question asked of the **whole fork** at the pinned anchor, not of `barretenberg/ts/bb.js/`:
-*which files build a WebAssembly import object or instantiate a module?* Eight files, in eight
-directories:
+One question asked of the **whole fork** at the base the shipped `avm.wasm` is built from
+(`pins.json` `anchors.cpp_v6_publish`, v6.0.0), not of `barretenberg/ts/bb.js/`: *which files build
+a WebAssembly import object or instantiate a module?* Five files, in five directories:
 
 | directory | file | what it is |
 |---|---|---|
@@ -32,9 +32,11 @@ directories:
 | `…/barretenberg_wasm_base/` | `index.ts` | **the shim the deliverable means** |
 | `…/barretenberg_wasm_main/` | `index.ts` | main-thread instantiation |
 | `…/barretenberg_wasm_thread/` | `index.ts` | worker-thread instantiation |
-| `docs/examples/webapp-tutorial/` | `vite.extension.config.ts` | a bundler config |
-| `docs/examples/webapp-tutorial/test-extension/src/offscreen/` | `offscreen.ts` | a docs example |
-| `yarn-project/sqlite3mc-wasm/src/` | `index.ts` | Emscripten loader hooks for SQLite |
+
+The earlier `cpp` anchor (a `next` commit) held three more, eight in eight: two docs examples under
+`docs/examples/webapp-tutorial/` and `yarn-project/sqlite3mc-wasm/src/index.ts`, Emscripten loader
+hooks for SQLite. v6.0.0 has none of them. `sqlite3mc-wasm` is still measured below, through the
+published package.
 
 And the same question of the **published `@aztec/*` packages** as installed (23 of them): only two
 mention any WASI name at all — `bb.js` (13 files, all builds of the one shim above) and
