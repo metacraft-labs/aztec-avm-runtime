@@ -3224,6 +3224,7 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #   just verify-l2-l1-to-l2-refusal  test_l1_to_l2_message_read_refuses_by_name
 #   just verify-l2-signal-death      test_replay_driver_names_a_signal_death
 #   just verify-l2-hydration-bound   test_hydration_bound_lets_a_long_run_converge
+#   just verify-l2-replay-budget     test_replay_budget_refuses_a_slow_run
 #   just verify-l6-overlay-construction  verify_intra_block_overlay_construction
 #   just verify-l6-overlay-refusals      verify_intra_block_overlay_inconsistency_refuses
 #   just verify-l6-note-hash-refusal     verify_note_hash_read_refuses_not_absent
@@ -3326,6 +3327,18 @@ verify-l2-body-store-binding:
       exit 2
     fi
     node verification/verify_body_store_payload_binding.mjs
+
+# A replay over its wall-clock budget is refused by name, ReplayBudgetExceeded, with no outcome; one
+# inside it is reported as before. Working tree.
+verify-l2-replay-budget:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-replay-budget: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_replay_budget_refuses_a_slow_run.mjs
 
 # A replay driver killed by a signal still names the death: RuntimeCrashed, exit 128 + signo. Working tree.
 verify-l2-signal-death:
@@ -3440,6 +3453,7 @@ verify-replay-working-tree:
       verify-l2-l1-to-l2-refusal \
       verify-l2-signal-death \
       verify-l2-hydration-bound \
+      verify-l2-replay-budget \
       verify-l6-overlay-construction \
       verify-l6-overlay-refusals \
       verify-l6-note-hash-refusal \

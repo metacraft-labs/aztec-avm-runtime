@@ -95,6 +95,7 @@ export {
   L1ToL2MessageReadUnanswerable,
   ModuleRefusedReplay,
   NoteHashReadUnanswerable,
+  ReplayBudgetExceeded,
   NOTE_HASH_PAD_LIMIT,
   NoteHashPlacementRefused,
   type NoteHashPlacementRefusal,
@@ -112,6 +113,16 @@ export {
   type SkippedQuery,
   type WorldStateQuery,
 } from './historical_state.ts';
+
+export {
+  DEEPEST_MEASURED_REPLAY_MS,
+  DEFAULT_REPLAY_BUDGET_MS,
+  checkReplayBudget,
+  parseBudgetSeconds,
+  replayBudgetElapsedMs,
+  startReplayBudget,
+  type ReplayBudget,
+} from './replay_budget.ts';
 
 export {
   DEFAULT_MAX_ROUNDS,

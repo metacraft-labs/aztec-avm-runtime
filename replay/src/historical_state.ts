@@ -268,6 +268,49 @@ export class HydrationDidNotConverge extends Error {
 }
 
 /**
+ * The replay ran out of its wall-clock budget. Refused by name, NEVER an outcome.
+ *
+ * The same discipline as `HydrationDidNotConverge`, for the same reason: a loop stopped before it
+ * settled holds an execution against a partially hydrated tree, which is a well-formed trace of a
+ * question nobody asked. So no outcome exists on this path, only the refusal. It says nothing about
+ * the TRANSACTION: a later run with a larger budget, or on a faster host, may replay it, so a caller
+ * must file it as repairable.
+ *
+ * `phase` is the checkpoint that noticed (`replay_budget.ts`). The AVM's `simulate()` is synchronous
+ * and cannot be interrupted from inside the process, so a round that started in budget runs to its
+ * end, and `elapsedMs` may exceed `budgetMs` by at most one round. A caller that must bound that
+ * too kills the process (blocktracer's `tools/chain/lib/replay.mjs` does, at budget + grace).
+ */
+export class ReplayBudgetExceeded extends Error {
+  readonly kind = 'replay-budget-exceeded' as const;
+  readonly txHash: string;
+  readonly budgetMs: number;
+  readonly elapsedMs: number;
+  readonly rounds: number;
+  readonly phase: string;
+  /** Process CPU time (user + system) spent since the budget started, where the host reports it. */
+  readonly cpuMs: number | null;
+
+  constructor(txHash: string, budgetMs: number, elapsedMs: number, rounds: number, phase: string,
+              cpuMs: number | null) {
+    super(
+      `${txHash} was not replayed within the time budget: ${Math.round(elapsedMs / 1000)} s elapsed `
+        + `of ${Math.round(budgetMs / 1000)} s after ${rounds} hydration round(s), noticed ${phase}`
+        + (cpuMs === null ? '' : ` (${Math.round(cpuMs / 1000)} s of CPU)`)
+        + `. No outcome is reported from a run that was stopped: it is an execution against a `
+        + `partially hydrated tree. The transaction may replay under a larger budget.`,
+    );
+    this.name = 'ReplayBudgetExceeded';
+    this.txHash = txHash;
+    this.budgetMs = budgetMs;
+    this.elapsedMs = elapsedMs;
+    this.rounds = rounds;
+    this.phase = phase;
+    this.cpuMs = cpuMs;
+  }
+}
+
+/**
  * The intra-block overlay failed a consistency check. Refused by name, BEFORE any replay outcome.
  *
  * L6's checks (`intra_block_prestate.ts`): the per-block boundary checks C2 — the body's last write

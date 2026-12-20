@@ -59,6 +59,7 @@ import {
   type ResidentSeed,
   type WorldStateQuery,
 } from './historical_state.ts';
+import { checkReplayBudget, startReplayBudget, type ReplayBudget } from './replay_budget.ts';
 import { resolvePublicContracts, type SettledTransaction } from './settled_transaction.ts';
 import {
   isVerifiedIntraBlockBody,
@@ -377,6 +378,13 @@ export function noteHashReadsFrom(result: Record<string, unknown>): number[] {
 export type ReplayOptions = {
   /** How many rounds the loop may take before refusing. A bound, not a target. */
   readonly maxRounds?: number;
+  /**
+   * THE WALL-CLOCK BUDGET (`replay_budget.ts`). Over it, the loop refuses as `ReplayBudgetExceeded`
+   * and reports no outcome. Omitted means a budget of `DEFAULT_REPLAY_BUDGET_MS` started when this
+   * call begins; a caller that runs several replays for one request (a driver with a control pass)
+   * starts one budget and passes it to each, so the request as a whole is bounded.
+   */
+  readonly budget?: ReplayBudget;
   /** Called after each round, so a caller can show progress without this module printing. */
   readonly onRound?: (round: HydrationRound) => void;
   /**
@@ -493,7 +501,8 @@ export const DEFAULT_MAX_ROUNDS = 64;
  *   * an L1->L2 message read the node does not confirm at the settling block — `L1ToL2MessageNotConfirmed`;
  *   * a converged run with an L1->L2 read it did not confirm and seed — `L1ToL2MessageReadUnanswerable`;
  *   * a loop that did not settle — `HydrationDidNotConverge`. The last round's outcome IS an
- *     execution and it IS well-formed, which is precisely why it must not be returned.
+ *     execution and it IS well-formed, which is precisely why it must not be returned;
+ *   * a loop that ran out of its wall-clock budget — `ReplayBudgetExceeded`, for the same reason.
  */
 export async function replaySettledTransaction(
   host: ReplayAvmHost,
@@ -597,6 +606,11 @@ async function hydrateAndReplay(
     : BlockNumber(settled.l2BlockNumber - 1);
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS;
   const inputBytes = encodeInputs(settled);
+  // THE BUDGET'S CHECKPOINTS. Three per round: before it starts, after the synchronous simulation
+  // (which nothing can interrupt, so the overrun is at most one round), and after the round's
+  // asynchronous steps, which wait on the node and are where an unbounded wait would hide.
+  const budget = options.budget ?? startReplayBudget();
+  const spent = (rounds: number, phase: string) => checkReplayBudget(budget, settled.txHash, rounds, phase);
 
   const excluded = {
     nullifiers: new Set(settled.txEffect.data.nullifiers.map((n) => n.toString().toLowerCase())),
@@ -609,6 +623,7 @@ async function hydrateAndReplay(
   let lastOutcome: { revertCode: number; result: Record<string, unknown> } | undefined;
 
   for (let round = 1; round <= maxRounds; round += 1) {
+    spent(round - 1, `before round ${round}`);
     const instance = await host.freshInstance();
     await applySeed(instance, settled, seed);
 
@@ -632,6 +647,7 @@ async function hydrateAndReplay(
       refusal = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
       queries = [];
     }
+    spent(round - 1, `after the simulation of round ${round}`);
 
     if (round === 1) {
       // THE WRITE SET'S PRE-IMAGES AND THE DEPLOYMENT NULLIFIER, seeded once so the loop has
@@ -655,6 +671,7 @@ async function hydrateAndReplay(
     const discovered = options.discovery === undefined
       ? { added: 0, addresses: [] as string[], unreachable: undefined as string | undefined }
       : await discoverContractsFromSeed(options.discovery, settled, seed, queries);
+    spent(round - 1, `after answering the queries of round ${round}`);
 
     const record: HydrationRound = {
       round, queries: queries.length, added: answered.added,

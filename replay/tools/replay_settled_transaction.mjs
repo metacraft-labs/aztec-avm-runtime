@@ -17,6 +17,9 @@
 //                              else still comes from the node. `--body-file <path>` is the same
 //                              join with a body already on disk.
 //
+// AND ONE BOUND: `--budget-s <whole seconds>` (default 1200) is the replay's wall-clock budget. Over
+// it the replay refuses as `ReplayBudgetExceeded`; see `replay/src/replay_budget.ts`.
+//
 // WHAT THAT UNLOCKS, MEASURED ON MAINNET 2026-10-10: transaction
 // 0x00c67f6f…753ed18d settled in block 68062 and the chain tip was 118225 — 50,163 blocks past the
 // mempool's horizon, `getTxByHash` answering null. With the store joined in, the replay reproduced
@@ -64,11 +67,13 @@ import {
   encodeReplayInputs,
   fetchSettledTransaction,
   fetchVerifiedIntraBlockBody,
+  parseBudgetSeconds,
   recordingIdFor,
   recordingPass,
   replaySettledTransaction,
   resolveContractArtifact,
   sourceLevelResolutions,
+  startReplayBudget,
 } from '../src/index.ts';
 import { CtWriter, ContractSourceMap, instantiateCtWriter, resolveTracingConfig,
   WRITER_PATH_B_NIM } from '../../ct-host/src/index.ts';
@@ -141,6 +146,21 @@ const compactThreshold = (() => {
   return BigInt(raw);
 })();
 const json = argv.includes('--json');
+
+// THE WALL-CLOCK BUDGET (`replay/src/replay_budget.ts`): `--budget-s <whole seconds>`, default 1200,
+// justified there by the slowest converging replay measured (902 s). Started HERE, before the first
+// node call, so the time spent fetching the transaction and its block body counts against it too.
+// Over budget the replay refuses as `ReplayBudgetExceeded` and this driver exits non-zero with that
+// name, never with an outcome. The budget is checked between steps; a caller that must also bound
+// the one round in flight when it runs out kills this process at budget + grace.
+const budget = (() => {
+  try {
+    return startReplayBudget(parseBudgetSeconds(arg('budget-s')));
+  } catch (err) {
+    console.error(`replay: ${err.message}`);
+    process.exit(2);
+  }
+})();
 
 // ---- THE BODY STORE: HOW A TRANSACTION BELOW THE FINALIZED TIP IS STILL REPLAYABLE -------------
 //
@@ -251,6 +271,7 @@ const host = await createNodeAvmHost(modulePath);
 let outcome;
 try {
   outcome = await replaySettledTransaction(host, client, settled, encodeReplayInputs, {
+    budget,
     // L1->L2 MESSAGE READS are confirmed against the same client, at the settling block
     // (`l1_to_l2_message_seed.ts`); a read it does not confirm is refused by name.
     l1ToL2MessageSource: client,
