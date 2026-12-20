@@ -32,82 +32,11 @@
             url = "https://raw.githubusercontent.com/AztecProtocol/aztec-packages/3a68d68ac29aaf04fc6251c80a8eb874043cb260/barretenberg/cpp/src/barretenberg/vm2/testing/minimal_tx.testdata.bin";
             sha256 = "e030497fba43eda15395a1ac3f7974edb687ba78c39614667ef6b012704acdb2";
           };
-          # Protocol-contract releases this tree does not install, pinned as fixed-output fetches
-          # of their registry tarballs (replay/pinned-release-fetches.json). Data only.
-          pinnedReleaseFetches = pkgs.callPackage ./nix/pinned-release-fetches.nix { };
-          # replay/'s npm dependencies in a read-only store path: the only install the class
-          # recomputation loads its stdlib from (nix/replay-node-modules.nix).
-          replayNodeModules = pkgs.callPackage ./nix/replay-node-modules.nix { nodejs = pkgs.nodejs_24; };
-          # THE PIN the recomputer compares that install with: its exact store path and NAR hash,
-          # written by Nix into a store file, so neither can be edited or swapped after the build.
-          replayNodeModulesPin = pkgs.runCommand "replay-node-modules-pin.json" { nativeBuildInputs = [ pkgs.nix ]; } ''
-            export HOME="$TMPDIR"
-            narHash="$(nix --extra-experimental-features nix-command hash path --type sha256 --sri ${replayNodeModules})"
-            case "$narHash" in sha256-*) ;; *) echo "nix hash path gave no NAR hash: $narHash" >&2; exit 1 ;; esac
-            cat > "$out" <<PIN
-            {"format":"aztec-avm-runtime/recomputer-install-pin@1","storePath":"${replayNodeModules}","narHash":"$narHash","nixBin":"${pkgs.nix}/bin/nix"}
-            PIN
-          '';
-          # THE RELEASE RUNTIME OF THE CLASS RECOMPUTATION: the replay code, its install and its
-          # pin in one store output. The pin's store path is SUBSTITUTED into artifact_sources.mjs
-          # here, at build time, so it is an input of this derivation and nothing at run time can
-          # name another; the build kind is `release`, so AZTEC_RECOMPUTER_PIN is refused, not
-          # honoured. `bin/recompute-node` is the launcher a caller runs it through.
-          replayRecomputerRuntime = pkgs.stdenvNoCC.mkDerivation {
-            pname = "aztec-avm-runtime-replay-recomputer";
-            version = "0";
-            src = pkgs.lib.fileset.toSource {
-              root = ./.;
-              fileset = pkgs.lib.fileset.unions [
-                ./replay/src ./replay/tools ./replay/package.json ./replay/pinned-release-fetches.json
-              ];
-            };
-            dontConfigure = true;
-            dontBuild = true;
-            dontFixup = true;
-            installPhase = ''
-              mkdir -p "$out/bin"
-              cp -r replay "$out/replay"
-              ln -s ${replayNodeModules}/node_modules "$out/replay/node_modules"
-              ln -s ${pinnedReleaseFetches} "$out/pinned-release-fetches"
-              substituteInPlace "$out/replay/tools/artifact_sources.mjs" \
-                --replace-fail "'@embeddedRecomputerPin@'" "'${replayNodeModulesPin}'" \
-                --replace-fail "'@recomputerBuildKind@'" "'release'"
-              cat > "$out/bin/recompute-node" <<'LAUNCHER'
-            #!${pkgs.bash}/bin/bash
-            # Starts node for the class recomputation with NOTHING of the caller's environment but an
-            # explicit allowlist (TZ, LANG, LC_ALL): `env -i` drops LD_PRELOAD, LD_AUDIT,
-            # LD_LIBRARY_PATH, DYLD_*, NODE_OPTIONS, NODE_PATH, NODE_PRESERVE_SYMLINKS,
-            # NODE_COMPILE_CACHE and every other variable that could inject native code, bytecode or
-            # a module before any check runs. The recomputer needs none: nix is called by the
-            # absolute path its pin names, and the pinned release tree is passed explicitly.
-            #
-            # Node options are an ALLOWLIST too, scanned up to the script (the first word that does
-            # not start with `-`): --experimental-strip-types, --no-warnings,
-            # --max-old-space-size=N, --stack-size=N. Anything else before the script is refused,
-            # which covers --inspect*, --preserve-symlinks*, -C/--conditions, -r/--require,
-            # --import, --loader, --experimental-loader and --env-file, and a value-taking option
-            # cannot hide another option behind its value. A caller is expected to pass fixed
-            # arguments and a script inside this output.
-            #
-            # A caller that controls this launcher's own environment can still preload into the
-            # bash and env that run it; that is the caller's process, and no launcher can refuse it.
-            for a in "$@"; do
-              case "$a" in
-                --experimental-strip-types|--no-warnings|--max-old-space-size=[0-9]*|--stack-size=[0-9]*) ;;
-                -*) echo "recompute-node: the node option $a is refused" >&2; exit 2 ;;
-                *) break ;;
-              esac
-            done
-            keep=()
-            for v in TZ LANG LC_ALL; do
-              if [ -n "''${!v+x}" ]; then keep+=("$v=''${!v}"); fi
-            done
-            exec ${pkgs.coreutils}/bin/env -i "''${keep[@]}" ${pkgs.nodejs_24}/bin/node "$@"
-            LAUNCHER
-              chmod 555 "$out/bin/recompute-node"
-            '';
-          };
+          # THE CLASS RECOMPUTATION'S RELEASE RUNTIME, its read-only install, the install's pin and
+          # the pinned release fetches, all from nix/replay-recomputer-runtime.nix (which a consumer
+          # builds from this source alone).
+          replayRecomputerRuntime = pkgs.callPackage ./nix/replay-recomputer-runtime.nix { };
+          inherit (replayRecomputerRuntime) pinnedReleaseFetches replayNodeModules replayNodeModulesPin;
           bbNativeRuntime =
             if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.callPackage ./nix/bb-native-runtime.nix { }

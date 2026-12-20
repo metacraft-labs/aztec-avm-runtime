@@ -3653,6 +3653,13 @@ verify-l6-live-run-script:
     node verification/verify_intra_block_live_run_selects_and_exits.mjs
 
 # Run them all; every check runs even if an earlier one fails. No fixture, no module, no network.
+# THE RECOMPUTER RUNTIME BUILDS FROM THIS SOURCE ALONE: nix/replay-recomputer-runtime.nix, built
+# from a store copy of the source with the locked nixpkgs (as blocktracer builds it), gives the
+# flake's own derivations; a changed launcher byte makes the check red.
+verify-recomputer-runtime-standalone:
+    @verification/verify_recomputer_runtime_standalone.sh
+    @verification/verify_recomputer_runtime_standalone.sh --mutate
+
 verify-replay-working-tree:
     #!/usr/bin/env bash
     set -uo pipefail
@@ -3675,7 +3682,8 @@ verify-replay-working-tree:
       verify-l6-deploy-and-call \
       verify-l6-live-run-script \
       verify-l5-debug-binding \
-      verify-class-recomputation
+      verify-class-recomputation \
+      verify-recomputer-runtime-standalone
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
