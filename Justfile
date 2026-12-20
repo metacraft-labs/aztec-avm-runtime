@@ -3339,6 +3339,21 @@ verify-body-file-by-hash:
     node verification/test_body_file_recorded_by_hash.mjs || exit $?
     node verification/test_body_file_recorded_by_hash.mjs --mutate
 
+# L7 R3 at the module's export: avm_merkle_db_seed_l1_to_l2_message refuses a zero hash, an index below
+# the tree's size and one past its capacity (depth 36) with status 1, and a refusal leaves the instance
+# usable; an index past 32 bits seeds. Second line: the host methods from a copy that sends the index
+# as a JS number must fail it. AVM_WASM_PATH=<module with the overlay> just verify-l7-seed-export.
+verify-l7-seed-export:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-seed-export: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_seed_export_refuses.mjs || exit $?
+    node verification/test_l1_to_l2_seed_export_refuses.mjs --mutate
+
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
 verify-l2-hydration-bound:

@@ -29,13 +29,16 @@ export function l1ToL2HostMethods(reactor: Reactor, merkleDb: number): L1ToL2Mes
       return decoded as readonly unknown[];
     },
     seedL1ToL2Message(leafIndex: bigint, msgHash: Fr) {
-      // The C++ side unpacks `std::tuple<uint64_t, FF>`. The index goes as a msgpack integer, so it
-      // must be a safe JS integer; the L1-to-L2 tree is nowhere near 2^53 leaves, and a larger index
-      // is refused here rather than rounded.
-      if (leafIndex < 0n || leafIndex > BigInt(Number.MAX_SAFE_INTEGER)) {
-        throw new Error(`L1->L2 leaf index ${leafIndex} cannot be encoded exactly`);
+      // The C++ side unpacks `std::tuple<uint64_t, FF>`, so the index must arrive as a msgpack
+      // INTEGER. It goes as the bigint it is: the serialiser writes a bigint as int64 (0xd3), but a
+      // JS number of 2^32 or more as a FLOAT64 (0xcb), which the C++ unpack rejects with
+      // std::bad_cast. Measured on the module: as a number, every index from 2^32 up failed that
+      // way, so the tree's real capacity check (depth 36) was never reached; as a bigint, 2^36 - 1
+      // seeds and 2^36 is refused by that check. Outside uint64 it cannot be encoded at all.
+      if (leafIndex < 0n || leafIndex >= 1n << 64n) {
+        throw new Error(`L1->L2 leaf index ${leafIndex} is not a uint64`);
       }
-      reactor.callWithBlob(L1_TO_L2_SEED_EXPORT, merkleDb, serializeWithMessagePack([Number(leafIndex), msgHash]));
+      reactor.callWithBlob(L1_TO_L2_SEED_EXPORT, merkleDb, serializeWithMessagePack([leafIndex, msgHash]));
     },
   };
 }
