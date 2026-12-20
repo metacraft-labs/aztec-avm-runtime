@@ -74,6 +74,28 @@ def module_problems(manifest, data):
     return out
 
 
+def provenance_problems(manifest, text):
+    """The digests the human-readable provenance record must carry, each as the manifest states it.
+
+    The record is attached to the release, so a reader may see only it: a digest it omits or
+    misstates is a release that cannot be checked against its own record."""
+    want = {
+        "the module sha256": manifest["module"]["sha256"],
+        "the gzip sha256": manifest["module"]["gzip"]["sha256"],
+        "the anchor digest": manifest["inputs"]["pins_anchor_sha256"],
+        "the base": manifest["inputs"]["base"],
+        "the fork": manifest["inputs"]["fork"],
+        "the patch source": manifest["inputs"]["patch_source"],
+        "the published tree": manifest["inputs"]["published_tree"],
+        "the release commit": manifest["release"]["commit"],
+    }
+    probs = [f"{name} {value} is missing" for name, value in want.items() if value not in text]
+    for b in manifest["builds"]:
+        if f"| {b['id']} | {b['date']} |" not in text:
+            probs.append(f"build {b['id']} ({b['date']}) has no row")
+    return probs
+
+
 def main(argv):
     module = argv[argv.index("--module") + 1] if "--module" in argv else None
     manifest = json.load(open(MANIFEST, encoding="utf-8"))
@@ -88,6 +110,12 @@ def main(argv):
            "at least two builds are recorded and they agree on the module's sha256")
     report(manifest["status"]["released"] is False or "url" in manifest.get("release", {}),
            "it claims no release without naming one")
+    prov = os.path.join(ROOT, manifest["release"]["provenance"])
+    text = open(prov, encoding="utf-8").read()
+    probs = provenance_problems(manifest, text)
+    report(not probs, "the provenance record carries every digest and build the manifest states", "; ".join(probs))
+    report(bool(provenance_problems(manifest, text.replace(manifest["module"]["sha256"], "0" * 64))),
+           "control: a provenance record with the module sha256 changed is caught")
     bad = copy.deepcopy(anchor)
     bad["patches"][0]["sha256"] = "0" * 64
     report(bool(input_problems(manifest, bad)), "control: a changed patch digest in the pin is caught")
