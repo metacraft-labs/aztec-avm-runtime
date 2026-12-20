@@ -3400,6 +3400,15 @@ verify-l7:
     fi
     echo "verify-l7: all legs pass"
 
+# tools/measure_protocol_contract_rung.mjs finds its inputs from its own location, --artifacts or
+# PROTOCOL_CONTRACT_ARTIFACTS, and measures FeeJuice at rung 1 from any working directory; the second
+# line runs a copy with a hard-coded path, which must fail. Offline, no module.
+verify-measure-rung-paths:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    node verification/test_measure_protocol_contract_rung_paths.mjs || exit $?
+    node verification/test_measure_protocol_contract_rung_paths.mjs --mutate
+
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
 verify-l2-hydration-bound:

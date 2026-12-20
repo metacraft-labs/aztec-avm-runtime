@@ -6,11 +6,28 @@
 // live chain's transactions". That claim is about the CHAIN not publishing
 // artifacts, and it is worth nothing unless the pipeline demonstrably reaches
 // rung 1 when an artifact IS in hand.
-import { readFileSync } from 'node:fs';
+//
+// Usage: node tools/measure_protocol_contract_rung.mjs [--artifacts <dir>]
+//   The artifacts directory: --artifacts, else $PROTOCOL_CONTRACT_ARTIFACTS, else this checkout's
+//   replay/node_modules/@aztec-labs/protocol-contracts/artifacts. The source-map code is always this
+//   checkout's ct-host/src/source_map.ts, found from this file's own location.
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { inflateRawSync } from 'node:zlib';
-import { ContractSourceMap, rungFor } from '/Users/zahary/m/dev/.agent-wt/avm-v6/ct-host/src/source_map.ts';
 
-const ROOT = '/Users/zahary/m/dev/.agent-wt/avm-v6/replay/node_modules/@aztec-labs/protocol-contracts/artifacts';
+const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const { ContractSourceMap, rungFor } = await import(pathToFileURL(join(REPO, 'ct-host/src/source_map.ts')).href);
+
+const argv = process.argv.slice(2);
+const at = argv.indexOf('--artifacts');
+const ROOT = at >= 0 && at + 1 < argv.length ? resolve(argv[at + 1])
+  : process.env.PROTOCOL_CONTRACT_ARTIFACTS ?? join(REPO, 'replay/node_modules/@aztec-labs/protocol-contracts/artifacts');
+if (!existsSync(join(ROOT, 'FeeJuice.json'))) {
+  console.error(`measure_protocol_contract_rung: no protocol-contract artifacts at ${ROOT} `
+    + '(pass --artifacts <dir>, set PROTOCOL_CONTRACT_ARTIFACTS, or run (cd replay && npm ci)).');
+  process.exit(2);
+}
 const RUNG = { 1: 'rung 1 (source)', 2: 'rung 2 (attribution)', 3: 'rung 3 (bytecode)' };
 
 for (const name of ['FeeJuice', 'ContractInstanceRegistry', 'ContractClassRegistry']) {
