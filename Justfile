@@ -3354,6 +3354,24 @@ verify-l7-seed-export:
     node verification/test_l1_to_l2_seed_export_refuses.mjs || exit $?
     node verification/test_l1_to_l2_seed_export_refuses.mjs --mutate
 
+# L7's negative controls over the live-captured bridge claims, offline: N1 (the node holds the
+# message under another hash: not confirmed, no trace), N2 (index i+1: not confirmed), N3 (the
+# recorded hash perturbed: not confirmed) and N5 (a module without the record export: unanswerable),
+# with the unedited fixture reproducing as the control. Second line: the spec's mutations (drop the
+# index comparison; accept a missing witness as absent) must each turn their arm red.
+# AVM_WASM_PATH=<module with the overlay> AVM_WASM_NO_OVERLAY_PATH=<module without it, e.g. the
+# published 0f2fb11e> just verify-l7-negative-controls.
+verify-l7-negative-controls:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-negative-controls: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l7_negative_controls.mjs || exit $?
+    node verification/test_l7_negative_controls.mjs --mutate
+
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
 verify-l2-hydration-bound:
