@@ -223,13 +223,14 @@ M12_MEASURED_NOGC_WASI_IMPORTS=45
 
 # The proving stack, for the size comparison. It is recorded with a TOLERANCE and never asserted as
 # an identity or required to appear verbatim in the write-up, because it is NOT REPRODUCIBLE:
-# measured, two builds of the same tree with the same toolchain in two different work directories
+# measured on the M12 tree, two builds of the same tree with the same toolchain in two different work directories
 # produce a `barretenberg.wasm` of the same size (18,017,075) that differs in 64 bytes, which gzip
 # turns into 4,046,715 against 4,046,721. `avm.wasm` itself IS byte-identical across those two
 # builds, so this is a property of the comparison artefact and not of the module under test — but a
 # check that pinned the figure failed on a correct build, which is exactly what the drift bounds
-# above exist to avoid.
-M12_MEASURED_BARRETENBERG_GZ=4046715
+# above exist to avoid. The value is the published tree's (v6 with the L1-to-L2 overlay), measured
+# 2026-12-20 at 4,201,713 (19,152,172 raw); the M12 tree's was 4,046,715.
+M12_MEASURED_BARRETENBERG_GZ=4201713
 M12_BARRETENBERG_GZ_TOLERANCE_PCT=1
 
 # The step corpus for the batching measurement. `burn` runs out of gas after M9's measured 38,903

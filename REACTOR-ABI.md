@@ -103,15 +103,16 @@ So there are two options and they need two controls, one each:
 | module | the one thing it changes | WASI imports | raw | gzipped |
 |---|---|---|---|---|
 | **`avm.wasm`** | — | **11** | 1,568,960 | 351,193 |
-| `avm-unpruned.wasm` | `--export-dynamic` | 15¹ | 1,920,653 | 420,613 |
-| `avm-nogc.wasm` | `-Wl,--no-gc-sections` | 45¹ | 2,721,990 | 620,254 |
+| `avm-unpruned.wasm` | `--export-dynamic` | 14¹ | 1,920,653 | 420,613 |
+| `avm-nogc.wasm` | `-Wl,--no-gc-sections` | 45 | 2,721,990 | 620,254 |
 
 The sizes are those of the published module `ce867cfb…` (sha256
 `ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123`, the v6 tree `677e5417` with the
-L1-to-L2 overlay), measured in two independent cold builds that agree byte for byte (home-pc
-2026-12-19, gpu-server-001 2026-12-20). ¹ The controls' WASI import counts are the earlier M12
-measurement, not re-measured on this build: neither build kept its control modules, and
-`verify_avm_wasm_import_surface` re-measures them on the next build of the tree.
+L1-to-L2 overlay), measured in three independent cold builds that agree byte for byte, the third
+of which (2026-12-20, from runtime `8c096aa3`) also built both controls and re-measured every row of
+this table. ¹ Fourteen WASI functions, fifteen imports in all with `env.memory`: the reactor's eleven
+plus `fd_fdstat_set_flags`, `path_open` and `poll_oneoff`, which is what "imports fifteen" below
+counts. An earlier version of this table put the total in the WASI column.
 
 The collector is worth far more than the export list, on both axes, and neither number could be
 read off a single control. `path_open` and `poll_oneoff` — exactly what "no filesystem, no polling"
@@ -459,16 +460,16 @@ find a single altered record, so a zero is a measurement rather than an absence.
 ## Size
 
 Measured, stripped, with the observation hook compiled in, on the published module `ce867cfb…`
-(see the import table above for the two builds it was measured in). The last two rows, the linker's
-unstripped output and `barretenberg.wasm`, are the earlier M12 measurement and were not re-measured:
+(see the import table above for the builds it was measured in); every row, the linker's unstripped
+output and `barretenberg.wasm` included, is from the third of them:
 
 | artefact | raw | gzipped |
 |---|---|---|
 | **`avm.wasm`** | **1,568,960** | **351,193** |
 | `avm-unpruned.wasm` (control 1: `--export-dynamic`) | 1,920,653 | 420,613 |
 | `avm-nogc.wasm` (control 2: `-Wl,--no-gc-sections`) | 2,721,990 | 620,254 |
-| `avm-reactor-debug.wasm` (the linker's output, unstripped) | 9,990,457 | — |
-| `barretenberg.wasm` from the same tree and toolchain | 18,017,075 | ~4,046,715 |
+| `avm-reactor-debug.wasm` (the linker's output, unstripped) | 10,004,857 | — |
+| `barretenberg.wasm` from the same tree and toolchain | 19,152,172 | ~4,201,713 |
 
 **The budget: 1800000 raw and 400000 gzipped.**
 
@@ -477,14 +478,14 @@ all and therefore gets raised rather than read — and it is deliberately not a 
 out of the air. It is chosen so that **both controls fail it**, on both axes. A budget the controls
 pass is a budget that would not notice either link option going away.
 
-`avm.wasm.gz` is 11.5 times smaller than `barretenberg.wasm.gz` from the same tree (measured
-ratio 115/10). The milestone's
+`avm.wasm.gz` is 11.9 times smaller than `barretenberg.wasm.gz` from the same tree (measured
+ratio 119/10). The milestone's
 comparison figure of 2.93 MiB gzipped is for `barretenberg-threads.wasm`, a preset this tree does
 not configure; what is measured above is the single-threaded `barretenberg.wasm` from the `wasm-avm`
 preset.
 
-**That figure is quoted with a `~` because `barretenberg.wasm` is not byte-reproducible.** Measured:
-two builds of the same tree with the same toolchain, in two different work directories, produce a
+**That figure is quoted with a `~` because `barretenberg.wasm` is not byte-reproducible.** Measured
+on the M12 tree: two builds of the same tree with the same toolchain, in two different work directories, produce a
 `barretenberg.wasm` of the same size (18,017,075) that differs in **64 bytes**, which gzip turns
 into 4,046,715 and 4,046,721 in two different work directories. `avm.wasm` itself **is** byte-identical across those same two
 builds, so this is a property of the comparison artefact and not of the module under test. An
