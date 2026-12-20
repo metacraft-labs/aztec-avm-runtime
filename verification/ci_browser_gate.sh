@@ -201,7 +201,7 @@ assert_true "the workflow also has a schedule, which is what this job must NOT b
 # request from a branch of this repository; only a pull request from a FORK is kept off the
 # self-hosted runner. Anything else in its `if:` would be an event filter.
 assert_eq "the browser-gate job's only condition is the fork guard, so it runs on every trigger including this repository's PRs" \
-  "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository" \
+  "    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository" \
   "$(printf '%s\n' "$JOB" | grep -E "^    if:" || true)"
 
 # NOT SKIPPABLE.
