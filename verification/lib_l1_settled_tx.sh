@@ -95,7 +95,14 @@ export NOIR_FRAMES_FIXTURES
 L7_FIXTURES=(testnet_l1_to_l2_claim_tx.json testnet_l1_to_l2_claim_tx_2.json)
 export L7_FIXTURES
 
-L1_ALL_FIXTURES=("${L1_FIXTURES[@]}" "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}")
+# A HYDRATION REGRESSION FIXTURE: a mainnet transaction (0x1f8947f8…, block 89250) whose single
+# public call reaches a chain of 20 undeclared callees, each address read from storage the previous
+# round seeded, so the loop needs 22 rounds. Published refused as HydrationDidNotConverge while the
+# bound was 12. A recorded JSON-RPC session like L2's, so it goes through the same capturedBy loop.
+HYDRATION_FIXTURES=(mainnet_discovery_chain_tx.json)
+export HYDRATION_FIXTURES
+
+L1_ALL_FIXTURES=("${L1_FIXTURES[@]}" "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}" "${HYDRATION_FIXTURES[@]}")
 export L1_ALL_FIXTURES
 
 l1_prepare() {
@@ -123,8 +130,8 @@ l1_prepare() {
   # L2's are asserted present and tracked too — a declared fixture that is not committed is the
   # failure this pair exists for, and it does not become less of one for belonging to a later
   # milestone.
-  for f in "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}"; do
-    assert_file "…the declared L2/L7 fixture $f" "$L1_FIXTURE_DIR/$f"
+  for f in "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}" "${HYDRATION_FIXTURES[@]}"; do
+    assert_file "…the declared L2, L7 or hydration fixture $f" "$L1_FIXTURE_DIR/$f"
     assert_true "…and $f is TRACKED, so the suite runs from a clean checkout" \
       git -C "$REPO_ROOT" ls-files --error-unmatch "replay/fixtures/$f"
   done
@@ -159,7 +166,7 @@ l1_prepare() {
   done
 
   # The set, not just the members: an undeclared fixture is as much a finding as a missing one.
-  assert_eq "the fixtures on disk are exactly the ones declared here, L1's, L2's, L7's, L5's and the frame gate's" \
+  assert_eq "the fixtures on disk are exactly the ones declared here, L1's, L2's, L7's, the hydration one, L5's and the frame gate's" \
     "$(printf '%s\n' "${L1_ALL_FIXTURES[@]}" "${L5_FIXTURES[@]}" "${NOIR_FRAMES_FIXTURES[@]}" | sort | tr '\n' ' ')" \
     "$(cd "$L1_FIXTURE_DIR" && ls -1 ./*.json 2>/dev/null | sed 's|^\./||' | sort | tr '\n' ' ')"
 }
