@@ -372,13 +372,14 @@ assert_eq "…every one of them asks for the nix dev shell" "$JOB_COUNT" \
 # THE RESIDUE, NOT THE COUNT: the failing rows are printed, so a failure names the job.
 assert_eq "…and every one of them is handed the CI token, which env-flavor: nix requires" "" \
   "$(printf '%s\n' "$STEP_TOKENS" | awk '$4 != "yes" { print $1 " (line " $2 ")" }' | tr '\n' ' ' | sed 's/ *$//')"
-# THE BROKER, asserted the same way and for the same reason. The App installation token behind
-# `gh-token` expires an hour after it is minted. Without `app-id` and `app-private-key`,
-# setup-dev-env skips its credential broker, and a Nix fetch more than an hour into the job gets
-# `401 Bad credentials`. That happened to this gate's own job in run 45111948416 (job
-# 137486073639), 69 minutes after the mint, when all 13 steps lacked both inputs.
-assert_eq "…and every one of them starts the credential broker (app-id and app-private-key)" "" \
-  "$(printf '%s\n' "$STEP_TOKENS" | awk '$5 != "yes" { print $1 " (line " $2 ")" }' | tr '\n' ' ' | sed 's/ *$//')"
+# AND NONE OF THEM IS HANDED THE CI APP'S CREDENTIALS (SEC-996). The fifth field used to be
+# REQUIRED: the App installation token behind `gh-token` expired an hour after it was minted, and
+# `app-id` plus `app-private-key` started setup-dev-env's credential broker to re-mint it (run
+# 45111948416 failed a Nix fetch 69 minutes after the mint without them). Every job now runs on its
+# own GITHUB_TOKEN, which lives as long as the job, so the broker is not needed and the App key is
+# not handed to any job. The residue names any job that is handed it again.
+assert_eq "…and none of them is handed the CI App's id or key (app-id / app-private-key)" "" \
+  "$(printf '%s\n' "$STEP_TOKENS" | awk '$5 == "yes" { print $1 " (line " $2 ")" }' | tr '\n' ' ' | sed 's/ *$//')"
 assert_true "the browser-gate job's own dev-shell step is among them" \
   str_has_sub "$STEP_TOKENS" "$M28_GATE_JOB "
 assert_eq "…and it is one of the rows that carries a token" "1" \
@@ -396,8 +397,8 @@ fixed = ("      - name: Setup Dev Environment\n"
          "        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev\n"
          "        with:\n"
          "          env-flavor: nix\n"
-         "          gh-token: ${{ steps.app-token.outputs.token }}\n")
-broken = fixed.replace("          gh-token: ${{ steps.app-token.outputs.token }}\n", "")
+         "          gh-token: ${{ github.token }}\n")
+broken = fixed.replace("          gh-token: ${{ github.token }}\n", "")
 # THIS IS A POSITIONAL MUTATION, NOT A NAMED ONE: it strips the token from whichever three
 # occurrences come LAST in file order, so the expected set below moves whenever a job lands near
 # the end of the workflow. In file order the last three are now form-a-external-transactions
