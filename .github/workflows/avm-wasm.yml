@@ -179,12 +179,12 @@ jobs:
       # inside the runner's workspace rather than teaching the checks a second
       # layout.
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -203,7 +203,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -211,7 +211,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -238,6 +238,23 @@ jobs:
             test -f "$p" || { echo "::error::missing prepared patch: $p" >&2; exit 1; }
           done
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -248,9 +265,7 @@ jobs:
           # entry cannot stand in for a changed translation unit. Both dev shells read CCACHE_DIR
           # from outside and put ccache on CMAKE_<LANG>_COMPILER_LAUNCHER.
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build AVM_WASM and run upstream's vm2 suite
         working-directory: aztec-avm-runtime
@@ -286,7 +301,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-vm2-suite-transcripts
           path: artifacts
@@ -366,12 +381,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -385,7 +400,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -393,7 +408,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -454,7 +469,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-native-vs-wasm-differential
           path: artifacts-m8
@@ -506,12 +521,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -523,7 +538,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -531,7 +546,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -588,7 +603,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-reactor
           path: artifacts-m12
@@ -636,12 +651,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -653,7 +668,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -661,7 +676,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -741,7 +756,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-contract-db
           path: artifacts-m13
@@ -794,12 +809,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -827,7 +842,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -835,7 +850,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -871,6 +886,23 @@ jobs:
           test -d codetracer-specs/upstream-bugs \
             || { echo "::error::missing M14 input: codetracer-specs/upstream-bugs (the gap audit enumerates it)" >&2; exit 1; }
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -878,9 +910,7 @@ jobs:
           # costs time and nothing else: verify_compiler_cache_effective measures cold and warm in
           # a PRIVATE cache directory of its own, so its result does not depend on this restoring.
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build both trees and run the M14 checks
         working-directory: aztec-avm-runtime
@@ -911,7 +941,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-world-state-block-coverage
           path: artifacts-m14
@@ -961,12 +991,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -990,7 +1020,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -998,7 +1028,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -1060,13 +1090,28 @@ jobs:
           # exact defect this step exists to catch, so it does not get to have one.
           [ "$n" -ge 16 ] || { echo "::error::the input list holds only $n entries, so the check above cannot have been measuring anything" >&2; exit 1; }
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build the trees and run the M15 checks
         working-directory: aztec-avm-runtime
@@ -1097,7 +1142,7 @@ jobs:
 
       - name: Upload the M15 artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: boundary-shape
           path: artifacts-m15
@@ -1147,12 +1192,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -1180,7 +1225,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the milestone record the triggers are read from)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -1188,7 +1233,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -1237,7 +1282,7 @@ jobs:
 
       - name: Upload the M16 log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fallback-triggers
           path: aztec-avm-runtime/verify-m16.log
@@ -1295,14 +1340,14 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       # BY COMMIT, NOT BY BRANCH: the published module's toolchain is the fork's flake, pinned in
       # pins.json anchors.cpp_v6_publish.fork; m12_tree refuses any other commit and any local edit.
       - name: Clone the aztec-packages fork at its pinned commit
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: 68e3265edec08567f358c0cf1469af44dc782d05
@@ -1316,7 +1361,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series) at its pinned commit
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: a7607eb1ddb88c73282fb05b1c7ed79f0a1102f9
@@ -1324,7 +1369,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -1422,7 +1467,7 @@ jobs:
 
       - name: Upload the node-host transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: node-host
           path: artifacts-m17
@@ -1764,7 +1809,7 @@ jobs:
       # succeeded: with `always()`, a failed build on a persistent runner could publish a module an
       # earlier run left in the work directory.
       - name: Publish avm.wasm
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm
           path: avm-wasm-dist
@@ -1821,12 +1866,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -1838,7 +1883,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -1846,7 +1891,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -1957,7 +2002,7 @@ jobs:
 
       - name: Upload the orchestration artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: orchestration
           path: artifacts-m18
@@ -2014,12 +2059,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -2031,7 +2076,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -2039,7 +2084,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -2098,6 +2143,23 @@ jobs:
         # is the worst kind of decay available, and this is the thing that makes the decay visible.
         run: dev-exec just version-gap
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -2108,9 +2170,7 @@ jobs:
           # entry cannot stand in for a changed translation unit. Both dev shells read CCACHE_DIR
           # from outside and put ccache on CMAKE_<LANG>_COMPILER_LAUNCHER.
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build avm.wasm and run the three-way differential
         working-directory: aztec-avm-runtime
@@ -2180,7 +2240,7 @@ jobs:
 
       - name: Upload the differential artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: differential-oracle
           path: artifacts-m19
@@ -2236,12 +2296,12 @@ jobs:
             fi
           done
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -2253,7 +2313,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -2261,7 +2321,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -2378,7 +2438,7 @@ jobs:
 
       - name: Upload the Form A artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: form-a-external-transactions
           path: artifacts-m20
@@ -2427,13 +2487,13 @@ jobs:
       # The sibling layout `verification/lib.sh` resolves against. Only this repository is needed
       # here, but the path is kept identical to every other job so the checks see one layout.
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Setup Dev Environment
         # Pinned by commit: metacraft-github-actions dev at 24155c68.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -2518,7 +2578,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: noir-call-frames-transcripts
           path: artifacts
@@ -2569,12 +2629,12 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -2586,7 +2646,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -2602,7 +2662,7 @@ jobs:
       # failed" (run 42994775110). The pins sit on `agents` (`branch_at_pin`), not on `dev`, and the
       # clone is full-depth, so the control commits (ancestors of the pin) resolve too.
       - name: Clone codetracer-trace-format-nim (the trace reader's source)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-trace-format-nim
           ref: agents
@@ -2614,7 +2674,7 @@ jobs:
       # `git archive`s `$WORKSPACE_ROOT/codetracer-trace-format` at `pins.json`'s `trace_format`
       # anchor. Same branch (`agents`, `branch_at_pin`), same full-depth clone.
       - name: Clone codetracer-trace-format (the trace writer's source)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-trace-format
           ref: agents
@@ -2622,7 +2682,7 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -2750,7 +2810,7 @@ jobs:
 
       - name: Upload the gate's artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: browser-gate
           path: artifacts-m28

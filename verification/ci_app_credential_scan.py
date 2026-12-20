@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ci_app_credential_scan: no workflow or local action in this repository hands a job a GitHub
-App's credentials.
+App's credentials, lets a fork's code onto a self-hosted runner, runs an action by a movable ref,
+or restores a cache by prefix.
 
 Usage: ci_app_credential_scan.py <repository root>
 
@@ -32,6 +33,17 @@ WHAT IT FLAGS, anywhere in a document:
   * any mapping key `secrets` (a job's `secrets: inherit` or `secrets:` map to a local or remote
     reusable workflow, or a `workflow_call` declaring them): it hands secrets on;
   * an expression reading a variable whose name holds PRIVATE_KEY, APP_ID or CI_TOKEN_PROVIDER.
+
+AND RULES ABOUT WHAT A JOB RUNS AND READS.
+  * EVERY `uses:` THAT IS NOT LOCAL (`./...`) NAMES A FULL COMMIT: `owner/repo[/path]@<40 hex>`, or
+    for a container `docker://image@sha256:<64 hex>`. A tag or a branch is a pointer its owner can
+    move, so the code a job runs would change without a change here. And the line carries a
+    `# <ref>` comment naming what that commit was (`# v4`, `# dev, 2026-12-18`), checked on the raw
+    line because a YAML parser drops comments: a bare hash says nothing a reviewer can check a bump
+    against.
+  * NO CACHE IS RESTORED BY PREFIX: an `actions/cache` or `actions/cache/restore` step with
+    `restore-keys` would hand the job a cache written for other inputs, which makes the cache an
+    untrusted input to the build or test it feeds. Keys must be exact.
 
 AND RULES ABOUT WHERE UNTRUSTED CODE RUNS. A job is SELF-HOSTED unless its `runs-on` is exactly one
 label from GITHUB_HOSTED_LABELS below, an explicit allow-list of GitHub-hosted runner labels: a
@@ -241,6 +253,62 @@ def fork_guard_findings(doc, where):
     return out
 
 
+FULL_SHA_REF = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(/[^@\s]+)?@[0-9a-f]{40}$")
+DOCKER_DIGEST = re.compile(r"^docker://[^@\s]+@sha256:[0-9a-f]{64}$")
+CACHE_ACTION = re.compile(r"^actions/cache(/restore)?@", re.I)
+USES_LINE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)['\"]?\s*(#.*)?$")
+
+
+def uses_ref_problem(ref):
+    """Why a `uses:` value is not pinned, or None."""
+    ref = ref.strip()
+    if ref.startswith("./"):
+        return None
+    if ref.startswith("docker://"):
+        return None if DOCKER_DIGEST.match(ref) else "a container not pinned by sha256 digest"
+    if "@" not in ref:
+        return "no ref at all"
+    return None if FULL_SHA_REF.match(ref) else "pinned by a tag, a branch or a short hash, not a full commit"
+
+
+def raw_pin_comment_findings(text, where):
+    """`uses:` lines that pin a remote ref with no `# <ref>` comment (the parser cannot see these)."""
+    out = []
+    for n, line in enumerate(text.split("\n"), 1):
+        m = USES_LINE.match(line)
+        if not m or m.group(1).startswith("./"):
+            continue
+        if m.group(2) is None or not m.group(2).lstrip("#").strip():
+            out.append((f"{where}:{n}", f"'uses: {m.group(1)}' carries no '# <ref>' comment naming what it pins"))
+    return out
+
+
+def pin_and_cache_findings(doc, where):
+    """Unpinned `uses:` values and prefix cache restores, anywhere in a parsed document."""
+    out = []
+
+    def walk(node, path):
+        if isinstance(node, dict):
+            uses = node.get("uses")
+            if isinstance(uses, str):
+                why = uses_ref_problem(uses)
+                if why:
+                    out.append((f"{path}.uses", f"'{uses}' is {why}"))
+                if CACHE_ACTION.match(uses.strip()):
+                    w = node.get("with")
+                    if isinstance(w, dict) and "restore-keys" in w:
+                        out.append((f"{path}.with.restore-keys",
+                                    "a cache restored by prefix (restore-keys): keys must be exact"))
+            for k, v in node.items():
+                walk(v, f"{path}.{k}")
+        elif isinstance(node, list):
+            for i, v in enumerate(node):
+                walk(v, f"{path}[{i}]")
+
+    walk(doc, where)
+    return out
+
+
 def norm_key(key):
     return str(key).strip().lower().replace("_", "-")
 
@@ -327,14 +395,18 @@ def scan(root):
         files.append(rel)
         try:
             with open(os.path.join(root, rel), encoding="utf-8") as fh:
-                docs = list(yaml.safe_load_all(fh))
+                text = fh.read()
+            docs = list(yaml.safe_load_all(text))
         except (yaml.YAMLError, OSError) as err:
             errors.append(f"{rel}: does not parse: {str(err).splitlines()[0]}")
             continue
+        for path, reason in raw_pin_comment_findings(text, rel):
+            findings.append(f"{path}: {reason}")
         for i, doc in enumerate(docs):
             steps += count_steps(doc)
             where = rel if len(docs) == 1 else f"{rel}#{i}"
-            for path, reason in findings_in(doc, where) + fork_guard_findings(doc, where):
+            for path, reason in (findings_in(doc, where) + fork_guard_findings(doc, where)
+                                 + pin_and_cache_findings(doc, where)):
                 findings.append(f"{path}: {reason}")
             # FOLLOW EVERY LOCAL ACTION AND REUSABLE WORKFLOW, wherever it lives.
             for ref in local_uses(doc):

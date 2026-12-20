@@ -21,6 +21,7 @@ it targets.
 No mock: the inputs are copies of the real workflow files and the scanner is the real one.
 """
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -28,8 +29,8 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCANNER = os.path.join(HERE, "ci_app_credential_scan.py")
-SETUP = "uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev"
-CHECKOUT = "uses: actions/checkout@v4"
+SETUP = "uses: metacraft-labs/metacraft-github-actions/setup-dev-env@"
+CHECKOUT = "uses: actions/checkout@"
 
 failures = 0
 passes = 0
@@ -95,7 +96,9 @@ def first_job(path):
                 and l.strip() and not l.lstrip().startswith("#"))
 
 
-def arm_red(repo, name, inject):
+def arm_red(repo, name, inject, expect=None):
+    """Inject one form into a copy and require the scanner to go RED; with `expect` (a regex),
+    require a finding that says so, so the arm cannot pass on some other rule's finding."""
     d = scratch(repo)
     try:
         changed = inject(d)
@@ -103,7 +106,8 @@ def arm_red(repo, name, inject):
             report(False, name, "the injection changed nothing: its target text is gone")
             return
         rc, out = scan(d)
-        report(rc == 1 and "FOUND" in out, f"{name} -> RED", f"scanner exit {rc}:\n{out}")
+        hit = "FOUND" in out and (expect is None or re.search(expect, out) is not None)
+        report(rc == 1 and hit, f"{name} -> RED", f"scanner exit {rc}:\n{out}")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
@@ -123,14 +127,14 @@ def main(repo):
             lambda d: insert_under(avm(d), SETUP, [f'"app-private-key": {secret}']))
     arm_red(repo, "3. an inline with: {...} mapping on a new step",
             lambda d: append_step(avm(d), first_job(avm(d)),
-                                  ["- uses: some-org/some-action@v1",
+                                  ["- uses: some-org/some-action@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1",
                                    f'  with: {{ app-id: "1", private-key: "{secret}" }}']))
     arm_red(repo, "4. a value reached through a YAML anchor and alias",
             lambda d: append_step(avm(d), first_job(avm(d)),
-                                  ["- uses: some-org/first@v1",
+                                  ["- uses: some-org/first@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1",
                                    "  with: &creds",
                                    f"    client-id: {secret}",
-                                   "- uses: some-org/second@v1",
+                                   "- uses: some-org/second@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1",
                                    "  with: *creds"]))
     arm_red(repo, "5. the key in carry.yml",
             lambda d: insert_under(carry(d), SETUP, [f"app-private-key: {secret}"]))
@@ -139,7 +143,7 @@ def main(repo):
     arm_red(repo, "7. a new workflow file minting the App token",
             lambda d: bool(open(os.path.join(d, ".github/workflows/zz-new.yml"), "w").write(
                 "on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
-                "      - uses: actions/create-github-app-token@v1\n"
+                "      - uses: actions/create-github-app-token@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n"
                 f"        with: {{ owner: x }}\n")))
     arm_red(repo, "8. a private-key secret read into env: of a run step",
             lambda d: append_step(carry(d), first_job(carry(d)),
@@ -150,7 +154,7 @@ def main(repo):
             lambda d: (os.makedirs(os.path.join(d, ".github/actions/mint"), exist_ok=True),
                        bool(open(os.path.join(d, ".github/actions/mint/action.yml"), "w").write(
                            "name: mint\nruns:\n  using: composite\n  steps:\n"
-                           "    - uses: some-org/x@v1\n"
+                           "    - uses: some-org/x@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n"
                            f"      with:\n        private-key: {secret}\n")))[1])
 
     # THE FORK GUARD. Every self-hosted job reachable from `pull_request` carries it; each arm
@@ -216,10 +220,10 @@ def main(repo):
                    "    uses: ./.github/workflows/zz-reuse.yml\n    secrets: inherit\n"))
     arm_red(repo, "18. 'secrets: inherit' to a REMOTE reusable workflow",
             lambda d: wf(d, "zz-remote.yml", "on: push\njobs:\n  call:\n"
-                         "    uses: other-org/repo/.github/workflows/w.yml@v1\n    secrets: inherit\n"))
+                         "    uses: other-org/repo/.github/workflows/w.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n    secrets: inherit\n"))
     arm_red(repo, "19. a job-level 'secrets:' map",
             lambda d: wf(d, "zz-map.yml", "on: push\njobs:\n  call:\n"
-                         "    uses: other-org/repo/.github/workflows/w.yml@v1\n"
+                         "    uses: other-org/repo/.github/workflows/w.yml@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n"
                          "    secrets:\n      token: ${{ github.token }}\n"))
     arm_red(repo, "20. secrets[format(...)]",
             lambda d: wf(d, "zz-fmt.yml", hosted + "      - run: echo x\n        env:\n"
@@ -233,7 +237,7 @@ def main(repo):
             lambda d: wf(d, "zz-if.yml", "on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n"
                          "    if: secrets.FLAG != ''\n    steps:\n      - run: echo x\n"))
     arm_red(repo, "24. a third-party token action with no secret passed",
-            lambda d: wf(d, "zz-3p.yml", hosted + "      - uses: tibdex/github-app-token@v2\n"))
+            lambda d: wf(d, "zz-3p.yml", hosted + "      - uses: tibdex/github-app-token@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v2\n"))
     d = scratch(repo)
     try:
         wf(d, "zz-ok.yml", hosted + "      - run: echo x\n        env:\n"
@@ -280,12 +284,12 @@ def main(repo):
     arm_red(repo, "34. an action under .github/workflows-extra/ (a prefix sibling) is scanned",
             lambda d: (os.makedirs(os.path.join(d, ".github/workflows-extra/mint"), exist_ok=True),
                        bool(open(os.path.join(d, ".github/workflows-extra/mint/action.yml"), "w").write(
-                           "name: m\nruns:\n  using: composite\n  steps:\n    - uses: x/y@v1\n"
+                           "name: m\nruns:\n  using: composite\n  steps:\n    - uses: x/y@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n"
                            "      with:\n        private-key: k\n")))[1])
     arm_red(repo, "35. a local action OUTSIDE .github, reached by uses: ./tools/mint",
             lambda d: (os.makedirs(os.path.join(d, "tools/mint"), exist_ok=True),
                        bool(open(os.path.join(d, "tools/mint/action.yml"), "w").write(
-                           "name: m\nruns:\n  using: composite\n  steps:\n    - uses: x/y@v1\n"
+                           "name: m\nruns:\n  using: composite\n  steps:\n    - uses: x/y@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa # v1\n"
                            "      with:\n        app-id: '1'\n")),
                        wf(d, "zz-local.yml", hosted + "      - uses: ./tools/mint\n"))[2])
     arm_red(repo, "36. a local uses: that names nothing cannot be checked",
@@ -302,6 +306,41 @@ def main(repo):
         report(rc == 0 and "tools/clean/action.yml" not in out,
                "control: a clean local action outside .github is followed and stays GREEN",
                f"scanner exit {rc}:\n{out}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+    # EVERY REMOTE `uses:` IS A FULL COMMIT WITH A `# <ref>` COMMENT, AND NO CACHE IS
+    # RESTORED BY PREFIX. Each arm requires the finding of its own rule.
+    sha = "b" * 40
+    unpinned = "not a full commit"
+    for i, (label, ref) in enumerate([
+            ("a tag", "actions/checkout@v4 # v4"),
+            ("a branch", f"metacraft-labs/metacraft-github-actions/setup-dev-env@dev # dev"),
+            ("a short hash", "actions/cache@0057852 # v4"),
+            ("a reusable workflow at a tag", "other-org/repo/.github/workflows/w.yml@v1 # v1")], 38):
+        arm_red(repo, f"{i}. a step pinned by {label}",
+                lambda d, ref=ref: wf(d, f"zz-pin-{i}.yml", hosted + f"      - uses: {ref}\n"), unpinned)
+    arm_red(repo, "42. a full commit with no '# <ref>' comment",
+            lambda d: wf(d, "zz-nocomment.yml", hosted + f"      - uses: actions/checkout@{sha}\n"),
+            r"carries no '# <ref>' comment")
+    arm_red(repo, "43. a container by tag, not digest",
+            lambda d: wf(d, "zz-docker.yml", hosted + "      - uses: docker://alpine:3 # 3\n"),
+            "not pinned by sha256 digest")
+    arm_red(repo, "44. restore-keys on actions/cache",
+            lambda d: wf(d, "zz-cache.yml", hosted + f"      - uses: actions/cache@{sha} # v4\n"
+                         "        with:\n          path: x\n          key: k-${{ github.sha }}\n"
+                         "          restore-keys: |\n            k-\n"), "restore-keys")
+    arm_red(repo, "45. restore-keys on actions/cache/restore, in an inline mapping",
+            lambda d: wf(d, "zz-cache2.yml", hosted + f"      - uses: actions/cache/restore@{sha} # v4\n"
+                         "        with: { path: x, key: k, restore-keys: k- }\n"), "restore-keys")
+    d = scratch(repo)
+    try:
+        wf(d, "zz-pinned.yml", hosted + f"      - uses: actions/checkout@{sha} # v4\n"
+           f"      - uses: docker://alpine@sha256:{'c' * 64} # 3.20\n"
+           f"      - uses: actions/cache@{sha} # v4\n        with: {{ path: x, key: exact-key }}\n")
+        rc, out = scan(d)
+        report(rc == 0, "control: full commits with comments, a digest-pinned container and an exact "
+               "cache key stay GREEN", f"scanner exit {rc}:\n{out}")
     finally:
         shutil.rmtree(d, ignore_errors=True)
 
