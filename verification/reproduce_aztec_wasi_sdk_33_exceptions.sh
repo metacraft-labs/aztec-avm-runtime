@@ -59,7 +59,7 @@ assert_file "the format-patch file is there" "$M4_PATCH_FILE"
 assert_file "and both probes" "$M4_PATCH_DIR/probe/exc.cpp"
 assert_file "including the passing neighbour" "$M4_PATCH_DIR/probe/noexc.cpp"
 
-SERIES="$WORKSPACE_ROOT/codetracer-specs/upstream-bugs/SERIES.md"
+SERIES="$PATCH_SERIES_ROOT/upstream-bugs/SERIES.md"
 assert_file "the series index exists" "$SERIES"
 assert_contains "and indexes this patch under the directory that exists" \
   "aztec-wasi-sdk-33" "$(cat "$SERIES")"

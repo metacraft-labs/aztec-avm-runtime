@@ -40,7 +40,7 @@ TEST_NAME="reproduce_aztec_bytecode_size_shift_32bit"
 note "work directory: $M5_WORK"
 m5_prepare_trees
 
-UPSTREAM_BUGS="$WORKSPACE_ROOT/codetracer-specs/upstream-bugs"
+UPSTREAM_BUGS="$PATCH_SERIES_ROOT/upstream-bugs"
 
 # --------------------------------------------------------------------------
 # 1. Shape.

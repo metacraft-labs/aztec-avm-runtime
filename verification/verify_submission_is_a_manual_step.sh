@@ -29,7 +29,7 @@ TEST_NAME="verify_submission_is_a_manual_step"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SERIES="$REPO_ROOT/carry/series.json"
-SPECS="$WORKSPACE_ROOT/codetracer-specs"
+SPECS="$PATCH_SERIES_ROOT"
 assert_file "the carry set manifest exists" "$SERIES"
 command -v gh >/dev/null 2>&1 || die "gh is not on PATH; the submission scripts need it"
 gh auth status >/dev/null 2>&1 || die "gh is not authenticated; the tracker search cannot run"

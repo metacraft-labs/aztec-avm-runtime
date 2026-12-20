@@ -388,18 +388,10 @@ export RQ_BRIDGE="$VERIFY_DIR/runquota_bridge.sh"
 # not here, the layout is wrong and the checks must say so.
 WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
 FORK_ROOT="$WORKSPACE_ROOT/aztec-packages"
-# The patch-series repository, which holds upstream-bugs/ (pins.json's patch_source). It is a
-# workspace-root sibling too, but it was renamed from codetracer-specs to codetracer-pm, and a
-# check that looks under only one name reads an absent checkout as an empty one. So: the
-# PATCH_SERIES_ROOT override, else whichever name holds upstream-bugs/ (the new name first), else
-# the new name, so a missing checkout is reported under the path it should be at.
-if [ -z "${PATCH_SERIES_ROOT:-}" ]; then
-  for _ps in codetracer-pm codetracer-specs; do
-    if [ -d "$WORKSPACE_ROOT/$_ps/upstream-bugs" ]; then PATCH_SERIES_ROOT="$WORKSPACE_ROOT/$_ps"; break; fi
-  done
-  unset _ps
-  : "${PATCH_SERIES_ROOT:=$WORKSPACE_ROOT/codetracer-pm}"
-fi
+# The patch-series repository, which holds upstream-bugs/ (pins.json's patch_source); see
+# lib_patch_series.sh for why it is resolved rather than named.
+. "$VERIFY_DIR/lib_patch_series.sh"
+PATCH_SERIES_ROOT="$(patch_series_root "$WORKSPACE_ROOT")"
 
 # ---- the declared pins -----------------------------------------------------
 #

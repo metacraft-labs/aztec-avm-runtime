@@ -61,7 +61,8 @@ WORKSPACE_ROOT="$(cd "$REPO_ROOT/.." && pwd)"
 
 AZTEC_REPO="${M31_AZTEC_REPO:-$WORKSPACE_ROOT/aztec-packages}"
 NOIR_REPO="${M31_NOIR_REPO:-$WORKSPACE_ROOT/noir}"
-SPECS_REPO="${M31_SPECS_REPO:-$WORKSPACE_ROOT/codetracer-specs}"
+. "$(dirname "${BASH_SOURCE[0]}")/lib_patch_series.sh"
+SPECS_REPO="${M31_SPECS_REPO:-$(patch_series_root "$WORKSPACE_ROOT")}"
 
 # The two revisions. `AZTEC_REV` is the campaign anchor every prepared patch is based on;
 # `avm-transpiler/` is byte-identical between it and `aztec-packages` HEAD, measured with

@@ -31,7 +31,7 @@
 #      make this check fail.
 #
 # Light: no build, no checkout, no network. It needs the fork (FORK_ROOT) and the patch-series
-# repository (SPECS_ROOT, default codetracer-specs beside this repository) to hold the pinned
+# repository (SPECS_ROOT, default PATCH_SERIES_ROOT: see lib_patch_series.sh) to hold the pinned
 # commits; it refuses by name when they do not.
 #
 # Run: just verify-v6-publish-anchor   (the recipe also runs --mutate)
@@ -124,10 +124,10 @@ assert_eq "no PROVENANCE.md row cites the publish anchor" 0 "$(grep -c 'cpp_v6_p
 
 echo "== 2. every pinned patch has its pinned digest"
 SPECS=""
-for d in "${SPECS_ROOT:-$WORKSPACE_ROOT/codetracer-specs}"; do
+for d in "${SPECS_ROOT:-$PATCH_SERIES_ROOT}"; do
   git -C "$d" cat-file -e "$SOURCE^{commit}" 2>/dev/null && { SPECS="$d"; break; }
 done
-[ -n "$SPECS" ] || die "the patch-series checkout (SPECS_ROOT, default codetracer-specs beside this repository) does not hold the pinned patch-source commit $SOURCE (fetch it)"
+[ -n "$SPECS" ] || die "the patch-series checkout (SPECS_ROOT, default PATCH_SERIES_ROOT: see lib_patch_series.sh) does not hold the pinned patch-source commit $SOURCE (fetch it)"
 git -C "$FORK_ROOT" cat-file -e "$BASE^{commit}" 2>/dev/null || die "the fork at $FORK_ROOT does not hold the publish base $BASE"
 git -C "$FORK_ROOT" cat-file -e "$FORK_PIN^{commit}" 2>/dev/null || die "the fork at $FORK_ROOT does not hold the pinned fork commit $FORK_PIN (fetch it)"
 note "patch source $SPECS at $SOURCE; fork $FORK_ROOT (pinned $FORK_PIN, base $BASE)"
