@@ -25,6 +25,7 @@
 
 import { readFileSync, readdirSync, existsSync, realpathSync, accessSync, constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import { gunzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -475,27 +476,67 @@ export const RECOMPUTER_INSTALL = process.env.AZTEC_RECOMPUTER_INSTALL || join(H
 const NIX_STORE_PREFIX = '/nix/store/';
 
 /**
- * Why `installRoot` is not a read-only Nix-built install, or `null` when it is: it must resolve
- * (symlinks followed) into the Nix store, and neither it nor its node_modules may be writable.
+ * Why `installRoot` is not a read-only Nix-built install, or `null` when it is.
+ *
+ * REALPATH FIRST, AND EVERYTHING IS TESTED ON THE RESOLVED PATH. The root is resolved with every
+ * symlink followed, and the resolved path must be inside the Nix store and not writable, as must
+ * its node_modules. So a writable directory that merely links into the store resolves to itself
+ * and is refused, and a store-looking path that is a symlink out of the store resolves to where it
+ * points and is refused. `packages` (paths relative to node_modules) are resolved and held to the
+ * same rule, so a symlink INSIDE the install that leaves the store is refused too.
+ * `storePrefix` exists so a check can build a stand-in store; nothing else passes it.
  */
-export function readOnlyStoreInstallProblem(installRoot) {
+export function readOnlyStoreInstallProblem(installRoot, { storePrefix = NIX_STORE_PREFIX, packages = [] } = {}) {
   let real;
   try {
     real = realpathSync(installRoot);
   } catch (err) {
     return `${installRoot} does not resolve (${err?.message ?? err})`;
   }
-  if (!real.startsWith(NIX_STORE_PREFIX)) {
+  if (!real.startsWith(storePrefix)) {
     return `${installRoot} resolves to ${real}, which is not in the Nix store: the recomputing stdlib `
       + 'is loaded only from a read-only Nix-built install (the runtime flake\'s replay-node-modules)';
   }
-  for (const p of [real, join(real, 'node_modules')]) {
+  // The install's own store path: `<store>/<hash>-<name>`, the first component under the store.
+  const top = storePrefix + real.slice(storePrefix.length).split('/')[0];
+  for (const rel of ['', 'node_modules', ...packages.map((p) => join('node_modules', p))]) {
+    const p = rel === '' ? real : join(real, rel);
+    let rp;
     try {
-      accessSync(p, fsConstants.W_OK);
-      return `${p} is writable: a Nix store path that can be written to is not a read-only install`;
+      rp = realpathSync(p);
+    } catch (err) {
+      return `${p} does not resolve (${err?.message ?? err})`;
+    }
+    if (rp !== top && !rp.startsWith(`${top}/`)) {
+      return `${p} resolves to ${rp}, outside the install's store path ${top}`;
+    }
+    try {
+      accessSync(rp, fsConstants.W_OK);
+      return `${rp} is writable: a Nix store path that can be written to is not a read-only install`;
     } catch { /* not writable: what is required */ }
   }
   return null;
+}
+
+/** The install's top-level store path: `<store>/<hash>-<name>` of a resolved path in the store. */
+export const storePathOf = (real, storePrefix = NIX_STORE_PREFIX) => storePrefix + real.slice(storePrefix.length).split('/')[0];
+
+/**
+ * The NAR hash Nix records for a store path, read from the local store database (`nix path-info
+ * --json`, no network), or `unavailable: <why>` when it cannot be read. Recorded with every
+ * recomputation, beside the store path, so a reader can check the install the stdlib came from.
+ */
+export function narHashOf(storePath) {
+  const r = spawnSync('nix', ['--extra-experimental-features', 'nix-command', 'path-info', '--json', storePath],
+    { encoding: 'utf8', timeout: 30000 });
+  if (r.status !== 0) return `unavailable: nix path-info exited ${r.status ?? r.signal} ${String(r.stderr ?? r.error ?? '').trim().slice(0, 120)}`;
+  try {
+    const j = JSON.parse(r.stdout);
+    const info = Array.isArray(j) ? j.find((x) => x?.path === storePath) ?? j[0] : j[storePath] ?? Object.values(j)[0];
+    return typeof info?.narHash === 'string' ? info.narHash : 'unavailable: nix path-info named no narHash';
+  } catch (err) {
+    return `unavailable: nix path-info answered unparsable JSON (${err?.message ?? err})`;
+  }
 }
 
 /**
@@ -504,9 +545,13 @@ export function readOnlyStoreInstallProblem(installRoot) {
  * says before anything is imported.
  */
 export function classRecomputers({ installRoot = RECOMPUTER_INSTALL } = {}) {
-  const readOnly = readOnlyStoreInstallProblem(installRoot);
+  // The packages the recomputation imports are held to the store rule too, by their resolved path.
+  const readOnly = readOnlyStoreInstallProblem(installRoot,
+    { packages: ['@aztec/stdlib', '@aztec/foundation', '@aztec/bb.js'] });
   if (readOnly !== null) return { recomputers: new Map(), absent: { install: readOnly } };
   installRoot = realpathSync(installRoot);
+  const storePath = storePathOf(installRoot);
+  const install = { storePath, narHash: narHashOf(storePath) };
   const nm = join(installRoot, 'node_modules');
   const lockOpts = { lockfilePath: join(installRoot, 'package-lock.json'), manifestPath: join(installRoot, 'package.json') };
   const recomputers = new Map();
@@ -536,6 +581,8 @@ export function classRecomputers({ installRoot = RECOMPUTER_INSTALL } = {}) {
   recomputers.set(stdlib.version, {
     release: stdlib.version,
     verifiedWith: [pinOfEvidence(stdlib), pinOfEvidence(foundation)],
+    // The read-only store path the stdlib is loaded from, and its NAR hash.
+    install,
     async recompute(raw) {
       const { abi, contract } = await load();
       // The two key shapes `artifact_resolution.ts` names: snake_case is the compiled contract

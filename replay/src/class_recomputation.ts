@@ -77,6 +77,8 @@ export interface ClassRecomputer {
   readonly release: string;
   /** The pins of the installed packages that do the recomputation (stdlib, foundation). */
   readonly verifiedWith: readonly ArtifactPin[];
+  /** The read-only store path the stdlib is loaded from, and its NAR hash (or `unavailable: …`). */
+  readonly install?: { readonly storePath: string; readonly narHash: string };
   /** The class an artifact (either key shape) describes. Throws when the stdlib cannot load it. */
   recompute(raw: unknown): Promise<RecomputedClass>;
   /** `computeContractClassId` over a preimage given as hex strings. */
@@ -111,6 +113,8 @@ export type ClassSource =
       readonly tarballIntegrity: string;
       /** The stdlib and foundation pins the recomputation ran on. */
       readonly recomputedWith: readonly ArtifactPin[];
+      /** The read-only store path those packages were loaded from, and its NAR hash. */
+      readonly install: { readonly storePath: string; readonly narHash: string } | null;
     };
 
 /** Why one artifact did not bind, as a closed set. */
@@ -211,6 +215,7 @@ export async function recomputeContractClass(
           tarballSha256: release.tarballSha256,
           tarballIntegrity: release.pin.integrity,
           recomputedWith: recomputer.verifiedWith,
+          install: recomputer.install ?? null,
         },
       };
     }

@@ -34,10 +34,18 @@
 //       in its report entry; a node-served one says `node`;
 //   R13 the container's ct.source-provenance record ends with the class source: recomputed (with
 //       the release and tarball sha256), node, or nothing for a class no source supplied.
+//   R14 the store rule resolves every path FIRST (a stand-in store under $TMPDIR): a writable
+//       directory linking into the store, a store-looking symlink out of it, a writable directory
+//       inside the store prefix (what a bind mount would look like) and a package symlinked out of
+//       the install are each refused; a read-only install inside the store is accepted;
+//   R15 each recomputation records the install's store path and its NAR hash (from the local store
+//       database), equal to an independent `nix hash path`, in the class source and at the end of
+//       the container record.
 //
 // MUTATIONS (--mutate), each a scratch copy of one module, each required to turn its arm RED:
 // `classIdBinds` always true (R5 and R6 bind); the read-only-store check returning no problem
-// (R10: the writable install loads); `nodeAnswerIsTheClass` always true (R11: another class is
+// (R10: the writable install loads); realpath skipped in the store check (R14: the symlink out of
+// the store passes); `nodeAnswerIsTheClass` always true (R11: another class is
 // used); the report defaulting to `node` (R12); the container's class-source token dropped (R13).
 //
 // MOCKS, JUSTIFIED. The node is a function answering `null` or the captured class: the real
@@ -49,7 +57,8 @@
 //
 // Run: just verify-class-recomputation   (in the dev shell; the recipe also runs --mutate)
 
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -146,7 +155,7 @@ if (!MUTATE) {
     A.deepEqual({ ...r.source, recomputedWith: r.source.recomputedWith.map(p => p.name) }, {
       kind: 'recomputed', classId: CLASS.id, artifactRelease: `@aztec/protocol-contracts@${RELEASE_VERSION}`,
       artifact: 'FeeJuice', tarballSha256: TARBALL_SHA256, tarballIntegrity: pinned.pin.integrity,
-      recomputedWith: ['@aztec/stdlib', '@aztec/foundation'] });
+      recomputedWith: ['@aztec/stdlib', '@aztec/foundation'], install: recomputers.get(RELEASE_VERSION).install });
   });
 
   await arm('R3 the node answers first; only its null recomputes', async () => {
@@ -197,7 +206,8 @@ const recording = await mod('replay/src/recording.ts');
 const outputs = await mod('replay/tools/capture_outputs.mjs');
 const RECOMPUTED_SOURCE = { kind: 'recomputed', classId: CLASS.id,
   artifactRelease: `@aztec/protocol-contracts@${RELEASE_VERSION}`, artifact: 'FeeJuice',
-  tarballSha256: TARBALL_SHA256, tarballIntegrity: 'sha512-x', recomputedWith: [] };
+  tarballSha256: TARBALL_SHA256, tarballIntegrity: 'sha512-x', recomputedWith: [],
+  install: { storePath: '/nix/store/0000000000000000000000000000000a-recomputer', narHash: 'sha256-AAAA=' } };
 // R10: is the dev install (replay/, a writable `npm ci` tree) refused?
 const writableRefused = (src) => src.classRecomputers({ installRoot: join(root, 'replay') }).recomputers.size === 0;
 // R11: is a node answer naming ANOTHER class refused?
@@ -233,7 +243,45 @@ const provenanceOf = (recMod, classSource) => {
     .find((e) => e.startsWith(`${address} `)) ?? '';
 };
 const recordsRecomputed = (recMod) => provenanceOf(recMod, RECOMPUTED_SOURCE).endsWith(
-  ` classSource=recomputed release=@aztec/protocol-contracts@${RELEASE_VERSION}/FeeJuice tarballSha256=${TARBALL_SHA256}`);
+  ` classSource=recomputed release=@aztec/protocol-contracts@${RELEASE_VERSION}/FeeJuice tarballSha256=${TARBALL_SHA256}`
+  + ' installRoot=/nix/store/0000000000000000000000000000000a-recomputer narHash=sha256-AAAA=');
+
+// R14: a stand-in store, so the realpath rule can be shown without root. Returns, per case,
+// whether the check REFUSED it.
+const realpathCases = (src) => {
+  const base = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-store-'));
+  const store = join(base, 'store') + '/';
+  const mk = (p) => { mkdirSync(p, { recursive: true }); return p; };
+  const ro = (p) => { for (const d of [p, join(p, 'node_modules'), join(p, 'node_modules', '@aztec')]) if (existsSync(d) && !lstatSync(d).isSymbolicLink()) chmodSync(d, 0o555); };
+  try {
+    mk(store);
+    // An outside, READ-ONLY tree that is not in the store.
+    const outside = mk(join(base, 'outside')); mk(join(outside, 'node_modules', '@aztec', 'stdlib')); ro(outside);
+    // A: a writable directory whose node_modules links into the real store install.
+    const linker = mk(join(base, 'linker'));
+    symlinkSync(join(realpathSync(process.env.AZTEC_RECOMPUTER_INSTALL), 'node_modules'), join(linker, 'node_modules'));
+    // B: a store-looking path that is a symlink OUT of the store, to the read-only tree.
+    symlinkSync(outside, join(store, 'aaaa-link-out'));
+    // C: a writable directory inside the store prefix (what a bind mount over the store would look like).
+    mk(join(store, 'bbbb-writable', 'node_modules'));
+    // D: a read-only install inside the store whose package is a symlink OUT of it.
+    const d = mk(join(store, 'cccc-pkg-out')); mk(join(d, 'node_modules', '@aztec'));
+    symlinkSync(join(outside, 'node_modules', '@aztec', 'stdlib'), join(d, 'node_modules', '@aztec', 'stdlib')); ro(d);
+    // E (control): a read-only install inside the store, its package inside it.
+    const e = mk(join(store, 'dddd-ok')); mk(join(e, 'node_modules', '@aztec', 'stdlib')); chmodSync(join(e, 'node_modules', '@aztec', 'stdlib'), 0o555); ro(e);
+    const refused = (root, opts = {}) => src.readOnlyStoreInstallProblem(root, { storePrefix: store, ...opts }) !== null;
+    return {
+      A: src.readOnlyStoreInstallProblem(linker) !== null,
+      B: refused(join(store, 'aaaa-link-out')),
+      C: refused(join(store, 'bbbb-writable')),
+      D: refused(d, { packages: ['@aztec/stdlib'] }),
+      E: refused(e, { packages: ['@aztec/stdlib'] }),
+    };
+  } finally {
+    spawnSync('chmod', ['-R', 'u+w', base]);
+    rmSync(base, { recursive: true, force: true });
+  }
+};
 
 // A mutant copy of one module: replay/src/<f> goes to replay/.g3-mutant-src/<f> with its './'
 // imports pointed back at replay/src/; replay/tools/<f> goes beside it as .g3m-<f>.
@@ -265,6 +313,15 @@ if (MUTATE) {
       const m = await mutant('replay/tools/artifact_sources.mjs', '  let real;\n  try {\n    real = realpathSync(installRoot);',
         '  return null; // MUTANT: every install accepted\n  let real;\n  try {\n    real = realpathSync(installRoot);');
       A.equal(writableRefused(m), false, 'the writable install is still refused under the mutation');
+    });
+    await arm('mutation: with realpath skipped in the store check, R14 goes RED (a symlink out of the store passes)', async () => {
+      const src = readFileSync(join(root, 'replay/tools/artifact_sources.mjs'), 'utf8');
+      const a = src.indexOf('export function readOnlyStoreInstallProblem');
+      const b = src.indexOf('/** The install\'s top-level store path');
+      const body = src.slice(a, b);
+      const m = await mutant('replay/tools/artifact_sources.mjs', body,
+        body.replaceAll('realpathSync(', '((p) => p)(') /* MUTANT: no path is resolved */);
+      A.equal(realpathCases(m).B, false, 'the symlink out of the store is still refused under the mutation');
     });
     await arm('mutation: with the node-answer check disabled, R11 goes RED (another class is used)', async () => {
       const m = await mutant('replay/src/class_recomputation.ts', '  return sameField(served.id, classId);',
@@ -369,6 +426,29 @@ await arm('R13 the container\'s provenance record states the class source, and n
   A.ok(recordsRecomputed(recording), `the record is ${JSON.stringify(provenanceOf(recording, RECOMPUTED_SOURCE))}`);
   A.ok(provenanceOf(recording, { kind: 'node' }).endsWith(' classSource=node'));
   A.ok(!provenanceOf(recording, null).includes('classSource='), 'a class with no source was given one');
+});
+
+await arm('R14 the store rule resolves every path first: links into or out of the store, and a writable store dir, are refused', async () => {
+  const c = realpathCases(sources);
+  A.equal(c.A, true, 'a writable directory linking into the store was accepted');
+  A.equal(c.B, true, 'a store-looking symlink out of the store was accepted');
+  A.equal(c.C, true, 'a writable directory inside the store prefix was accepted');
+  A.equal(c.D, true, 'a package symlinked out of the install was accepted');
+  A.equal(c.E, false, 'control: a read-only install inside the store was refused');
+});
+
+await arm('R15 each recomputation records the install\'s store path and its NAR hash, in the source and the container', async () => {
+  const install = recomputers.get(RELEASE_VERSION).install;
+  const storePath = sources.storePathOf(realpathSync(process.env.AZTEC_RECOMPUTER_INSTALL));
+  A.equal(install.storePath, storePath);
+  const independent = spawnSync('nix', ['--extra-experimental-features', 'nix-command', 'hash', 'path', '--type', 'sha256', '--sri', storePath],
+    { encoding: 'utf8' }).stdout.trim();
+  A.match(independent, /^sha256-/, 'nix hash path did not run');
+  A.equal(install.narHash, independent, 'the recorded narHash is not the store path\'s NAR hash');
+  const r = await rec.recomputeContractClass(CLASS.id, [only(pinned, ['FeeJuice'])], recomputers);
+  A.deepEqual(r.source.install, install);
+  A.ok(provenanceOf(recording, r.source).endsWith(` installRoot=${storePath} narHash=${independent}`),
+    'the container record does not end with the install and its NAR hash');
 });
 
 done();

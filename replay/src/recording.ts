@@ -458,14 +458,16 @@ export function contractSourcesFor(
 
 /**
  * Where a class came from, as the container states it (Source-Resolution 4.4): ` classSource=node`,
- * ` classSource=recomputed release=<package@version>/<artifact> tarballSha256=<hex>` for a class the
+ * ` classSource=recomputed release=<package@version>/<artifact> tarballSha256=<hex>
+ * installRoot=<store path> narHash=<sri>` for a class the
  * node no longer served and that was recomputed from a pinned artifact, or NOTHING for a class no
  * source supplied: an unresolved class is never labelled as the node's.
  */
 export function classSourceRecordOf(cs: ClassSource | null | undefined): string {
   if (cs == null) return '';
   if (cs.kind === 'node') return ' classSource=node';
-  return ` classSource=recomputed release=${cs.artifactRelease}/${cs.artifact} tarballSha256=${cs.tarballSha256}`;
+  return ` classSource=recomputed release=${cs.artifactRelease}/${cs.artifact} tarballSha256=${cs.tarballSha256}`
+    + ` installRoot=${cs.install?.storePath ?? 'unrecorded'} narHash=${cs.install?.narHash ?? 'unrecorded'}`;
 }
 
 /** A class's binding and pin as the container states them: `binding=… [refusal=…] [pin=… integrity=…]`. */
@@ -980,7 +982,8 @@ export function buildSettledRecording(
         + 'classSource=node means the class the artifact was proved against is the one the node '
         + 'served; classSource=recomputed means the node no longer served it and it was recomputed '
         + 'from the named pinned release (tarballSha256 is that release tarball\'s sha256), binding '
-        + 'only because its recomputed class id is the executed one.',
+        + 'only because its recomputed class id is the executed one; installRoot is the read-only '
+        + 'Nix store path the recomputing stdlib was loaded from and narHash its NAR hash.',
     ].join(' || '));
 
   const closed = writer.close();
