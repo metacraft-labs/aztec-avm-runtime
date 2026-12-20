@@ -3294,6 +3294,21 @@ verify-l2-l1-to-l2-refusal:
     fi
     node verification/test_l1_to_l2_message_read_refuses_by_name.mjs
 
+# A mainnet call that reaches a chain of 20 undeclared callees (replay/fixtures/
+# mainnet_discovery_chain_tx.json) converges in about 22 rounds and reproduces; the second line runs
+# it with the bound at 12, which must refuse HydrationDidNotConverge. Needs a module:
+# AVM_WASM_PATH=<avm.wasm> just verify-hydration-discovery-chain. Working tree.
+verify-hydration-discovery-chain:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-hydration-discovery-chain: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_hydration_converges_a_discovery_chain.mjs || exit $?
+    node verification/test_hydration_converges_a_discovery_chain.mjs --mutate
+
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
 verify-l2-hydration-bound:
