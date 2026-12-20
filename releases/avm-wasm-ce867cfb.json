@@ -1,8 +1,8 @@
 {
   "_comment": [
     "The provenance of the reactor module ce867cfb: what it is, exactly which inputs build it, and",
-    "what has been verified about it. It is NOT released yet: there is no URL, and nothing may pin",
-    "it from here until a release carrying these bytes exists. avm-wasm-ce867cfb.provenance.md is",
+    "what has been verified about it. Released as avm-wasm-ce867cfb (release.url below), cut by hand",
+    "and not marked latest. avm-wasm-ce867cfb.provenance.md is",
     "the human-readable record of the same facts, attached to the release. verification/",
     "test_release_manifest_matches_pins.py holds this file to pins.json, and to the module's bytes",
     "when it is given them."
@@ -57,17 +57,31 @@
     "commit": "8c096aa39329959bbf5e9e9e755e345ea8494833",
     "route": "by hand: the release workflow cannot fetch the patch source, so a named lander creates the tag and the release through the GitHub API, marked not latest",
     "assets": ["avm.wasm", "avm.wasm.gz", "avm-wasm-ce867cfb.provenance.md"],
-    "provenance": "releases/avm-wasm-ce867cfb.provenance.md"
+    "provenance": "releases/avm-wasm-ce867cfb.provenance.md",
+    "url": "https://github.com/metacraft-labs/aztec-avm-runtime/releases/tag/avm-wasm-ce867cfb",
+    "module_url": "https://github.com/metacraft-labs/aztec-avm-runtime/releases/download/avm-wasm-ce867cfb/avm.wasm",
+    "release_id": 490222075,
+    "published_at": "2026-12-20T17:02:31Z",
+    "make_latest": false,
+    "tag_ruleset": "none existed, so nothing was lifted",
+    "lander_log_sha256": "33d5ae54c54d13b1d6c6ad0ff1963482cb5da33356e7764015f503013d504336",
+    "verified_after_release": [
+      "every asset downloaded from its public URL without authentication: avm.wasm, avm.wasm.gz and the provenance record each have the sha256 recorded here (the record 35ac99ee704d825f969ad27229d4da455af18be358795a181d94bb9560c75c9b)",
+      "gzip -9 -n of avm.wasm reproduces avm.wasm.gz",
+      "nix hash file: sha256-zoZ8+41kOdrogF368Ce9+EGko7SSFBjyVekBP8MH8SM=",
+      "test_release_manifest_matches_pins over the downloaded avm.wasm: 8 of 8",
+      "shape: imports exactly env.memory (not shared), defines no memory, 41 exports, 12 imports, 11 WASI",
+      "the tag is on 8c096aa3; the body is the supplied text byte for byte and carries both sha256s; latest is still avm-wasm-0f2fb11e"
+    ]
   },
   "status": {
     "reproduced": true,
-    "released": false,
+    "released": true,
     "known_defects": [
       "FIXED IN THE REPLAY, NOT IN THIS MODULE: the L1-to-L2 message hash a bridge claim records was computed on a hydration round that had not yet seeded the bridge's own storage (its portal address, the message's sender), so the node held no such message and the replay refused L1ToL2MessageNotConfirmed before the next round could recompute it. A native build of the same reactor source answers the same 32 module calls byte for byte, so the module computes what it is given; the replay now refuses an unconfirmed read only on a round that changed nothing else, and the two testnet claims (blocks 80425 and 81685) reproduce. No pin or promotion moves to this module until the replay fix has landed and the L7 checks have run over it."
     ],
     "outstanding": [
       "the L7 milestone's verify-l7 over a live-captured fixture (P1) and its closure",
-      "the release avm-wasm-ce867cfb carrying these bytes (route and tag recorded under release; no URL until it exists)",
       "the follower pointed at that release"
     ]
   },
