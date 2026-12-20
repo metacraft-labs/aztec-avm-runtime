@@ -4,8 +4,7 @@
 # skip: a check that cannot run in the current environment exits non-zero with
 # a reason, it never prints "SKIP" and reports success.
 #
-# The M0 verification set (see
-# codetracer-specs/Planned-Work/Aztec-AVM-Runtime.milestones.org):
+# The M0 verification set (the Aztec-AVM-Runtime campaign plan's):
 #
 #   just check-repo-hygiene            flake + lock + .envrc + no uncommitted generated files,
 #                                      and verify-advertised-systems
@@ -1131,7 +1130,7 @@ test-locked-bb:
 # test against copies of the replay with one piece disabled each; every one must make it fail.
 # Light: no network, no build. Linux dev shell (it needs AZTEC_LOCKED_BB).
 # The published avm.wasm's tree has pinned inputs (pins.json, the publish anchor: the v6 base, each
-# patch's sha256 and the codetracer-specs commit five come from, the fork commit, the prepared tree's
+# patch's sha256 and the patch-series commit five come from, the fork commit, the prepared tree's
 # hash), the digests and both tree hashes are recomputed here without a build, and only the publish
 # tree reads the anchor. The second line runs three negative controls. Light: no build, no checkout.
 # Every package path replay/tools/build_browser_bundle.mjs spells out names a package replay's
@@ -2931,8 +2930,8 @@ verify-m32:
 # ---------------------------------------------------------------------------
 # L0 — the node client, and what it is allowed to reach
 #
-# THE FIRST MILESTONE OF A DIFFERENT CAMPAIGN. `codetracer-specs/Planned-Work/
-# Aztec-Live-Chain-Replay.milestones.org` produces a CodeTracer `.ct` recording from a transaction
+# THE FIRST MILESTONE OF A DIFFERENT CAMPAIGN. The Aztec-Live-Chain-Replay
+# campaign produces a CodeTracer `.ct` recording from a transaction
 # that has ALREADY SETTLED on a live Aztec chain. It shares this repository, this Justfile and
 # CAMPAIGN-BRIEF.md's discipline with Aztec-AVM-Runtime, and almost nothing else: that campaign
 # executes transactions it produced itself, this one executes transactions someone else produced.
@@ -3876,7 +3875,7 @@ verify-l5-browser engine='/tmp/l5engine': materialize-historical-replay
 # The mutation harness. Restores by digest and refuses to start over a tree a previous run left
 # mutated — see the script's header for the two red lines it obeys.
 l5-mutations *arms:
-    @scratchpad/campaign/l5-mutations.sh {{arms}}
+    @verification/l5_mutations.sh {{arms}}
 
 verify-browser-replay-dd9: materialize-historical-replay
     @verification/verify_browser_replay_dd9_clean.sh

@@ -327,7 +327,7 @@ were absorbed silently.
   The 2026-08-21 search missed this and reported "no upstream issue found tracking the wasi-sdk
   version"; that statement was wrong and is corrected in the contribution's `PR.md`.
 - decision: Open, with the fix prepared rather than only described:
-  `codetracer-specs/upstream-bugs/aztec-wasi-sdk-33/` is a `git format-patch` against `233d8e0993`
+  the upstream patch series' `upstream-bugs/aztec-wasi-sdk-33/` is a `git format-patch` against `233d8e0993`
   that moves the pin, demonstrated native-neutral (1,013 native translation units, byte-identical
   compile commands) and artefact-neutral (identical imports and C-ABI exports, 1.02% smaller). It is
   **not filed**; M11 prepared the branch and the submission script and left the filing to a person.
@@ -346,7 +346,7 @@ were absorbed silently.
 - sides: upstream at anchor `cpp`
   (`vm2/simulation/lib/contract_crypto.cpp:61`, `bytecode_size << 32` evaluated in `size_t`)
   versus the prepared patch this project builds with
-  (`codetracer-specs/upstream-bugs/aztec-bytecode-size-shift-32bit/`, `(uint256_t(bytecode_size) << 32)`)
+  (the upstream patch series' `aztec-bytecode-size-shift-32bit/`, `(uint256_t(bytecode_size) << 32)`)
 - what: `compute_public_bytecode_first_field` shifts a `size_t` by 32 before widening it to
   `uint256_t`. On x86_64 and arm64, where `size_t` is 64 bits, that is well defined and the
   commitment is correct — so **upstream has no live defect**, and their
@@ -818,7 +818,7 @@ were absorbed silently.
   M17's `TxOutcome` earns its keep as a separate type rather than as a staging post on the way to
   `PublicTxResult`.
 - decision: Open, and now also a PREPARED CONTRIBUTION —
-  `codetracer-specs/upstream-bugs/aztec-revert-code-four-values/` (`PR.md`, `verify.sh`, one patch
+  the upstream patch series' `aztec-revert-code-four-values/` (`PR.md`, `verify.sh`, one patch
   against the `cpp` anchor). `verify.sh` is **18 assertions, 0 failures** and it EXECUTES the
   narrowing rather than reading it: the extracted `toRevertCodeEnum` answers `0,1,1,1` before the
   patch and `0,1,2,3` after. The gating fact that makes it offerable at all is that **the protocol
@@ -1689,7 +1689,7 @@ were absorbed silently.
   (`reference/pil-vm2/bytecode/address_derivation.pil:309`). A V2 derivation against a
   V3-deployed instance cannot match, so bytecode retrieval fails for every public call.
 - why it matters: this is the whole reason the ingestion follower produces nothing. On
-  high-mem-server the follower observed 1,785 transactions, wrote 0 captures and 0 publish
+  the follower's host the follower observed 1,785 transactions, wrote 0 captures and 0 publish
   markers, and every replay it attempted was refused (254 of 254). A capture backlog that large
   is exactly what the BlockTracer alert rules exist to fire on, and they could not, for reasons
   of their own (metacraft-labs/infra#2309). **No pin bump available today produces a trace**:
@@ -1828,7 +1828,8 @@ were absorbed silently.
 - status: accepted
 - opened: 2026-11-27
 - milestone: — (the `agents-to-dev-2026-11-26` stabilisation, on the operator's decision of
-  2026-11-26: codetracer-pm `issues/2026-11-26-aztec-replay-aztec-labs-6-rename-reached-agents-and-breaks-the-replay-floors.md`, "Decision")
+  2026-11-26, recorded with the issue that the aztec-labs 6 rename reached `agents` and broke the
+  replay floors)
 - design-question: which Aztec generation the offline Live-Chain-Replay floors guard, now that the
   follower's runtime and the committed corpus are on different ones
 - sides: the working tree's `replay/` on `pins.json` `npm.aztec_labs_v6` (`@aztec-labs/*` and
@@ -1899,7 +1900,7 @@ were absorbed silently.
     offline floor**. Its changes since `238a3a5b9f` (contract discovery, #22's "nothing discovered",
     the V8 SIGSEGV fix, the named L1→L2 refusal) are guarded by nothing in this repository until a v6
     corpus is captured from a live v6 chain, which is milestone work and a follow-up issue. The
-    campaign's own mutation harnesses (`scratchpad/campaign/l*-mutations.sh`) still mutate the
+    campaign's own mutation harnesses (the one still run is `verification/l5_mutations.sh`) still mutate the
     working tree's `replay/src`, which the floors no longer execute, so they need re-pointing before
     they are next relied on.
   - **Note, 2026-12-11: two of those four changes now have regression tests that a gate runs, and
@@ -1925,7 +1926,7 @@ were absorbed silently.
 - opened: 2026-11-27
 - milestone: the trace-format re-pins of 2026-10-02 … 10-09 (`pins.json` history, `ab5f1d1`,
   `46c1fae`, `dcda6a2`), read by Aztec-Live-Chain-Replay L3 (`verify-l3`) and L5 (`verify-l5`);
-  codetracer-pm `issues/2026-11-27-aztec-l3-l5-floors-parse-ct-prints-pre-october-json.md`
+  recorded as an issue on 2026-11-27: the L3 and L5 floors parse `ct-print`'s pre-October JSON
 - design-question: —
 - sides: `ct-print --full` at `anchors.trace_format_nim` (`051efd22b0`), which decodes this
   runtime's container through the split-stream reader only, versus the legacy combined-stream

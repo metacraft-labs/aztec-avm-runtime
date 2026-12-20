@@ -6,8 +6,8 @@ basis of a **browser-capable** AVM runtime that executes transactions over a sto
 **Short answer: yes.** It runs unmodified, against packages published on npm, in seconds.
 This repo holds the evidence. It is a spike, not a runtime — nothing here is a design.
 
-Narrative findings and full numbers live in the campaign log
-(`.../scratchpad/campaign/avm-spike-log.md`).
+Narrative findings and full numbers were kept in the campaign's working log, which is not part of
+this repository; the evidence they rest on is here.
 
 ## What was deleted, and where it is
 

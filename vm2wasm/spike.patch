@@ -8,7 +8,7 @@ vm2_spike driver (differential transcript incl. tree-snapshot roots) and the
 vm2_sim_tests target that builds upstream's own vm2 simulation test suite --
 neither of which upstream builds in any configuration.
 
-Not an upstream submission: see codetracer-specs/upstream-bugs/aztec-* for the
+Not an upstream submission: the upstream-bugs/aztec-* patch series is the
 reviewable patch series this stands behind.
 ---
  barretenberg/cpp/CMakeLists.txt               |    7 +
@@ -1612,7 +1612,7 @@ index 0eb8e651f7..03cf25ab62 100644
 +            "generator": "Ninja",
 +            "toolchainFile": "cmake/toolchains/wasm32-wasi.cmake",
 +            "environment": {
-+                "WASI_SDK_PREFIX": "/home/zahary/m/blocktracer/aztec-avm-runtime/vm2wasm/wasi-sdk-33",
++                "WASI_SDK_PREFIX": "<workspace>/aztec-avm-runtime/vm2wasm/wasi-sdk-33",
 +                "CC": "$env{WASI_SDK_PREFIX}/bin/clang",
 +                "CXX": "$env{WASI_SDK_PREFIX}/bin/clang++",
 +                "AR": "$env{WASI_SDK_PREFIX}/bin/llvm-ar",
@@ -1620,7 +1620,7 @@ index 0eb8e651f7..03cf25ab62 100644
 +            },
 +            "cacheVariables": {
 +                "CMAKE_BUILD_TYPE": "Release",
-+                "CMAKE_SYSROOT": "/home/zahary/m/blocktracer/aztec-avm-runtime/vm2wasm/wasi-sdk-33/share/wasi-sysroot",
++                "CMAKE_SYSROOT": "<workspace>/aztec-avm-runtime/vm2wasm/wasi-sdk-33/share/wasi-sysroot",
 +                "CMAKE_FIND_ROOT_PATH_MODE_PROGRAM": "NEVER",
 +                "CMAKE_FIND_ROOT_PATH_MODE_LIBRARY": "ONLY",
 +                "CMAKE_FIND_ROOT_PATH_MODE_INCLUDE": "ONLY",

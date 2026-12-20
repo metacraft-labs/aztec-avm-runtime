@@ -44,13 +44,13 @@
 #       The `partial` arm must catch it, and `CtWriter.close()` should refuse the container.
 #
 # Usage:
-#   scratchpad/campaign/l5-mutations.sh                 every arm
-#   scratchpad/campaign/l5-mutations.sh A2 A6           named arms
-#   scratchpad/campaign/l5-mutations.sh --restore-previous   recover from a run that died
+#   verification/l5_mutations.sh                        every arm (or: just l5-mutations)
+#   verification/l5_mutations.sh A2 A6                  named arms
+#   verification/l5_mutations.sh --restore-previous     recover from a run that died
 
 set -uo pipefail
 
-REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="${L5_MUTATION_WORK:-$HOME/.cache/aztec-l5-mutations}"
 BACKUP="$WORK/backup"
 MARKER="$WORK/IN-PROGRESS"

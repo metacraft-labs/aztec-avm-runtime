@@ -8,8 +8,8 @@
 # ============================================================================================
 #
 # `avm-transpiler` declares `crate-type = ["staticlib", "rlib"]` — no `cdylib`, no wasm target —
-# and nobody had attempted this. Two symbols blocked it and both are named in
-# `scratchpad/campaign/m31-impl-log.md` §2: `getrandom::backends::fill_inner` (a COMPILE-time
+# and nobody had attempted this. Two symbols blocked it and both were found
+# during M31: `getrandom::backends::fill_inner` (a COMPILE-time
 # refusal on `wasm32-unknown-unknown`) and `libc::{c_char, c_int, size_t}` (absent for a target
 # libc does not know). Neither is in this crate's logic; the second is one line and is the
 # prepared upstream contribution.
