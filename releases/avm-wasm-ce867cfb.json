@@ -2,7 +2,8 @@
   "_comment": [
     "The provenance of the reactor module ce867cfb: what it is, exactly which inputs build it, and",
     "what has been verified about it. It is NOT released yet: there is no URL, and nothing may pin",
-    "it from here until a release carrying these bytes exists. verification/",
+    "it from here until a release carrying these bytes exists. avm-wasm-ce867cfb.provenance.md is",
+    "the human-readable record of the same facts, attached to the release. verification/",
     "test_release_manifest_matches_pins.py holds this file to pins.json, and to the module's bytes",
     "when it is given them."
   ],
@@ -40,8 +41,24 @@
     { "id": "B", "date": "2026-12-20", "cache": "ccache off, empty", "independent": "a different host, fresh clones of every input, nothing copied from build A",
       "module_sha256": "ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123",
       "verified": ["the published tree 677e5417 recomputed", "fork clean and at the pinned commit before and after",
-                   "41 exports, 12 imports, 11 WASI", "the L1-to-L2 sim tests GREEN, 10 passed"] }
+                   "41 exports, 12 imports, 11 WASI", "the L1-to-L2 sim tests GREEN, 10 passed"] },
+    { "id": "C", "date": "2026-12-20", "cache": "ccache off, empty",
+      "independent": "a third host; the fork fetched there at its pinned commit; the runtime and the patch files shipped and checked against pinned sha256s; nothing copied from builds A or B",
+      "runtime_commit": "9d0e0c8fadd45964e98cbb716579001ee2257f4f",
+      "runtime_commit_note": "its pins.json, verification/l7-v6/ and verification/lib_m12_reactor.sh are identical to 8c096aa3's",
+      "module_sha256": "ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123",
+      "verified": ["the published tree 677e5417, the base plus exactly 12 patches",
+                   "verify-m12's import surface, host ABI and reactor checks",
+                   "L7 R1 and R2 on the native reactor from the same tree, 3 of 3, and on this avm.wasm, 3 of 3",
+                   "the mutation recording msg_hash as 0 turns all three red"] }
   ],
+  "release": {
+    "tag": "avm-wasm-ce867cfb",
+    "commit": "8c096aa39329959bbf5e9e9e755e345ea8494833",
+    "route": "by hand: the release workflow cannot fetch the patch source, so a named lander creates the tag and the release through the GitHub API, marked not latest",
+    "assets": ["avm.wasm", "avm.wasm.gz", "avm-wasm-ce867cfb.provenance.md"],
+    "provenance": "releases/avm-wasm-ce867cfb.provenance.md"
+  },
   "status": {
     "reproduced": true,
     "released": false,
@@ -50,7 +67,7 @@
     ],
     "outstanding": [
       "the L7 milestone's verify-l7 over a live-captured fixture (P1) and its closure",
-      "a release carrying these bytes, cut by the release path the project approves",
+      "the release avm-wasm-ce867cfb carrying these bytes (route and tag recorded under release; no URL until it exists)",
       "the follower pointed at that release"
     ]
   },
