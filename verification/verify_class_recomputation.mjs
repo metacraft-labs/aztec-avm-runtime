@@ -57,9 +57,18 @@
 //       named by the environment is REFUSED, including a self-consistent forged tree and pin both
 //       added to the store; its test entry point is refused; a source checkout embeds no pin and
 //       refuses;
-//   R22 the launcher removes NODE_OPTIONS and NODE_PATH and refuses --inspect*, --preserve-symlinks*,
-//       -C and --conditions;
-//   R23 the whole lockfile closure must be installed inside the store path.
+//       (Through the launcher a pin from the environment never reaches node; run directly, the
+//       production code itself refuses it. Both are asserted.)
+//   R22 the launcher accepts only --experimental-strip-types, --no-warnings, --max-old-space-size=N
+//       and --stack-size=N before the script, and refuses every other option, including
+//       --inspect*, --preserve-symlinks*, -C/--conditions, -r/--require, --import, the loaders,
+//       --env-file, and an option hidden behind another's value (`-r x.cjs --inspect-brk`);
+//   R23 the whole lockfile closure must be installed inside the store path;
+//   R24 the launcher starts node under `env -i` with only TZ, LANG and LC_ALL: LD_PRELOAD, LD_AUDIT,
+//       LD_LIBRARY_PATH, DYLD_*, NODE_OPTIONS, NODE_PATH, NODE_PRESERVE_SYMLINKS and
+//       NODE_COMPILE_CACHE do not reach it (this host's own command tracer re-injects itself into
+//       every exec and is reported, by name, rather than counted);
+//   R25 no code outside verification/ calls the test entry point.
 //
 // Every arm but R21 reaches the checks through `classRecomputersForTests`, the test entry point,
 // with the dev shell's install and pin passed explicitly.
@@ -70,8 +79,9 @@
 // the store passes); the pin compare skipped (R16: another store path is accepted); the entry
 // modules resolved again at import (R17: the swapped link redirects them); the module-hook check
 // removed (R18); the resolution walk skipped (R19); a release build honouring a pin from the
-// environment (R21: the forged pair is no longer refused as such); a launcher that keeps the
-// environment (R22); the lockfile-closure walk skipped (R23); `nodeAnswerIsTheClass` always true (R11: another class is
+// environment (R21: the forged pair is no longer refused as such); a launcher without `env -i` (R22:
+// NODE_OPTIONS reaches node); a launcher accepting any option (R22); a planted call to the test
+// entry point (R25: the guard names it); the lockfile-closure walk skipped (R23); `nodeAnswerIsTheClass` always true (R11: another class is
 // used); the report defaulting to `node` (R12); the container's class-source token dropped (R13).
 //
 // MOCKS, JUSTIFIED. The node is a function answering `null` or the captured class: the real
@@ -459,10 +469,28 @@ const releaseCopy = (needle, replacement) => {
 // R22: the launcher, given a script that prints what node saw.
 const launcherSees = (launcher, env, args = []) => {
   const p = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-launch-')), 'see.mjs');
-  writeFileSync(p, 'console.log(JSON.stringify({ NODE_OPTIONS: process.env.NODE_OPTIONS ?? null, NODE_PATH: process.env.NODE_PATH ?? null }));');
+  writeFileSync(p, 'console.log(JSON.stringify({ NODE_OPTIONS: process.env.NODE_OPTIONS ?? null, NODE_PATH: process.env.NODE_PATH ?? null, keys: Object.keys(process.env).sort(), TZ: process.env.TZ ?? null }));');
   const r = spawnSync(launcher, [...args, p], { encoding: 'utf8', env: { ...cleanEnv(), ...env } });
   return { status: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
 };
+
+// W1: every variable that could inject native code, bytecode or a module into node, set at once.
+const HOSTILE_ENV = { LD_PRELOAD: '/nonexistent/preload.so', LD_AUDIT: '/nonexistent/audit.so',
+  LD_LIBRARY_PATH: '/nonexistent/lib', DYLD_INSERT_LIBRARIES: '/nonexistent/x.dylib',
+  DYLD_LIBRARY_PATH: '/nonexistent/lib', NODE_PRESERVE_SYMLINKS: '1', NODE_COMPILE_CACHE: '/nonexistent/cache',
+  NODE_OPTIONS: '--max-old-space-size=200', NODE_PATH: '/tmp/shadow', TZ: 'UTC' };
+const LAUNCHER_ALLOWLIST = new Set(['TZ', 'LANG', 'LC_ALL']);
+// W2: who calls the test entry point. Only verification/ may; the definition is the one other
+// mention. `files` is [path, text]; returns the offending paths.
+// A CODE line (not a comment) naming it, other than its own definition, is a caller.
+const testEntryCallers = (files) => files
+  .filter(([f]) => !f.startsWith('verification/'))
+  .filter(([, text]) => text.split('\n').some((l) => l.includes('classRecomputersForTests')
+    && !/^\s*(\/\/|#|\*|\/\*)/.test(l) && !/^export function classRecomputersForTests\(/.test(l)))
+  .map(([f]) => f);
+const trackedTexts = () => spawnSync('git', ['-C', root, 'ls-files'], { encoding: 'utf8' }).stdout.split('\n')
+  .filter((f) => /\.(m?js|ts|mts|cjs|sh|nix)$/.test(f))
+  .map((f) => { try { return [f, readFileSync(join(root, f), 'utf8')]; } catch { return [f, '']; } });
 
 // A mutant copy of one module: replay/src/<f> goes to replay/.g3-mutant-src/<f> with its './'
 // imports pointed back at replay/src/; replay/tools/<f> goes beside it as .g3m-<f>.
@@ -538,18 +566,35 @@ if (MUTATE) {
       const both = join(twice, 'replay', 'tools', 'artifact_sources.mjs');
       writeFileSync(both, readFileSync(both, 'utf8').replace("  const read = readPin(EMBEDDED_RECOMPUTER_PIN);\n  if (read.problem) return none(read.problem);\n  return recomputersFrom({ installRoot: read.pin.storePath, pinPath: EMBEDDED_RECOMPUTER_PIN });",
         "  const pinPath = process.env.AZTEC_RECOMPUTER_PIN || EMBEDDED_RECOMPUTER_PIN;\n  const read = readPin(pinPath);\n  if (read.problem) return none(read.problem);\n  return recomputersFrom({ installRoot: read.pin.storePath, pinPath });"));
-      const r = production(twice, { AZTEC_RECOMPUTER_PIN: f.pin });
+      // Run DIRECTLY, as R21's refusal arm is: through the launcher the variable never reaches node.
+      const r = production(twice, { AZTEC_RECOMPUTER_PIN: f.pin }, process.execPath);
+      const fixed = production(RELEASE, { AZTEC_RECOMPUTER_PIN: f.pin }, process.execPath);
+      A.match(fixed.absent?.install ?? '', /honoured only by a test build/, 'precondition: the fix itself does not refuse');
       A.ok(!/honoured only by a test build/.test(r.absent?.install ?? ''), `the mutant still refuses as the fix does: ${JSON.stringify(r)}`);
       rmSync(copy, { recursive: true, force: true }); rmSync(twice, { recursive: true, force: true });
     });
     await arm('mutation: a launcher that keeps the environment, R22 goes RED (NODE_OPTIONS reaches node)', async () => {
       const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-launchmut-'));
       const text = readFileSync(join(RELEASE, 'bin', 'recompute-node'), 'utf8');
-      A.equal(text.split(' -u NODE_OPTIONS -u NODE_PATH').length, 2, 'the launcher mutation site is not exactly once');
-      writeFileSync(join(d, 'recompute-node'), text.replace(' -u NODE_OPTIONS -u NODE_PATH', ''), { mode: 0o755 });
+      A.equal(text.split('/bin/env -i ').length, 2, 'the launcher mutation site is not exactly once');
+      writeFileSync(join(d, 'recompute-node'), text.replace('/bin/env -i ', '/bin/env '), { mode: 0o755 });
       const seen = launcherSees(join(d, 'recompute-node'), { NODE_OPTIONS: '--max-old-space-size=200' });
       A.ok(seen.out.includes('--max-old-space-size=200'), `NODE_OPTIONS did not reach node under the mutation: ${seen.out}`);
       rmSync(d, { recursive: true, force: true });
+    });
+    await arm('mutation: a launcher that accepts any option, R22 goes RED (-r x.cjs --inspect-brk reaches node)', async () => {
+      const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-optmut-'));
+      const text = readFileSync(join(RELEASE, 'bin', 'recompute-node'), 'utf8');
+      const site = '-*) echo "recompute-node: the node option $a is refused" >&2; exit 2 ;;';
+      A.equal(text.split(site).length, 2, 'the option mutation site is not exactly once');
+      writeFileSync(join(d, 'recompute-node'), text.replace(site, '-*) ;; # MUTANT'), { mode: 0o755 });
+      const r = launcherSees(join(d, 'recompute-node'), {}, ['--max-old-space-size=200', '--no-deprecation']);
+      A.equal(r.status, 0, `an option outside the allowlist was still refused under the mutation: ${r.err}`);
+      rmSync(d, { recursive: true, force: true });
+    });
+    await arm('mutation: a call to the test entry point outside verification/, R25 goes RED (the guard names it)', async () => {
+      const planted = [...trackedTexts(), ['replay/tools/planted.mjs', 'import { classRecomputersForTests } from "./artifact_sources.mjs";\nclassRecomputersForTests({});']];
+      A.deepEqual(testEntryCallers(planted), ['replay/tools/planted.mjs']);
     });
     await arm('mutation: with the lockfile-closure walk skipped, R23 goes RED (a lock-listed package that is missing passes)', async () => {
       const m = await mutant('replay/tools/artifact_sources.mjs', '  return lockClosureProblem(top, real, inside);', '  return null; // MUTANT: no lock walk');
@@ -746,9 +791,13 @@ await arm('R21 PRODUCTION: the release build uses only its embedded pin; a pin o
     `precondition: the forged pair is not self-consistent: ${JSON.stringify(viaTests)}`);
   for (const env of [{ AZTEC_RECOMPUTER_PIN: f.pin }, { AZTEC_RECOMPUTER_INSTALL: f.storePath },
     { AZTEC_RECOMPUTER_PIN: f.pin, AZTEC_RECOMPUTER_INSTALL: f.storePath }]) {
-    const r = production(RELEASE, env);
-    A.equal(r.n, 0, `the release build accepted ${Object.keys(env)}`);
-    A.match(r.absent?.install ?? '', /honoured only by a test build/, `refused for another reason: ${JSON.stringify(r)}`);
+    // THROUGH THE LAUNCHER the forged pair never reaches node (env -i): the real pinned install binds.
+    const launched = production(RELEASE, env);
+    A.equal(launched.storePath, clean.storePath, `through the launcher, ${Object.keys(env)} changed the install: ${JSON.stringify(launched)}`);
+    // RUN DIRECTLY (node without the launcher), the production code itself REFUSES the variables.
+    const direct = production(RELEASE, env, process.execPath);
+    A.equal(direct.n, 0, `run directly, the release build accepted ${Object.keys(env)}`);
+    A.match(direct.absent?.install ?? '', /honoured only by a test build/, `refused for another reason: ${JSON.stringify(direct)}`);
   }
   // A source checkout's production entry point embeds no pin, and refuses.
   const src = spawnSync(process.execPath, ['--experimental-strip-types', '-e',
@@ -761,9 +810,13 @@ await arm('R22 the launcher clears NODE_OPTIONS and NODE_PATH, and refuses --ins
   const launcher = join(RELEASE, 'bin', 'recompute-node');
   const seen = launcherSees(launcher, { NODE_OPTIONS: '--max-old-space-size=200', NODE_PATH: '/tmp/shadow' });
   A.equal(seen.status, 0, seen.err);
-  A.deepEqual(JSON.parse(seen.out), { NODE_OPTIONS: null, NODE_PATH: null });
+  A.deepEqual({ ...JSON.parse(seen.out), keys: undefined, TZ: undefined }, { NODE_OPTIONS: null, NODE_PATH: null, keys: undefined, TZ: undefined });
+  const ok = launcherSees(launcher, {}, ['--experimental-strip-types', '--no-warnings', '--max-old-space-size=200', '--stack-size=900']);
+  A.equal(ok.status, 0, `the allowed options were refused: ${ok.err}`);
   for (const args of [['--inspect'], ['--inspect-brk=0'], ['--preserve-symlinks'], ['--preserve-symlinks-main'],
-    ['-C', 'x'], ['-Cx'], ['--conditions=x'], ['--conditions', 'x']]) {
+    ['-C', 'x'], ['-Cx'], ['--conditions=x'], ['--conditions', 'x'], ['-r', 'x.cjs'], ['--require=x.cjs'],
+    ['--import', 'x.mjs'], ['--loader', 'x.mjs'], ['--experimental-loader=x.mjs'], ['--env-file=.env'],
+    ['--no-warnings', '-r', 'x.cjs', '--inspect-brk'], ['--no-deprecation']]) {
     const r = launcherSees(launcher, {}, args);
     A.equal(r.status, 2, `${args.join(' ')} was not refused: ${r.err}`);
     A.match(r.err, /is refused/);
@@ -774,6 +827,38 @@ await arm('R23 the whole lockfile closure must be installed inside the store pat
   const c = realpathCases(sources);
   A.equal(c.E, false, 'control: the complete install with its lock was refused');
   A.equal(c.H, true, 'a lock-listed package that is not installed was accepted');
+});
+
+// THIS HOST'S OWN COMMAND TRACER. Agent sessions run under a command-trace shim that this check's
+// own process carries in LD_PRELOAD (`libah_command_trace_shim.so`, with AH_CMDTRACE_SOCKET) and that
+// re-injects itself into every exec, through `env -i` and even when unset first (measured
+// 2026-12-20). It is the test host's, not the caller's and not production's. So the assertion is
+// exact on what matters: no HOSTILE value crosses, and the only keys beyond the allowlist are the
+// harness's own, with the values this process already has.
+const HARNESS = Object.fromEntries(['LD_PRELOAD', 'AH_CMDTRACE_SOCKET']
+  .filter((k) => k !== 'LD_PRELOAD' || /libah_command_trace_shim/.test(process.env.LD_PRELOAD ?? ''))
+  .filter((k) => (process.env[k] ?? '') !== '').map((k) => [k, process.env[k]]));
+await arm('R24 the launcher runs node under env -i: only TZ, LANG and LC_ALL cross; LD_*, DYLD_*, NODE_* are dropped', async () => {
+  const p = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-env-')), 'env.mjs');
+  writeFileSync(p, 'console.log(JSON.stringify(process.env));');
+  const r = spawnSync(join(RELEASE, 'bin', 'recompute-node'), [p], { encoding: 'utf8', env: { ...cleanEnv(), ...HOSTILE_ENV } });
+  A.equal(r.status, 0, r.stderr.slice(0, 300));
+  const env = JSON.parse(r.stdout.trim());
+  const extra = Object.keys(env).filter((k) => !LAUNCHER_ALLOWLIST.has(k));
+  A.deepEqual(extra.filter((k) => !(k in HARNESS && env[k] === HARNESS[k])), [],
+    `node received more than the allowlist and this host's tracer: ${extra}`);
+  for (const [k, v] of Object.entries(HOSTILE_ENV)) {
+    if (k === 'TZ') continue;
+    A.notEqual(env[k], v, `${k}=${v} reached node`);
+  }
+  A.equal(env.TZ, 'UTC', 'an allowlisted variable did not cross');
+  if (Object.keys(HARNESS).length > 0) console.log(`     (this host's command tracer crossed, as measured: ${Object.keys(HARNESS).join(', ')})`);
+});
+
+await arm('R25 nothing outside verification/ calls the test entry point', async () => {
+  const files = trackedTexts();
+  A.ok(files.length > 100, `the scan covered ${files.length} files`);
+  A.deepEqual(testEntryCallers(files), []);
 });
 
 done();

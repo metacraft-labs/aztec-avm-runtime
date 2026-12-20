@@ -673,7 +673,7 @@ export function narHashOf(storePath, nixBin) {
 }
 
 /** Options that make Node load a module before (or instead of) the code it was asked to run. */
-const MODULE_HOOK = /^(--require|-r|--import|--loader|--experimental-loader|--inspect[a-z-]*|--preserve-symlinks[a-z-]*|-C|--conditions)(=|$)|^-C./;
+const MODULE_HOOK = /^(--require|-r|--import|--loader|--experimental-loader|--inspect[a-z-]*|--preserve-symlinks[a-z-]*|-C|--conditions|--env-file[a-z-]*)(=|$)|^-C./;
 
 /**
  * Why Node's module loading is not the plain, cleared one the recomputation needs, or `null`: no

@@ -75,19 +75,35 @@
                 --replace-fail "'@recomputerBuildKind@'" "'release'"
               cat > "$out/bin/recompute-node" <<'LAUNCHER'
             #!${pkgs.bash}/bin/bash
-            # Starts node for the class recomputation with NO module environment of the caller's:
-            # NODE_OPTIONS and NODE_PATH are removed (a preload hook would run before any check),
-            # and node options that change resolution or attach a debugger are refused, up to the
-            # script argument.
+            # Starts node for the class recomputation with NOTHING of the caller's environment but an
+            # explicit allowlist (TZ, LANG, LC_ALL): `env -i` drops LD_PRELOAD, LD_AUDIT,
+            # LD_LIBRARY_PATH, DYLD_*, NODE_OPTIONS, NODE_PATH, NODE_PRESERVE_SYMLINKS,
+            # NODE_COMPILE_CACHE and every other variable that could inject native code, bytecode or
+            # a module before any check runs. The recomputer needs none: nix is called by the
+            # absolute path its pin names, and the pinned release tree is passed explicitly.
+            #
+            # Node options are an ALLOWLIST too, scanned up to the script (the first word that does
+            # not start with `-`): --experimental-strip-types, --no-warnings,
+            # --max-old-space-size=N, --stack-size=N. Anything else before the script is refused,
+            # which covers --inspect*, --preserve-symlinks*, -C/--conditions, -r/--require,
+            # --import, --loader, --experimental-loader and --env-file, and a value-taking option
+            # cannot hide another option behind its value. A caller is expected to pass fixed
+            # arguments and a script inside this output.
+            #
+            # A caller that controls this launcher's own environment can still preload into the
+            # bash and env that run it; that is the caller's process, and no launcher can refuse it.
             for a in "$@"; do
               case "$a" in
-                --inspect*|--preserve-symlinks*|-C|-C?*|--conditions|--conditions=*)
-                  echo "recompute-node: the node option $a is refused" >&2; exit 2 ;;
-                -*) ;;
+                --experimental-strip-types|--no-warnings|--max-old-space-size=[0-9]*|--stack-size=[0-9]*) ;;
+                -*) echo "recompute-node: the node option $a is refused" >&2; exit 2 ;;
                 *) break ;;
               esac
             done
-            exec ${pkgs.coreutils}/bin/env -u NODE_OPTIONS -u NODE_PATH ${pkgs.nodejs_24}/bin/node "$@"
+            keep=()
+            for v in TZ LANG LC_ALL; do
+              if [ -n "''${!v+x}" ]; then keep+=("$v=''${!v}"); fi
+            done
+            exec ${pkgs.coreutils}/bin/env -i "''${keep[@]}" ${pkgs.nodejs_24}/bin/node "$@"
             LAUNCHER
               chmod 555 "$out/bin/recompute-node"
             '';
@@ -200,8 +216,11 @@
             # replay/tools/artifact_sources.mjs offers as `pinned-package` candidates.
             AZTEC_PINNED_RELEASE_FETCHES = "${pinnedReleaseFetches}";
 
-            # The read-only, Nix-built install the class recomputation loads its stdlib from
-            # (replay/tools/artifact_sources.mjs `classRecomputers` refuses any writable one).
+            # The read-only, Nix-built install the class recomputation loads its stdlib from, for
+            # the TEST entry point (`classRecomputersForTests`). BY DESIGN, the production entry
+            # point (`classRecomputers`) REFUSES to run while this or AZTEC_RECOMPUTER_PIN is set,
+            # so production cannot be exercised from inside `nix develop`; R21 runs it in a child
+            # with them removed.
             AZTEC_RECOMPUTER_INSTALL = "${replayNodeModules}";
             # Its pin (exact store path and NAR hash), which `classRecomputers` compares it with.
             AZTEC_RECOMPUTER_PIN = "${replayNodeModulesPin}";
