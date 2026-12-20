@@ -51,7 +51,7 @@ export function artifactReportEntryFor(r) {
       // Where the class proved against came from: `{kind: 'node'}`, or `{kind: 'recomputed', ...}`
       // with the class id, the artifact's release and its tarball's sha256 when the node no longer
       // served it (class_recomputation.ts). Every recomputed class is recorded here.
-      classSource: r.classSource ?? { kind: 'node' },
+      classSource: r.classSource ?? null,
       reason: r.reason,
       rejected: r.rejected.map(x => ({ origin: x.origin, fault: x.fault })),
     }
@@ -59,7 +59,9 @@ export function artifactReportEntryFor(r) {
       address: r.address, contractClassId: r.contractClassId, resolved: false, admitted,
       candidatesConsidered: r.candidatesConsidered, reason: r.reason,
       rejected: r.rejected.map(x => ({ origin: x.origin, fault: x.fault })),
-      classSource: r.classSource ?? { kind: 'node' },
+      // An unresolved class has a source only when one supplied it; when neither the node nor a
+      // recomputation did, it has none, and is never labelled as the node's.
+      classSource: r.classSource ?? null,
       // When the node no longer served the class and no pinned artifact recomputed to it: why each
       // artifact did not bind.
       ...(r.classAttempts === undefined ? {} : { classAttempts: r.classAttempts }),

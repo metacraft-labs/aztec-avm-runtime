@@ -131,6 +131,7 @@ import { PINNED_PROTOCOL_VERSION } from './pinned_protocol_version.ts';
 import { isAdmittedForDisplay } from './source_display_releases.ts';
 import type { SettledTransaction } from './settled_transaction.ts';
 import type { ReplayOutcome } from './replay_execution.ts';
+import type { ClassSource } from './class_recomputation.ts';
 
 // ---------------------------------------------------------------------------------------------
 // The metadata keys, declared once
@@ -453,6 +454,20 @@ export function contractSourcesFor(
     origin: r.artifact.origin,
     admitted: admittedOf(r),
   }));
+}
+
+/**
+ * Where a class came from, as the container states it (Source-Resolution 4.4): ` classSource=node`,
+ * ` classSource=recomputed release=<package@version>/<artifact> tarballSha256=<hex>
+ * installRoot=<store path> narHash=<sri>` for a class the
+ * node no longer served and that was recomputed from a pinned artifact, or NOTHING for a class no
+ * source supplied: an unresolved class is never labelled as the node's.
+ */
+export function classSourceRecordOf(cs: ClassSource | null | undefined): string {
+  if (cs == null) return '';
+  if (cs.kind === 'node') return ' classSource=node';
+  return ` classSource=recomputed release=${cs.artifactRelease}/${cs.artifact} tarballSha256=${cs.tarballSha256}`
+    + ` installRoot=${cs.install?.storePath ?? 'unrecorded'} narHash=${cs.install?.narHash ?? 'unrecorded'}`;
 }
 
 /** A class's binding and pin as the container states them: `binding=… [refusal=…] [pin=… integrity=…]`. */
@@ -931,7 +946,8 @@ export function buildSettledRecording(
           return `${c.address} rung=${c.rung} artifact=${source.origin} `
             + `corroboration=${source.corroboration} ${bindingRecordOf(source)} `
             + `admitted=${source.admitted === true ? 'yes' : 'no'} `
-            + `steps=${c.positioned}/${c.steps}`;
+            + `steps=${c.positioned}/${c.steps}`
+            + classSourceRecordOf(bindingByAddress.get(normaliseAddress(c.address))?.classSource);
         }
         // A class whose bytecode was proved and whose debug information is not bound: its binding
         // is the resolver's, stated rather than left to be read as "nothing was proved".
@@ -942,9 +958,11 @@ export function buildSettledRecording(
         // and nothing else: no pin, no origin, nothing taken from its artifact.
         const admittedWord = bound.admitted === true ? 'yes' : 'no';
         if (bound.binding !== 'unbound') {
-          return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY binding=${bound.binding} admitted=${admittedWord}`;
+          return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY binding=${bound.binding} admitted=${admittedWord}`
+            + classSourceRecordOf(bound.classSource);
         }
-        return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY ${bindingRecordOf(bound)} admitted=${admittedWord}`;
+        return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY ${bindingRecordOf(bound)} admitted=${admittedWord}`
+          + classSourceRecordOf(bound.classSource);
       }),
       'NOTE: artifactHash commits to the contract\'s function trees and metadata — the preimage is '
         + 'private_functions_artifact_tree_root, utility_functions_artifact_tree_root and '
@@ -960,7 +978,12 @@ export function buildSettledRecording(
         + 'the source-display list; a bound class from any other release is artifact=BYTECODE-ONLY '
         + 'admitted=no and is recorded with the recorder\'s own frames only. '
         + 'corroboration=corroborated means two source types (a pinned package and an explorer) '
-        + 'served the same debug_symbols and file_map; corroboration=single-distributor means one did.',
+        + 'served the same debug_symbols and file_map; corroboration=single-distributor means one did. '
+        + 'classSource=node means the class the artifact was proved against is the one the node '
+        + 'served; classSource=recomputed means the node no longer served it and it was recomputed '
+        + 'from the named pinned release (tarballSha256 is that release tarball\'s sha256), binding '
+        + 'only because its recomputed class id is the executed one; installRoot is the read-only '
+        + 'Nix store path the recomputing stdlib was loaded from and narHash its NAR hash.',
     ].join(' || '));
 
   const closed = writer.close();

@@ -3580,15 +3580,19 @@ verify-l5-debug-binding:
     node verification/verify_aztec_debug_info_binding.mjs
 
 # A class the node no longer serves is bound by recomputation from a pinned artifact, with the
-# stdlib of the artifact's own release, only when its recomputed preimage hashes to the executed
-# class id (verification/verify_class_recomputation.mjs). The second line runs it with that
-# comparison disabled, and two refusals must go red. Dev shell (AZTEC_PINNED_RELEASE_FETCHES).
+# stdlib of the artifact's own release loaded only from a read-only Nix-built install, only when
+# its recomputed preimage hashes to the executed class id; a node naming another class is refused,
+# an unresolved class carries no class source, and the container states it
+# (verification/verify_class_recomputation.mjs). The second line runs five mutations, each of which
+# must turn its arm red. Dev shell (AZTEC_PINNED_RELEASE_FETCHES, AZTEC_RECOMPUTER_INSTALL).
 verify-class-recomputation:
     #!/usr/bin/env bash
     set -uo pipefail
-    if [ ! -d replay/node_modules/@aztec/stdlib ]; then
-      echo "verify-class-recomputation: replay/ has no install of the recomputing stdlib." >&2
-      echo "  Remedy: (cd replay && npm ci)" >&2
+    if [ -z "${AZTEC_RECOMPUTER_INSTALL:-}" ] || [ ! -d "$AZTEC_RECOMPUTER_INSTALL/node_modules/@aztec/stdlib" ] \
+       || [ -z "${AZTEC_RECOMPUTER_PIN:-}" ] || [ ! -f "$AZTEC_RECOMPUTER_PIN" ] \
+       || [ -z "${AZTEC_RECOMPUTER_RELEASE_RUNTIME:-}" ] || [ ! -x "$AZTEC_RECOMPUTER_RELEASE_RUNTIME/bin/recompute-node" ]; then
+      echo "verify-class-recomputation: no Nix-built recomputer install and pin (AZTEC_RECOMPUTER_INSTALL, AZTEC_RECOMPUTER_PIN)." >&2
+      echo "  Remedy: enter this repository's dev shell (nix develop)." >&2
       exit 2
     fi
     node --experimental-strip-types verification/verify_class_recomputation.mjs || exit $?
