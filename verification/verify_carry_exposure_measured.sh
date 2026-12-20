@@ -21,7 +21,7 @@ TEST_NAME="verify_carry_exposure_measured"
 
 EXPOSURE="$REPO_ROOT/carry/exposure.json"
 LEDGER="$REPO_ROOT/CARRY-LEDGER.md"
-SPECS="$WORKSPACE_ROOT/codetracer-specs"
+SPECS="$PATCH_SERIES_ROOT"
 
 assert_file "the exposure measurement is recorded" "$EXPOSURE"
 assert_file "the carry ledger is recorded" "$LEDGER"

@@ -44,7 +44,8 @@ export M31_BUILD_WORK
 M31_PAGE_DIR="$REPO_ROOT/verification/m31/page"
 M31_SHIM="$REPO_ROOT/avm-transpiler-wasm"
 M31_FIXTURES="$REPO_ROOT/fixtures/transpiler-contracts"
-M31_PATCH_DIR="$WORKSPACE_ROOT/codetracer-specs/upstream-bugs/aztec-transpiler-core-ffi"
+. "$(dirname "${BASH_SOURCE[0]}")/lib_patch_series.sh"
+M31_PATCH_DIR="$(patch_series_root "$WORKSPACE_ROOT")/upstream-bugs/aztec-transpiler-core-ffi"
 export M31_BUILD_DIR M31_PAGE_DIR M31_SHIM M31_FIXTURES M31_PATCH_DIR
 
 M31_BUILD_TIMEOUT="${M31_BUILD_TIMEOUT:-3600}"

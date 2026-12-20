@@ -1023,6 +1023,14 @@ verify-carry-ledger:
     @verification/verify_downstream_overlay_recorded.sh
     @verification/verify_downstream_overlay_recorded.sh --mutate
 
+# The patch-series repository (renamed codetracer-specs -> codetracer-pm) is located only by
+# verification/lib_patch_series.sh and tools/patch_series.py; no other code line joins a path onto
+# the old name. Control: a scratch tree's two hard-coded paths are flagged, its comment is not.
+# Second line: a scanner that takes every line for a comment must be caught. Offline.
+verify-no-hardcoded-patch-series-path:
+    @verification/verify_no_hardcoded_patch_series_path.sh
+    @verification/verify_no_hardcoded_patch_series_path.sh --mutate
+
 # An accepted patch drops out of the carry set; positive and negative controls.
 verify-carry-drop:
     @verification/verify_accepted_patches_dropped_from_carry.sh

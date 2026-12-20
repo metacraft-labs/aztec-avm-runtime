@@ -45,7 +45,8 @@ M5_PATCH_BRANCH=p3-widen-shift
 # The prepared upstream contribution. Named `aztec-bytecode-size-shift-32bit` —
 # the name the milestone itself uses and the name `SERIES.md` indexes as patch 3
 # of 5. There is exactly one directory for this patch.
-M5_PATCH_DIR="$WORKSPACE_ROOT/codetracer-specs/upstream-bugs/aztec-bytecode-size-shift-32bit"
+. "$(dirname "${BASH_SOURCE[0]}")/lib_patch_series.sh"
+M5_PATCH_DIR="$(patch_series_root "$WORKSPACE_ROOT")/upstream-bugs/aztec-bytecode-size-shift-32bit"
 M5_PATCH_FILE="$M5_PATCH_DIR/0001-fix-vm2-widen-before-shifting-in-compute_public_bytec.patch"
 
 # The one file the patch touches, and the line it touches.

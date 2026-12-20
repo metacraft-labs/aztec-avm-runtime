@@ -31,7 +31,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SERIES = REPO_ROOT / "carry" / "series.json"
-SPECS = REPO_ROOT.parent / "codetracer-specs"
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # tools/, also when loaded by path
+from patch_series import patch_series_root  # noqa: E402
+SPECS = patch_series_root(REPO_ROOT.parent)
 
 STATUSES = ("prepared", "submitted", "accepted", "declined", "stalled")
 
