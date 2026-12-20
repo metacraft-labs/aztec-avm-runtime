@@ -3375,9 +3375,9 @@ verify-l7-negative-controls:
 
 # L7's offline checks in one: the decision over the node's answer (seed test), the refusal by name
 # (refusal test), P1 over both captured bridge claims (converged round), N1-N3 and N5 over the
-# captures, R3 at the module's export, and that no fixture names a local path, each with its
-# mutations. Every leg runs and the recipe
-# fails if any did. The reactor-level R1/R2 need a build and are not here.
+# captures, R3 at the module's export, that no fixture names a local path, and R1/R2 on the
+# module from the natively generated inputs, each with its mutations where it has one. Every leg runs and the recipe
+# fails if any did. R1/R2's native half and their mutation need a build: build-l7-reactor-r1r2.
 # AVM_WASM_PATH=<module with the overlay> AVM_WASM_NO_OVERLAY_PATH=<module without it> just verify-l7
 verify-l7:
     #!/usr/bin/env bash
@@ -3390,7 +3390,8 @@ verify-l7:
     done
     failed=()
     for r in verify-l2-l1-to-l2-seed verify-l2-l1-to-l2-refusal verify-l7-converged-round \
-             verify-l7-negative-controls verify-l7-seed-export verify-fixtures-no-local-paths; do
+             verify-l7-negative-controls verify-l7-seed-export verify-fixtures-no-local-paths \
+             verify-l7-reactor-r1r2; do
       echo "== $r"
       just "$r" || failed+=("$r")
     done
@@ -3416,6 +3417,27 @@ verify-measure-rung-paths:
 verify-fixtures-no-local-paths:
     @verification/verify_fixtures_carry_no_local_paths.sh
     @verification/verify_fixtures_carry_no_local_paths.sh --mutate
+
+# L7's R1 and R2 on avm.wasm, through the replay's own host methods: seed (i, h) and ask (h, i) ->
+# one record (i, h, true); ask (h', i) -> (i, h', false); no seed -> (i, h, false). The inputs are
+# the ones build-l7-reactor-r1r2 generated natively from the published tree
+# (verification/l7-r/reactor_r1r2_inputs.txt). AVM_WASM_PATH=<module with the overlay>. Offline.
+verify-l7-reactor-r1r2:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-reactor-r1r2: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l7_reactor_r1r2.mjs
+
+# HEAVY (a native and a wasm build of the published tree, about 20 minutes on 12 cores): verify-m12,
+# then R1/R2 and the no-seed control on the NATIVE reactor (writing the inputs the recipe above
+# reads), the same on the avm.wasm just built, and the mutation "record msg_hash as 0", which must
+# fail R1. Results in <out>.
+build-l7-reactor-r1r2 out:
+    @verification/build_l7_reactor_r1r2.sh {{out}}
 
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
