@@ -296,7 +296,9 @@ def pin_and_cache_findings(doc, where):
                     out.append((f"{path}.uses", f"'{uses}' is {why}"))
                 if CACHE_ACTION.match(uses.strip()):
                     w = node.get("with")
-                    if isinstance(w, dict) and "restore-keys" in w:
+                    # Any spelling of the key: compared through `norm_key`, case-insensitively and
+                    # with `_` and `-` alike, so `Restore-Keys` or `restore_keys` cannot slip past.
+                    if isinstance(w, dict) and any(norm_key(k) == "restore-keys" for k in w):
                         out.append((f"{path}.with.restore-keys",
                                     "a cache restored by prefix (restore-keys): keys must be exact"))
             for k, v in node.items():

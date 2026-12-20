@@ -333,6 +333,11 @@ def main(repo):
     arm_red(repo, "45. restore-keys on actions/cache/restore, in an inline mapping",
             lambda d: wf(d, "zz-cache2.yml", hosted + f"      - uses: actions/cache/restore@{sha} # v4\n"
                          "        with: { path: x, key: k, restore-keys: k- }\n"), "restore-keys")
+    for i, key in enumerate(["Restore-Keys", "restore_keys", "RESTORE_KEYS"], 46):
+        arm_red(repo, f"{i}. restore-keys spelled {key}",
+                lambda d, key=key: wf(d, f"zz-cache-{i}.yml", hosted + f"      - uses: actions/cache@{sha} # v4\n"
+                                     f"        with:\n          path: x\n          key: k\n          {key}: k-\n"),
+                "restore-keys")
     d = scratch(repo)
     try:
         wf(d, "zz-pinned.yml", hosted + f"      - uses: actions/checkout@{sha} # v4\n"
