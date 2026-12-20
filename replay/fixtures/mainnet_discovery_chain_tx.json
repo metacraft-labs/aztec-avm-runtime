@@ -355,7 +355,7 @@
         "outcomes": [
           {
             "hash": "0x1f8947f8165d6a49cef1fae1e58f57cb17fe4715aa3d6a9e66f6b6c26ff7b3b4",
-            "source": "/home/zahary/m/bt-solana/.tmp/bt-solana/aztec/d3/bodies/0x1f8947f8165d6a49cef1fae1e58f57cb17fe4715aa3d6a9e66f6b6c26ff7b3b4.bin",
+            "source": "local-file", "sha256": "13535812f729f0b12b97023efd4e3010a73e33ef64759e9d44c6c5780239dc4b",
             "outcome": "local-file",
             "bytes": 195168
           }

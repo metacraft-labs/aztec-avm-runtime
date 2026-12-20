@@ -3325,6 +3325,20 @@ verify-hydration-discovery-chain:
     node verification/test_hydration_converges_a_discovery_chain.mjs || exit $?
     node verification/test_hydration_converges_a_discovery_chain.mjs --mutate
 
+# A --body-file is recorded in the replay report (and so in captured fixtures) by its sha256 and
+# length, never by its path; the second line runs a copy of the writer that records the path, which
+# must be caught. Offline, no module.
+verify-body-file-by-hash:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-body-file-by-hash: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_body_file_recorded_by_hash.mjs || exit $?
+    node verification/test_body_file_recorded_by_hash.mjs --mutate
+
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
 verify-l2-hydration-bound:

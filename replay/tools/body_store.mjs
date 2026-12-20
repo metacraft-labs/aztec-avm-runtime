@@ -45,6 +45,7 @@
 // validates the synthesised `Tx` on every playback, which is why it is serialised through
 // `jsonStringify` rather than hand-built.
 
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 
 import { Barretenberg, BarretenbergSync } from '@aztec-foundation/bb.js';
@@ -347,8 +348,12 @@ export function createBodyFetcher({
   return async (hash) => {
     if (bodyFile) {
       const bytes = await readFile(bodyFile);
-      calls.outcomes.push({ hash, source: bodyFile, outcome: 'local-file',
-        bytes: bytes.length });
+      // THE FILE IS NAMED BY ITS CONTENT, NEVER BY ITS PATH. These outcomes go into the replay
+      // report and from there into captured fixtures, which are committed to a public repository,
+      // and a local path names the machine and the person it came from. The sha256 identifies the
+      // body exactly; where it was read from is the operator's business.
+      calls.outcomes.push({ hash, source: 'local-file', sha256: createHash('sha256').update(bytes).digest('hex'),
+        outcome: 'local-file', bytes: bytes.length });
       return { status: 200, bytes };
     }
     if (storeLocation === null) {

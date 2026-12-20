@@ -144,7 +144,7 @@
         "outcomes": [
           {
             "hash": "0x24e7877eab4f059aa4afde68a09f954fb0da62e4190b493382f4c9f624ae4555",
-            "source": "/home/zahary/m/bt-solana/.tmp/l7-diag/held-bodies/0x24e7877eab4f059aa4afde68a09f954fb0da62e4190b493382f4c9f624ae4555.bin",
+            "source": "local-file", "sha256": "70d587f699894ba22af1b47db122c41334b77bb98470f5a3b73c03af2dcc5619",
             "outcome": "local-file",
             "bytes": 227296
           }

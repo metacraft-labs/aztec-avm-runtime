@@ -169,6 +169,41 @@ l1_prepare() {
   assert_eq "the fixtures on disk are exactly the ones declared here, L1's, L2's, L7's, the hydration one, L5's and the frame gate's" \
     "$(printf '%s\n' "${L1_ALL_FIXTURES[@]}" "${L5_FIXTURES[@]}" "${NOIR_FRAMES_FIXTURES[@]}" | sort | tr '\n' ' ')" \
     "$(cd "$L1_FIXTURE_DIR" && ls -1 ./*.json 2>/dev/null | sed 's|^\./||' | sort | tr '\n' ' ')"
+
+  # NO FIXTURE CARRIES A LOCAL PATH. The fixtures are committed to a public repository, and a path
+  # such as /home/<user>/... or /Users/<user>/... names the machine and the person a capture was
+  # taken on. One did: the replay report recorded a --body-file by its path, until the writer
+  # (replay/tools/body_store.mjs) recorded it by sha256 instead. The one allowance is upstream's
+  # own build paths (/home/aztec-dev/...) inside the decode of a PUBLISHED container, which are
+  # public data and are what that fixture exists to hold.
+  for f in "${L1_ALL_FIXTURES[@]}" "${L5_FIXTURES[@]}" "${NOIR_FRAMES_FIXTURES[@]}"; do
+    local allow=""
+    case " ${NOIR_FRAMES_FIXTURES[*]} " in *" $f "*) allow="/home/aztec-dev/" ;; esac
+    assert_eq "…$f carries no local path" "" "$(l1_local_paths "$L1_FIXTURE_DIR/$f" "$allow")"
+  done
+  # CONTROL: the same scan finds a path injected into a copy of a fixture, so its silence above is a
+  # measurement. The copy is written under $TMPDIR and removed.
+  local probe
+  probe="$(mktemp "${TMPDIR:-/tmp}/l1-local-path.XXXXXX.json")"
+  sed 's|"provenance"|"injected": "/home/someone/capture/body.bin", "provenance"|' \
+    "$L1_FIXTURE_DIR/testnet_settled_tx.json" >"$probe"
+  assert_eq "control: the scan finds a local path injected into a fixture copy" \
+    "/home/someone/capture/body.bin" "$(l1_local_paths "$probe" "")"
+  rm -f "$probe"
+}
+
+# l1_local_paths <file> <allowed-prefix-or-empty> — every absolute local path in a fixture, one per
+# line, sorted and unique; empty when there is none. Not preceded by a letter, digit or '+', so the
+# '/' inside base64 or hex never matches.
+l1_local_paths() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding='utf-8').read()
+allow = sys.argv[2]
+pat = re.compile(r'(?<![A-Za-z0-9+])(?:/home/|/Users/|/tmp/|/private/var/|/var/folders/|/root/|/nix/store/|file:///)[^"\s,\]]*')
+hits = sorted({h for h in pat.findall(text) if not (allow and h.startswith(allow))})
+print('\n'.join(hits))
+PY
 }
 
 # l1_json <file> <python-expression over `d`> — read one datum out of a fixture.
