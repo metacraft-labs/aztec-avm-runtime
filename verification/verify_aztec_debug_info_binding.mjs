@@ -2057,7 +2057,7 @@ await arm('T25 the real releases\' preimage length, sha256 and digest, through t
 // names the file (a developer's run) are its bytes hashed and its releases compared too; a path
 // that is named and cannot be read fails, and never falls back to the pinned leg.
 const EMBEDDED_SOURCE_DISPLAY = Object.freeze({
-  fileSha256: 'cd6b9c41946a8a111af91f7c01e632acc20de7badc5be68371ba0e4b8ca0600e',
+  fileSha256: '64029f2bfdca2091c545148983e3ceefce00f526ac8ef0a44da9c1b99d3e2fc7',
   canonical: '{"format":"blocktracer/source-display@2","releases":['
     + '{"integrity":"sha512-K7nhMmz4AmyXVFFV/9J6p0lhXbAX5WZR6N+9raCPYpx8CRdEFwFRxCBLfrcIkWvj0DeMRmVCG3MLsbHm5Ow0vg==",'
     + '"measuredFrom":"aztec-avm-runtime 238a3a5b9fe9346868cc7fab84a8aa54513287dd (flake input aztec-avm-runtime-historical), replay/package-lock.json node_modules/@aztec/protocol-contracts",'
