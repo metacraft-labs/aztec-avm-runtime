@@ -11,8 +11,11 @@
 //   {"executedClassId": "0x<64 hex>", "expectedArtifactHash": "0x<64 hex>"}   (the hash optional)
 // The executed class id is the CHAIN'S RECORD of the execution (the row's pinned artifacts, a
 // capture-time transcript, or a block-pinned query), never an instance's current class; this tool
-// cannot tell, so the caller owns that rule. The whole input is validated before anything is
-// recomputed: an unknown key, a malformed id, an over-long line, too many requests or non-JSON
+// cannot tell, so the caller owns that rule. Ids are compared and answered in lower case.
+//
+// THE INPUT IS BOUNDED AND VALIDATED WHOLE before anything is recomputed: at most MAX_INPUT_BYTES
+// are read (one more and the read stops); every line counts, a blank one included, and is refused;
+// an empty batch, an unknown key, a malformed id, an over-long line, too many requests or non-JSON
 // refuse the batch (exit 2, nothing on stdout).
 //
 // THE ANSWERS ARE ON STDOUT, one JSON line per request, in order (format
@@ -24,19 +27,26 @@
 // one line `{ok: false, unavailable: <why>}` and exit 3, so a caller never reads "no recomputer" as
 // "no artifact matches".
 //
+// EXIT CODES: 0 every request answered (one line each); 1 the tool itself failed (an exception,
+// or it was started through a path that does not resolve to this file), with the reason on stderr
+// and no answers; 2 the batch was refused; 3 no recomputer. A CALLER MUST TREAT ANY EXIT OTHER THAN
+// 0, OR A NUMBER OF ANSWER LINES OTHER THAN THE NUMBER OF REQUESTS, AS A FAILURE.
+//
 // ONLY THE PRODUCTION ENTRY POINT. The recomputers come from `classRecomputers()`, which reads the
 // pin embedded at build time and refuses a source checkout and any pin or install named by the
 // environment. The node is never asked: this runs for a class the node no longer serves, so the
 // lookup is the frozen-capture case, `null`. The pinned release fetches are read from this release
 // output's own `pinned-release-fetches`, located from this file, never from the environment.
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const RECOMPUTED_CLASS_FORMAT = 'aztec-avm-runtime/recomputed-class@1';
 /** Bounds on one batch, so a malformed caller cannot make the unit read without limit. */
 export const MAX_REQUESTS = 256;
 export const MAX_LINE_BYTES = 512;
+/** The most a batch can be: every line at its limit, with its newline. Reading stops one past it. */
+export const MAX_INPUT_BYTES = MAX_REQUESTS * (MAX_LINE_BYTES + 1);
 const FIELD = /^0x[0-9a-fA-F]{64}$/;
 const KEYS = new Set(['executedClassId', 'expectedArtifactHash']);
 
@@ -45,11 +55,16 @@ const KEYS = new Set(['executedClassId', 'expectedArtifactHash']);
  * lines are skipped; everything else must be one request object with only the known keys.
  */
 export function parseRequests(text) {
-  const lines = String(text).split('\n').filter((l) => l.trim() !== '');
-  if (lines.length > MAX_REQUESTS) return { problem: `${lines.length} requests, more than ${MAX_REQUESTS}` };
+  const raw = String(text);
+  // Zero bytes is the empty batch. Otherwise one trailing newline ends the last line and is not an
+  // extra line, so a lone "\n" is ONE line, and it is blank.
+  if (raw === '') return { problem: 'the batch is empty' };
+  const lines = (raw.endsWith('\n') ? raw.slice(0, -1) : raw).split('\n');
+  if (lines.length > MAX_REQUESTS) return { problem: `${lines.length} lines, more than ${MAX_REQUESTS}` };
   const requests = [];
   for (const [i, line] of lines.entries()) {
-    const at = `request ${i + 1}`;
+    const at = `line ${i + 1}`;
+    if (line.trim() === '') return { problem: `${at} is blank` };
     if (Buffer.byteLength(line) > MAX_LINE_BYTES) return { problem: `${at} is longer than ${MAX_LINE_BYTES} bytes` };
     let r;
     try { r = JSON.parse(line); } catch { return { problem: `${at} is not JSON` }; }
@@ -60,7 +75,8 @@ export function parseRequests(text) {
     if (r.expectedArtifactHash !== undefined && !FIELD.test(r.expectedArtifactHash)) {
       return { problem: `${at}: expectedArtifactHash is not a 0x-prefixed field` };
     }
-    requests.push({ executedClassId: r.executedClassId, expectedArtifactHash: r.expectedArtifactHash });
+    requests.push({ executedClassId: r.executedClassId.toLowerCase(),
+      expectedArtifactHash: r.expectedArtifactHash?.toLowerCase() });
   }
   return { requests };
 }
@@ -95,9 +111,33 @@ export async function answerRequests(requests, { rec, releases, recomputers }) {
   return answers;
 }
 
+/**
+ * At most `limit` bytes of file descriptor `fd`, read in chunks: `{text}`, or `{problem}` as soon as
+ * one byte more arrives, so an unbounded caller cannot make the unit read without limit.
+ */
+export function readBounded(fd, limit = MAX_INPUT_BYTES) {
+  const chunks = [];
+  let total = 0;
+  const buf = Buffer.alloc(65536);
+  for (;;) {
+    let n;
+    try { n = readSync(fd, buf, 0, buf.length, null); } catch (err) {
+      if (err?.code === 'EAGAIN') continue;
+      if (err?.code === 'EOF') break;
+      throw err;
+    }
+    if (n === 0) break;
+    total += n;
+    if (total > limit) return { problem: `the input is longer than ${limit} bytes` };
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return { text: Buffer.concat(chunks).toString('utf8') };
+}
+
 async function main() {
   const here = dirname(fileURLToPath(import.meta.url));
-  const parsed = parseRequests(readFileSync(0, 'utf8'));
+  const read = readBounded(0);
+  const parsed = read.problem ? read : parseRequests(read.text);
   if (parsed.problem) {
     process.stderr.write(`recompute_executed_classes: the batch is refused: ${parsed.problem}\n`);
     return 2;
@@ -117,9 +157,19 @@ async function main() {
   return 0;
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+// RUN AS THE ENTRY POINT, compared by REAL path: the unit may reach the release through a symlink.
+// Started under this file's name through a path that does not resolve to it, the tool refuses with
+// exit 1 rather than exiting 0 having answered nothing.
+const self = realpathSync(fileURLToPath(import.meta.url));
+let entry = null;
+try { entry = process.argv[1] ? realpathSync(process.argv[1]) : null; } catch { entry = null; }
+if (entry === self) {
   main().then((code) => { process.exitCode = code; }, (err) => {
     process.stderr.write(`recompute_executed_classes: ${err?.stack ?? err}\n`);
     process.exitCode = 1;
   });
+} else if (process.argv[1] && basename(process.argv[1]) === basename(self)) {
+  process.stderr.write(`recompute_executed_classes: started as ${process.argv[1]}, which does not resolve `
+    + `to this file (${self}); nothing is answered\n`);
+  process.exitCode = 1;
 }

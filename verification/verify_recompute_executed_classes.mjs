@@ -17,17 +17,23 @@
 //      only a test build honours it;
 //   T6 the release fetches come from the release output itself: an AZTEC_PINNED_RELEASE_FETCHES
 //      naming another tree changes nothing;
-//   T7 a recomputation that names no read-only install is refused, not answered.
+//   T7 a recomputation that names no read-only install is refused, not answered;
+//   T8 the input is BOUNDED: one byte past MAX_INPUT_BYTES (of spaces) stops the read and refuses
+//      the batch; a blank line counts and is refused; an empty batch is refused; ids are answered
+//      in lower case;
+//   T9 reached through a SYMLINK to the release's script (as a unit may), the tool answers.
 //
 // --mutate: the unknown-key check removed (T1: a request naming `installRoot` is accepted); the
-// install check removed (T7: a recomputation with no install is answered). Each must go RED.
+// install check removed (T7: a recomputation with no install is answered); the byte bound removed
+// (T8: an over-long input is read whole); the blank-line check removed (T8: a blank line is
+// accepted). Each must go RED.
 //
 // Mocks: T7 and its mutation inject a stand-in `contractClassFor` that returns a recomputation with
 // no install, because the real release cannot produce one (it always runs on its pinned install);
 // that is the defect the check guards against. Everything else runs the real release runtime.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -126,7 +132,7 @@ if (!MUTATE) {
     const r = viaUnitCommand(lines([OK, { ...OK, installRoot: '/tmp/x' }]));
     A.equal(r.status, 2, r.stderr);
     A.equal(r.stdout, '');
-    A.match(r.stderr, /the batch is refused: request 2 names installRoot/);
+    A.match(r.stderr, /the batch is refused: line 2 names installRoot/);
   });
 
   await arm('T4 the script of a source checkout answers nothing (exit 3): it embeds no recomputer pin', async () => {
@@ -154,7 +160,61 @@ if (!MUTATE) {
     A.equal(a.ok, false);
     A.match(a.reason, /names no read-only install/);
   });
+  await arm('T8 the input is bounded, every line counts, a blank line or an empty batch is refused, ids are lower case', async () => {
+    const huge = viaUnitCommand(' '.repeat(tool.MAX_INPUT_BYTES + 1));
+    A.equal(huge.status, 2, huge.stderr);
+    A.equal(huge.stdout, '');
+    A.match(huge.stderr, new RegExp(`the input is longer than ${tool.MAX_INPUT_BYTES} bytes`));
+    const blank = viaUnitCommand(`${JSON.stringify(OK)}\n   \n${JSON.stringify(OK)}\n`);
+    A.equal(blank.status, 2, blank.stderr);
+    A.equal(blank.stdout, '');
+    A.match(blank.stderr, /line 2 is blank/);
+    const empty = viaUnitCommand('');
+    A.equal(empty.status, 2, empty.stderr);
+    A.match(empty.stderr, /the batch is empty/);
+    A.match(tool.parseRequests('\n').problem, /line 1 is blank/);
+    A.match(tool.parseRequests(lines([OK, { executedClassId: '0x12' }])).problem, /^line 2:/);
+    const upper = `0x${CLASS.id.slice(2).toUpperCase()}`;
+    A.equal(tool.parseRequests(lines([{ executedClassId: upper }])).requests[0].executedClassId, upper.toLowerCase());
+    // The bound itself, on a file of exactly the limit and one byte more.
+    const f = join(scratch, 'bounded');
+    writeFileSync(f, 'x'.repeat(tool.MAX_INPUT_BYTES));
+    let fd = openSync(f, 'r');
+    A.equal(tool.readBounded(fd).text?.length, tool.MAX_INPUT_BYTES);
+    closeSync(fd);
+    writeFileSync(f, 'x'.repeat(tool.MAX_INPUT_BYTES + 1));
+    fd = openSync(f, 'r');
+    A.match(tool.readBounded(fd).problem ?? '', /longer than/);
+    closeSync(fd);
+  });
+
+  await arm('T9 reached through a symlink to the release script, the tool answers (it used to exit 0 with nothing)', async () => {
+    const dir = join(scratch, 'linked', 'tools');
+    mkdirSync(dir, { recursive: true });
+    const link = join(dir, 'recompute_executed_classes.mjs');
+    symlinkSync(join(RELEASE, TOOL_REL), link);
+    const r = spawnSync(join(RELEASE, 'bin', 'recompute-node'), ['--experimental-strip-types', link],
+      { input: lines([OK]), encoding: 'utf8', env: cleanEnv(), timeout: 600000 });
+    A.equal(r.status, 0, r.stderr.slice(0, 300));
+    const got = answers(r);
+    A.equal(got.length, 1, 'one answer per request');
+    A.equal(got[0].ok, true);
+  });
 } else {
+  await arm('mutation: without the byte bound an over-long input is read whole (T8 goes RED)', async () => {
+    const m = await mutant('    if (total > limit) return', '    if (false) return');
+    const f = join(scratch, 'bounded-mutant');
+    writeFileSync(f, 'x'.repeat(tool.MAX_INPUT_BYTES + 1));
+    const fd = openSync(f, 'r');
+    A.equal(m.readBounded(fd).text?.length, tool.MAX_INPUT_BYTES + 1);
+    closeSync(fd);
+  });
+  await arm('mutation: without the blank-line check a blank line is accepted (T8 goes RED)', async () => {
+    const m = await mutant("    if (line.trim() === '') return { problem: `${at} is blank` };\n", '');
+    A.equal(typeof m.parseRequests(`${JSON.stringify(OK)}\n   \n`).problem, 'string', 'a blank line is still JSON-refused');
+    A.doesNotMatch(m.parseRequests(`${JSON.stringify(OK)}\n   \n`).problem, /is blank/);
+    A.match(tool.parseRequests(`${JSON.stringify(OK)}\n   \n`).problem, /line 2 is blank/);
+  });
   await arm('mutation: without the unknown-key check a request naming installRoot is accepted (T1 goes RED)', async () => {
     const m = await mutant('    if (unknown.length > 0) return', '    if (unknown.length < 0) return');
     A.equal(m.parseRequests(lines(REFUSED_BATCHES['an installRoot key'])).requests?.length, 1);
