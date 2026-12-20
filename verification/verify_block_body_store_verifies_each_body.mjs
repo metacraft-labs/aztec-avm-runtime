@@ -38,6 +38,19 @@
 //   8. A block ABOVE the finalized tip never touches the store, body store or not.
 //   9. The single-transaction driver uses the shared module and has no body-store code of its own;
 //      its shim (`bodyStoreFetch` over `resolveBody`) refuses the same body as arm 3.
+//  10. A store that never answers is refused `unavailable` when the GET's time runs out, not waited
+//      on: `boundedGet` hands `fetchImpl` an AbortSignal (the stub honours it, as `fetch` does).
+//  11. An answer that DECLARES more than the limit (Content-Length) is refused `oversize` without
+//      reading its body.
+//  12. An answer that declares nothing and STREAMS past the limit is refused `oversize`, and the
+//      stream is cancelled near the limit rather than read to its end.
+//  13. `verified` counts bodies that PASSED verification: with one body refused, it is 3 of 4 (it
+//      used to count every HTTP 200, before the check).
+//  14. One body whose decode throws something other than `BodyStoreRefused` refuses THAT
+//      transaction as `malformed`, with the error's name, and the block's other bodies are still
+//      served. It used to propagate and end the whole block's prefetch. The arm drives the generic
+//      path directly: the fetch hands back bytes whose read throws a plain `TypeError`, standing in
+//      for any field a decoder cannot read.
 //
 // OFFLINE. Every arm has a timeout; the summary counts every assertion.
 import { readFileSync } from 'node:fs';
@@ -265,6 +278,72 @@ await arm('9. the single-transaction driver shares this code, and its shim refus
       calls: { gets: 0, verified: 0, outcomes: [] }, fetchImpl: storeFetch(goodBytes).fetchImpl, log: () => {} }),
     { log: () => {} })) });
   A.equal((await ok.fetchSettledTx(t.txHash)).txHash.toString().toLowerCase(), hashOf(t));
+});
+
+await arm('10. a store that never answers is refused unavailable when the GET times out', async () => {
+  const hang = (_url, { signal } = {}) => new Promise((_, reject) => {
+    signal?.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')));
+  });
+  const t0 = Date.now();
+  let thrown;
+  try { await store.boundedGet(`${BASE}/x.bin`, { fetchImpl: hang, timeoutMs: 200 }); } catch (e) { thrown = e; }
+  A.equal(thrown?.name, 'BodyStoreRefused', `threw ${thrown?.name}: ${thrown?.message}`);
+  A.equal(thrown.outcome, 'unavailable');
+  A.match(thrown.message, /did not answer within 200 ms/);
+  A.ok(Date.now() - t0 < 5000, `it waited ${Date.now() - t0} ms`);
+  A.equal(store.BODY_FETCH_TIMEOUT_MS, 60000, 'the default is the runtime\'s artifact-fetch bound');
+});
+
+await arm('11. an answer declaring more than the limit is refused oversize, its body unread', async () => {
+  let pulled = 0;
+  const body = new ReadableStream({ pull(c) { pulled += 1; c.enqueue(new Uint8Array(1024)); } });
+  const big = async () => new Response(body, { status: 200, headers: { 'content-length': String(64 * 1024 * 1024) } });
+  let thrown;
+  try { await store.boundedGet(`${BASE}/x.bin`, { fetchImpl: big }); } catch (e) { thrown = e; }
+  A.equal(thrown?.outcome, 'oversize', `threw ${thrown?.name}: ${thrown?.message}`);
+  A.match(thrown.message, /declares 67108864 bytes/);
+  A.ok(pulled <= 1, `the body was read (${pulled} chunk(s)) after its length already refused it`);
+});
+
+await arm('12. a body streaming past the limit is refused oversize and cancelled near the limit', async () => {
+  let produced = 0;
+  const chunk = 64 * 1024;
+  const body = new ReadableStream({ pull(c) { produced += chunk; c.enqueue(new Uint8Array(chunk)); } });
+  const endless = async () => new Response(body, { status: 200 });
+  let thrown;
+  try { await store.boundedGet(`${BASE}/x.bin`, { fetchImpl: endless, maxBytes: 1024 * 1024 }); } catch (e) { thrown = e; }
+  A.equal(thrown?.outcome, 'oversize', `threw ${thrown?.name}: ${thrown?.message}`);
+  A.ok(produced <= 1024 * 1024 + 4 * chunk, `${produced} bytes were produced for a 1 MiB limit`);
+  A.equal(store.MAX_BODY_BYTES, 32 * 1024 * 1024);
+  // CONTROL: a body under the limit, with no Content-Length, arrives whole.
+  const small = async () => new Response(new Uint8Array(5000), { status: 200 });
+  const got = await store.boundedGet(`${BASE}/x.bin`, { fetchImpl: small, maxBytes: 1024 * 1024 });
+  A.equal(got.status, 200);
+  A.equal(got.bytes.length, 5000);
+});
+
+await arm('13. verified counts bodies that passed verification, not HTTP 200s', async () => {
+  const t = txs[1];
+  const bad = Tx.from({ txHash: t.txHash, data: txs[2].data, chonkProof: t.chonkProof,
+    contractClassLogFields: t.contractClassLogFields, publicFunctionCalldata: t.publicFunctionCalldata });
+  const r = await run({ bodies: withBody(1, bad.toBuffer()) });
+  A.equal(r.calls.gets, 4, 'four bodies were GOT');
+  A.equal(r.calls.outcomes.filter((o) => o.status === 200).length, 4, 'all four answered 200');
+  A.equal(r.calls.verified, 3, 'and three of them verified');
+});
+
+await arm('14. one body whose decode throws a plain error refuses only that transaction (malformed)', async () => {
+  const hashes = txs.map(hashOf);
+  const unreadable = { length: 64, subarray() { throw new TypeError("Cannot read properties of undefined (reading 'fields')"); } };
+  const fetchBody = async (key) => (key === hashes[2]
+    ? { status: 200, bytes: unreadable }
+    : { status: 200, bytes: goodBytes.get(key) });
+  const out = await store.prefetchBlockBodies(hashes, fetchBody, { log: () => {} });
+  A.equal(out.refused.size, 1, 'exactly one body is refused');
+  A.equal(out.refused.get(hashes[2])?.outcome, 'malformed');
+  A.match(out.refused.get(hashes[2]).message, /TypeError: Cannot read properties/);
+  A.deepEqual([...out.served.keys()].sort(), hashes.filter((h) => h !== hashes[2]).sort(),
+    'every other body of the block is served');
 });
 
 done();

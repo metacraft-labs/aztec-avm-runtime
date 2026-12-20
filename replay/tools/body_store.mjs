@@ -129,15 +129,97 @@ export function storePathFor(nodeInfo) {
 // network-denying `fetch` before the driver runs, and a captured reference would bypass it.
 const liveFetch = (...args) => globalThis.fetch(...args);
 
+/** How long one store GET (or the network-config GET) may take, headers and body together. The
+ *  same bound the runtime puts on an artifact fetch (`artifact_providers.ts`). A store that stops
+ *  answering is a fact about the run (`unavailable`), not a reason to hold the replay. */
+export const BODY_FETCH_TIMEOUT_MS = 60_000;
+/** The largest body this tool reads. A transaction body is its proof plus its public data, so it
+ *  is kilobytes to low megabytes; 32 MiB is far above any real one and far below what would hurt
+ *  the host. A larger answer is refused as `oversize` and is never buffered whole. */
+export const MAX_BODY_BYTES = 32 * 1024 * 1024;
+/** The largest network-config document this tool reads; the published one is a few kilobytes. */
+export const MAX_CONFIG_BYTES = 1024 * 1024;
+
+/**
+ * One bounded GET: `{ status, bytes }`. The whole exchange is bounded in time (`timeoutMs`, via
+ * an AbortSignal handed to `fetchImpl`) and the body in size (`maxBytes`, checked against
+ * Content-Length when the server sends one and against the bytes actually read either way), so a
+ * slow or hostile server can neither hold the run nor fill its memory. A non-2xx answer's body is
+ * not read. Throws `BodyStoreRefused` ('unavailable' for a timeout or transport failure,
+ * 'oversize' for too large an answer).
+ */
+export async function boundedGet(url, { fetchImpl = liveFetch, timeoutMs = BODY_FETCH_TIMEOUT_MS,
+  maxBytes = MAX_BODY_BYTES, what = 'body' } = {}) {
+  const signal = AbortSignal.timeout(timeoutMs);
+  let res;
+  try {
+    res = await fetchImpl(url, { signal });
+  } catch (err) {
+    throw new BodyStoreRefused('unavailable', signal.aborted
+      ? `the ${what} GET for ${url} did not answer within ${timeoutMs} ms`
+      : `the ${what} GET for ${url} failed before any answer: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!res.ok) {
+    try { await res.body?.cancel(); } catch { /* the status is the answer */ }
+    return { status: res.status, bytes: Buffer.alloc(0) };
+  }
+  const declared = Number(res.headers?.get?.('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try { await res.body?.cancel(); } catch { /* refused on the header alone */ }
+    throw new BodyStoreRefused('oversize',
+      `the ${what} at ${url} declares ${declared} bytes, over this tool's limit of ${maxBytes}`);
+  }
+  const chunks = [];
+  let total = 0;
+  try {
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* already refusing */ }
+          throw new BodyStoreRefused('oversize',
+            `the ${what} at ${url} ran past this tool's limit of ${maxBytes} bytes`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } else {
+      const whole = Buffer.from(await res.arrayBuffer());
+      if (whole.length > maxBytes) {
+        throw new BodyStoreRefused('oversize',
+          `the ${what} at ${url} is ${whole.length} bytes, over this tool's limit of ${maxBytes}`);
+      }
+      chunks.push(whole);
+      total = whole.length;
+    }
+  } catch (err) {
+    if (err instanceof BodyStoreRefused) throw err;
+    throw new BodyStoreRefused('unavailable', signal.aborted
+      ? `the ${what} at ${url} did not finish arriving within ${timeoutMs} ms`
+      : `reading the ${what} at ${url} failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { status: res.status, bytes: Buffer.concat(chunks, total) };
+}
+
 /** The store base for a network, out of the published config. Never a constant. */
 export async function storeBaseFor(network, { fetchImpl = liveFetch } = {}) {
-  const res = await fetchImpl(NETWORK_CONFIG_URL);
-  if (!res.ok) {
+  const res = await boundedGet(NETWORK_CONFIG_URL, { fetchImpl, maxBytes: MAX_CONFIG_BYTES,
+    what: 'network config' });
+  if (res.status !== 200) {
     throw new BodyStoreRefused('unavailable',
       `${NETWORK_CONFIG_URL} answered HTTP ${res.status}, so the store location is not known. `
       + 'This tool will not invent one.');
   }
-  const config = await res.json();
+  let config;
+  try {
+    config = JSON.parse(res.bytes.toString('utf8'));
+  } catch (err) {
+    throw new BodyStoreRefused('unavailable',
+      `${NETWORK_CONFIG_URL} is not JSON (${err instanceof Error ? err.message : String(err)}), so `
+      + 'the store location is not known.');
+  }
   const bases = config?.[network]?.txCollectionFileStoreUrls;
   if (!Array.isArray(bases) || bases.length === 0) {
     throw new BodyStoreRefused('unavailable',
@@ -254,7 +336,8 @@ async function verifyCalldataBinding(tx, want) {
  *
  * `bodyStore` is `auto` (base from the published network config) or an explicit base; `bodyFile`
  * serves every request from one file on disk. `calls` (`{gets, verified, outcomes}`) records every
- * GET. `fetchImpl` is the HTTP GET, injectable so an offline check can stand a stub store in for
+ * GET; `calls.verified` is counted by `resolveBody`, AFTER a body passes verification, never on
+ * the HTTP status (a 200 is an answer, not a verified body). `fetchImpl` is the HTTP GET, injectable so an offline check can stand a stub store in for
  * the published one.
  */
 export function createBodyFetcher({
@@ -283,14 +366,18 @@ export function createBodyFetcher({
     }
     const target = `${storeLocation.base}/${storeLocation.path}/txs/${hash}.bin`;
     calls.gets += 1;
-    const res = await fetchImpl(target);
-    const bytes = res.ok ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0);
-    calls.outcomes.push({ hash, url: target, status: res.status, bytes: bytes.length });
-    if (res.status === 200) {
-      calls.verified += 1;
-      log(`${prefix}: body store GET ${target} -> 200, ${bytes.length} bytes`);
+    let res;
+    try {
+      res = await boundedGet(target, { fetchImpl });
+    } catch (err) {
+      calls.outcomes.push({ hash, url: target, status: null,
+        refused: err instanceof BodyStoreRefused ? err.outcome : 'unavailable' });
+      throw err;
     }
-    return { status: res.status, bytes };
+    calls.outcomes.push({ hash, url: target, status: res.status, bytes: res.bytes.length });
+    if (res.status === 200) log(`${prefix}: body store GET ${target} -> 200, ${res.bytes.length} bytes`);
+    // `calls` rides along so `resolveBody` can count the body as verified once it IS.
+    return { status: res.status, bytes: res.bytes, calls };
   };
 }
 
@@ -302,8 +389,14 @@ export function createBodyFetcher({
  * `BodyStoreRefused`.
  */
 export async function resolveBody(key, fetchBody, { log = console.error, prefix = 'replay' } = {}) {
-  const { status, bytes } = await fetchBody(key);
-  if (status === 200) return txResultFromBody(key, bytes);
+  const { status, bytes, calls } = await fetchBody(key);
+  if (status === 200) {
+    const result = await txResultFromBody(key, bytes);
+    // COUNTED HERE, AFTER `txResultFromBody` has bound the bytes to the hash: a body that fails
+    // verification throws above and is never counted as verified.
+    if (calls) calls.verified += 1;
+    return result;
+  }
   if (status === 404) {
     log(`${prefix}: body store has NO object for ${key} (404) — asking the node, `
       + 'which is expected to answer null below the finalized tip');
@@ -383,8 +476,7 @@ export async function prefetchBlockBodies(txHashes, fetchBody, options = {}) {
   const refused = new Map();
   const absent = [];
   // A GET that throws (DNS, TLS, a reset) is a fact about the run for THIS body, named as
-  // `unavailable`, not a reason to lose the whole block. The verification path is not wrapped: a
-  // fault there is this tool's, and it propagates.
+  // `unavailable`, not a reason to lose the whole block.
   const guarded = async (key) => {
     try { return await fetchBody(key); } catch (err) {
       if (err instanceof BodyStoreRefused) throw err;
@@ -398,8 +490,15 @@ export async function prefetchBlockBodies(txHashes, fetchBody, options = {}) {
       const result = await resolveBody(key, guarded, options);
       if (result === undefined) absent.push(key); else served.set(key, result);
     } catch (err) {
-      if (!(err instanceof BodyStoreRefused)) throw err;
-      refused.set(key, err);
+      // ONE BAD BODY IS ONE REFUSED TRANSACTION, NOT A LOST BLOCK. A body whose decode throws
+      // something other than `BodyStoreRefused` (a field out of range, a malformed length) used to
+      // propagate and end the prefetch, so every other transaction of the block went unreplayed
+      // for one body's fault. It is refused for that transaction as `malformed`, with the error's
+      // own name and message as the reason, and the block goes on. Nothing unverified is served:
+      // the body is not in `served`.
+      refused.set(key, err instanceof BodyStoreRefused ? err : new BodyStoreRefused('malformed',
+        `the body for ${key} could not be decoded: `
+        + `${err instanceof Error ? `${err.name}: ${err.message}` : String(err)}`));
     }
   }
   return { served, refused, absent };

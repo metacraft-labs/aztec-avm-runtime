@@ -60,6 +60,7 @@ import {
   type WorldStateQuery,
 } from './historical_state.ts';
 import { checkReplayBudget, startReplayBudget, type ReplayBudget } from './replay_budget.ts';
+import { exactLeafIndex } from './leaf_index.ts';
 import { resolvePublicContracts, type SettledTransaction } from './settled_transaction.ts';
 import {
   isVerifiedIntraBlockBody,
@@ -354,7 +355,7 @@ export function l1ToL2MessageReadsFrom(result: Record<string, unknown>): number[
   const raw = (hints['getLeafValueHints'] ?? []) as { treeId?: unknown; index?: unknown }[];
   const indexes = new Set<number>();
   for (const h of raw) {
-    if (Number(h.treeId) === MerkleTreeId.L1_TO_L2_MESSAGE_TREE) indexes.add(Number(h.index));
+    if (Number(h.treeId) === MerkleTreeId.L1_TO_L2_MESSAGE_TREE) indexes.add(exactLeafIndex(h.index, 'an L1->L2 leaf-value hint'));
   }
   return [...indexes].sort((a, b) => a - b);
 }
@@ -370,7 +371,7 @@ export function noteHashReadsFrom(result: Record<string, unknown>): number[] {
   const raw = (hints['getLeafValueHints'] ?? []) as { treeId?: unknown; index?: unknown }[];
   const indexes = new Set<number>();
   for (const h of raw) {
-    if (Number(h.treeId) === MerkleTreeId.NOTE_HASH_TREE) indexes.add(Number(h.index));
+    if (Number(h.treeId) === MerkleTreeId.NOTE_HASH_TREE) indexes.add(exactLeafIndex(h.index, 'a note-hash leaf-value hint'));
   }
   return [...indexes].sort((a, b) => a - b);
 }

@@ -114,6 +114,8 @@ export {
   type WorldStateQuery,
 } from './historical_state.ts';
 
+export { LeafIndexMalformed, exactLeafIndex } from './leaf_index.ts';
+
 export {
   DEEPEST_MEASURED_REPLAY_MS,
   DEFAULT_REPLAY_BUDGET_MS,

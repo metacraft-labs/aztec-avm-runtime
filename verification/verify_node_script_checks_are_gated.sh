@@ -24,6 +24,10 @@
 #
 #   test_replay_budget_refuses_a_slow_run          replay/src/replay_budget.ts         verify-replay-working-tree
 #
+# and, added with the fix it guards (exact leaf indexes, 2026-12-20):
+#
+#   test_leaf_index_is_exact                       replay/src/leaf_index.ts            verify-replay-working-tree
+#
 # Every gate here runs its checks from a loop as `verification/<check>.sh`, and these three are
 # `.mjs`, so no loop picked them up and no recipe named them. The third had a second gap on top of
 # the first: it MEASURES only on an engine whose control arm crashes, and the dev shell's `node`
@@ -111,6 +115,7 @@ OWNED = [
     ("test_wasi_fast_call_gc_is_not_a_sigsegv", "verify-node-wasi-fast-call-gc", "verify-m17"),
     ("test_hydration_bound_lets_a_long_run_converge", "verify-l2-hydration-bound", "verify-replay-working-tree"),
     ("test_replay_budget_refuses_a_slow_run", "verify-l2-replay-budget", "verify-replay-working-tree"),
+    ("test_leaf_index_is_exact", "verify-l2-leaf-index", "verify-replay-working-tree"),
     ("test_l1_to_l2_message_seed_decides_by_node", "verify-l2-l1-to-l2-seed", "verify-replay-working-tree"),
 ]
 REFUSAL_TEST, REFUSAL_RECIPE, REPLAY_GATE = OWNED[0]

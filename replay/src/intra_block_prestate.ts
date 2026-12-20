@@ -62,6 +62,7 @@ import { Fr } from '@aztec-labs/foundation/curves/bn254';
 
 import { IntraBlockOverlayInconsistent } from './historical_state.ts';
 import type { MembershipWitnessSource } from './membership_witness_source.ts';
+import { exactLeafIndex } from './leaf_index.ts';
 
 export { IntraBlockOverlayInconsistent } from './historical_state.ts';
 
@@ -236,7 +237,7 @@ export function buildIntraBlockOverlay(
   const noteHashes = new Map<number, { noteHash: string; fromTxIndex: number }>();
   const laterNullifiers = new Map<string, number>();
   const predecessors: { txIndex: number; txHash: string }[] = [];
-  const start = Number(body.parent.noteHashes);
+  const start = exactLeafIndex(body.parent.noteHashes, `block ${body.blockNumber}'s parent note-hash leaf count`);
 
   for (const effect of body.txEffects) {
     const j = effect.txIndex;

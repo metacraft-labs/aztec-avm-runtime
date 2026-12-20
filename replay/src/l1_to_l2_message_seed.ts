@@ -33,6 +33,7 @@ import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client';
 import { MerkleTreeId } from '@aztec-labs/stdlib/trees';
 
 import { L1ToL2MessageReadUnanswerable } from './historical_state.ts';
+import { exactLeafIndex } from './leaf_index.ts';
 
 /** The one node method this file uses. Upstream's signature, by `Pick`. Already on the permitted surface. */
 export type L1ToL2MessageWitnessSource = Pick<AztecNode, 'getL1ToL2MessageMembershipWitness'>;
@@ -264,13 +265,15 @@ export function checkConvergedL1ToL2Reads(
   const recorded = new Set(reads.map((r) => r.leafIndex));
   const unrecorded = hinted.filter((i) => !recorded.has(i));
   if (unrecorded.length > 0) {
-    throw new L1ToL2MessageReadUnanswerable(tx.txHash, tx.l2BlockNumber, unrecorded.map(Number));
+    throw new L1ToL2MessageReadUnanswerable(tx.txHash, tx.l2BlockNumber,
+      unrecorded.map((i) => exactLeafIndex(i, 'an unrecorded L1->L2 read')));
   }
   const used = new Map<string, SeededL1ToL2Message>();
   for (const r of reads) {
     const s = seed.get(key(r.leafIndex, r.msgHash));
     if (s === undefined || !r.exists) {
-      throw new L1ToL2MessageReadUnanswerable(tx.txHash, tx.l2BlockNumber, [Number(r.leafIndex)]);
+      throw new L1ToL2MessageReadUnanswerable(tx.txHash, tx.l2BlockNumber,
+        [exactLeafIndex(r.leafIndex, 'an L1->L2 read')]);
     }
     used.set(key(r.leafIndex, r.msgHash), s);
   }

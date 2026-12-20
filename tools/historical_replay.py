@@ -21,6 +21,7 @@ declaration into a directory, and the only thing that says whether a directory i
       lockfile, same install. Prints the `verify` report of what it produced.
 
   historical_replay.py verify [--name replay_v5] [--expect-commit SHA] [--tamper PATH]
+                             [--tamper-install PATH]
       Read-only. Prints `key value` lines and exits non-zero on any problem. It does NOT trust the
       directory's own stamp: every blob the commit tracks is re-hashed from disk and compared with
       the object store, and the runtime source directories may hold nothing the commit does not.
@@ -28,6 +29,19 @@ declaration into a directory, and the only thing that says whether a directory i
       `verification/lib_historical_replay.sh`: the first makes the verifier compare against a
       commit that is not the declared one, the second makes it hash one file as if a byte had
       changed. Both must turn the verdict red, or the green verdict is not evidence.
+      `--tamper-install` does the same to one file of the INSTALL (a path under
+      `replay/node_modules/`), which the verifier also re-hashes (below).
+
+THE INSTALL IS A PERSISTENT CACHE, SO IT IS INSTALLED WITHOUT SCRIPTS AND RE-HASHED ON EVERY USE.
+The directory outlives the run that made it (on a persistent self-hosted runner it outlives the CI
+job), and every later floor executes from it. `npm ci` runs packages' install scripts by default,
+which is arbitrary code from the dependency tree running at materialise time and able to write
+anywhere the cache lives. So `materialize` passes `--ignore-scripts`; the runtime needs none (its
+dependencies are JavaScript and prebuilt wasm). And `verify` re-hashes the installed
+`replay/node_modules` tree (every path, file content and link target) against the digest
+`materialize` recorded in the stamp, so a later change to the cached install is a refusal, not a
+silent input. A stamp without that digest predates it, and its install ran with scripts:
+`verify` refuses it and `materialize` replaces it.
 
   historical_replay.py path [--name replay_v5]
       Print the directory, nothing else (for recipes).
@@ -169,7 +183,41 @@ def blob_sha(data: bytes) -> str:
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
 
-def verify(decl: dict, expect_commit: str | None = None, tamper: str | None = None) -> list[str]:
+def install_digest(d: str, tamper: str | None = None) -> tuple[str, int]:
+    """sha256 over the installed `replay/node_modules` tree, and how many entries it covers.
+
+    Every directory, file and symlink, in sorted path order: the path, its kind, and the file's
+    bytes or the link's target. `tamper` (a path relative to `replay/node_modules`) is hashed as if
+    one byte had been appended, for the negative control."""
+    root = os.path.join(d, "replay", "node_modules")
+    h = hashlib.sha256()
+    n = 0
+    if not os.path.isdir(root):
+        return "", 0
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        for name in sorted(dirnames + filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.normpath(os.path.join(rel_dir, name))
+            n += 1
+            if os.path.islink(full):
+                h.update(b"L\0" + rel.encode() + b"\0" + os.readlink(full).encode() + b"\0")
+                if name in dirnames:
+                    dirnames.remove(name)  # never descend through a link
+            elif os.path.isdir(full):
+                h.update(b"D\0" + rel.encode() + b"\0")
+            else:
+                with open(full, "rb") as fh:
+                    data = fh.read()
+                if tamper is not None and rel == os.path.normpath(tamper):
+                    data += b"\0"
+                h.update(b"F\0" + rel.encode() + b"\0" + hashlib.sha256(data).digest())
+    return h.hexdigest(), n
+
+
+def verify(decl: dict, expect_commit: str | None = None, tamper: str | None = None,
+           tamper_install: str | None = None) -> list[str]:
     """Print the report; return the problems."""
     commit = expect_commit or decl["commit"]
     d = target_dir(decl)
@@ -243,6 +291,20 @@ def verify(decl: dict, expect_commit: str | None = None, tamper: str | None = No
         problems.append("the runtime source directories hold %d file(s) %s does not track: %s"
                         % (len(extra), commit[:10], ", ".join(sorted(extra)[:5])))
 
+    # THE INSTALL IS THE ONE THAT WAS MADE, re-hashed rather than trusted (see the header).
+    digest, files = install_digest(d, tamper_install)
+    lines.append(("install_entries", str(files)))
+    recorded = stamp.get("install_sha256")
+    if not recorded:
+        lines.append(("install_digest_matches", "unrecorded"))
+        problems.append("the stamp records no install digest: this install predates it and ran "
+                        "with install scripts (Remedy: just materialize-historical-replay)")
+    else:
+        lines.append(("install_digest_matches", "yes" if digest == recorded else "no"))
+        if digest != recorded:
+            problems.append("replay/node_modules differs from the install materialise recorded "
+                            "(Remedy: just materialize-historical-replay)")
+
     # The INSTALL is the declared pin, read from what is installed rather than from the lockfile.
     installed = {}
     scope_dir = os.path.join(d, "replay/node_modules/@aztec")
@@ -299,14 +361,18 @@ def materialize(decl: dict) -> int:
                 dst = os.path.join(tmp, link)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 os.symlink(os.path.realpath(src), dst)
-        # `npm ci` from the commit's own lockfile: the install is a function of the commit.
+        # `npm ci` from the commit's own lockfile: the install is a function of the commit. WITHOUT
+        # install scripts, because this directory is a persistent cache (see the header).
         res = subprocess.run(
-            ["npm", "ci", "--no-audit", "--no-fund"], cwd=os.path.join(tmp, "replay")
+            ["npm", "ci", "--no-audit", "--no-fund", "--ignore-scripts"], cwd=os.path.join(tmp, "replay")
         )
         if res.returncode != 0:
             raise Fatal("npm ci in the historical replay/ failed (rc %d)" % res.returncode)
         with open(os.path.join(tmp, STAMP), "w", encoding="utf-8") as fh:
+            digest, files = install_digest(tmp)
             json.dump({"name": decl["_name"], "commit": decl["commit"],
+                       "install_sha256": digest, "install_entries": files,
+                       "install_scripts": "ignored",
                        "lockfile_sha256": hashlib.sha256(
                            open(os.path.join(tmp, "replay/package-lock.json"), "rb").read()
                        ).hexdigest()}, fh, indent=2)
@@ -322,6 +388,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--name", default="replay_v5")
     ap.add_argument("--expect-commit")
     ap.add_argument("--tamper")
+    ap.add_argument("--tamper-install")
     args = ap.parse_args(argv)
     decl = load_decl(args.name)
     if args.action == "path":
@@ -329,7 +396,7 @@ def main(argv: list[str]) -> int:
         return 0
     if args.action == "materialize":
         return materialize(decl)
-    return 1 if verify(decl, args.expect_commit, args.tamper) else 0
+    return 1 if verify(decl, args.expect_commit, args.tamper, args.tamper_install) else 0
 
 
 if __name__ == "__main__":
