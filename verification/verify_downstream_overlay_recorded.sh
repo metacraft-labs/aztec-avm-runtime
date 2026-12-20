@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# verify_downstream_overlay_recorded — the L1-to-L2 overlay patches are recorded in the carry ledger.
+# verify_downstream_overlay_recorded — the module's downstream patches are recorded in the carry ledger.
 #
-# The published module carries three patches of ours under verification/l7-v6/, applied by the
-# publish anchor (pins.json anchors.cpp_v6_publish), which pins each one's sha256. They are
+# The published module carries seven patches of ours under verification/ (m7, m8, m9, m12 and the
+# L1-to-L2 overlay l7-v6/0001-0003), applied by the publish anchor (pins.json
+# anchors.cpp_v6_publish), which pins each one's sha256. They are
 # downstream by design and never filed upstream, so they are not in the carry set; they are listed
-# in carry/series.json `downstream_overlay` and rendered into CARRY-LEDGER.md. This holds the three
+# in carry/series.json `downstream_overlay` and rendered into CARRY-LEDGER.md. This holds those three
 # places to each other.
 #
 # ARMS
-#   1. every anchor patch under verification/l7-v6/ is listed, with the anchor's sha256, and every
+#   1. every anchor patch under verification/ is listed, with the anchor's sha256, and every
 #      listed patch is an anchor patch whose file on disk has that sha256 (both directions, so the
 #      list can neither miss a patch nor outlive one);
 #   2. CARRY-LEDGER.md carries a row for each listed patch;
@@ -48,7 +49,7 @@ try:
 except (OSError, ValueError, KeyError) as e:
     print("cannot read the inputs: %s" % e, file=sys.stderr); sys.exit(3)
 root = sys.argv[3]
-want = {p["path"]: p["sha256"] for p in anchor if p["path"].startswith("verification/l7-v6/")}
+want = {p["path"]: p["sha256"] for p in anchor if p["path"].startswith("verification/")}
 have = {o["path"]: o["sha256"] for o in series.get("downstream_overlay", {}).get("patches", [])}
 for path in sorted(want):
     if path not in have:
@@ -65,7 +66,7 @@ for path in sorted(have):
     elif hashlib.sha256(open(f, "rb").read()).hexdigest() != have[path]:
         print("file on disk differs from its listed sha256: %s" % path)
 if not want:
-    print("the anchor has no patch under verification/l7-v6/")
+    print("the anchor has no patch under verification/")
 PY
 }
 
@@ -89,12 +90,12 @@ subject="$SERIES"
 out="$(compare "$subject" 2>&1)"; rc=$?
 if [ "$MUTATE" = 0 ]; then
   assert_eq "the comparison ran" "0" "$rc"
-  assert_eq "every L1-to-L2 overlay patch is listed with the anchor's sha256, and nothing else is" "" "$out"
+  assert_eq "every downstream anchor patch is listed with the anchor's sha256, and nothing else is" "" "$out"
   n="$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["downstream_overlay"]["patches"]))' "$SERIES")"
-  assert_eq "…and there are three, so the arm compared something" "3" "$n"
+  assert_eq "…and there are seven, so the arm compared something" "7" "$n"
 else
   assert_true "mutation (an entry dropped) turns arm 1 red: the comparison reports a patch not listed" \
-    str_has_sub "$out" "not listed: verification/l7-v6/"
+    str_has_sub "$out" "not listed: verification/"
 fi
 
 if [ "$MUTATE" = 0 ]; then
@@ -109,7 +110,7 @@ if [ "$MUTATE" = 0 ]; then
   echo "== 3. control: a dropped entry and a changed sha256 are each reported"
   # -------------------------------------------------------------------------
   out="$(compare "$DROPPED" 2>&1)"
-  assert_true "a list with an entry dropped is reported" str_has_sub "$out" "not listed: verification/l7-v6/"
+  assert_true "a list with an entry dropped is reported" str_has_sub "$out" "not listed: verification/"
   out="$(compare "$CHANGED" 2>&1)"
   assert_true "a list with a sha256 changed is reported" str_has_sub "$out" "sha256 differs from the anchor"
 fi

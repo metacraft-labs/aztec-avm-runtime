@@ -197,10 +197,33 @@
       "different: downstream by design, never filed, carried for as long as the runtime needs them.",
       "Each one is applied by the publish anchor (pins.json anchors.cpp_v6_publish), which pins its",
       "sha256; `sha256` here must equal that pin, and verify_downstream_overlay_recorded holds every",
-      "anchor patch under verification/l7-v6/ to this list in both directions.",
-      "The anchor's other downstream test patches (verification/m7, m8, m9, m12) are not listed here yet."
+      "anchor patch under verification/ to this list in both directions. Listed in the anchor's order."
     ],
     "patches": [
+      {
+        "path": "verification/m7/0001-test-vm2-AVM_SIM_TESTS-the-simulation-side-test-suit.patch",
+        "title": "test(vm2): AVM_SIM_TESTS — the simulation-side test suite, buildable for wasm",
+        "sha256": "4475d39c080ef27df4e89abaffb4ec989bca19d2a55f1617381a9671beb63986",
+        "why": "Gives vm2_sim its own test sources behind a default-off option, so upstream's simulation tests build and run for wasm32-wasip1 without the proving stack. Test-only; the module's bytes do not depend on it being on."
+      },
+      {
+        "path": "verification/m8/0001-test-vm2-AVM_DIFFERENTIAL-a-native-versus-wasm-diffe.patch",
+        "title": "test(vm2): AVM_DIFFERENTIAL, a native-versus-wasm differential driver",
+        "sha256": "e1fb5bb78c899fec9c763db4aae10e0b64348805b951cebb8da35a1fef74016f",
+        "why": "One driver built for x86-64 and for wasm32-wasip1 that prints a deterministic transcript (simulation results and world-state roots), so the two targets are compared line for line. Test-only."
+      },
+      {
+        "path": "verification/m9/0001-test-vm2-step-records-the-upstream-ExecutionEvent-sea.patch",
+        "title": "test(vm2): step records, the upstream ExecutionEvent seam, and the timing modes",
+        "sha256": "321a1ff6e8000a5f4cde650e18edca86b7730b6e371365ebe596598e94898265",
+        "why": "Extends the differential driver to compare the per-instruction observer's records, native against wasm, and against upstream's own per-instruction events. Test-only."
+      },
+      {
+        "path": "verification/m12/0001-test-vm2-AVM_REACTOR-a-standalone-avm.wasm-reactor-a.patch",
+        "title": "test(vm2): AVM_REACTOR, a standalone avm.wasm reactor and its msgpack host ABI",
+        "sha256": "8c17b50f544ced31ace8d57baf9d1e002e8cb87cd032d2f8fea8fce62a943631",
+        "why": "The reactor build itself: the default-off option that produces avm.wasm (vm2_sim and world_state_reference, a WASI reactor with an explicit export list and a msgpack host ABI). Upstream ships no standalone wasm simulator, so this is the module the runtime loads."
+      },
       {
         "path": "verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch",
         "title": "test(vm2): record L1-to-L2 message reads and seed the leaves a replay confirmed",
