@@ -10,11 +10,19 @@
 # without a build and without a checkout:
 #
 #   1. SCOPE. The anchor is a second C++ base beside `cpp`, and it must not become a general one:
-#      only pins.json, lib_m12_reactor.sh (m12_tree, the publish tree), this check and PINS.md name
-#      it, no PROVENANCE.md row cites it, and m12_publish_pin is called only from lib_m12_reactor.sh.
-#      The node-host CI job is the fifth: it clones by the anchor's fork and patch-source commits,
-#      written out because a `uses:` input cannot read a file, and asserts them equal to pins.json.
-#      test_l7_v6_sim_tests.sh consumes it through m12_tree.
+#      only the publish tree READS it. A READ is code that resolves the anchor: a non-comment line of
+#      a code file (*.sh, *.bash, *.py, *.mjs, *.js, *.ts, *.yml, *.yaml, Justfile) that subscripts
+#      it (["cpp_v6_publish"]), walks to it (.anchors.cpp_v6_publish), or calls m12_publish_pin,
+#      the reader lib_m12_reactor.sh exports. A CITATION is everything else: docs, manifests,
+#      comments, messages, and those are not restricted. The readers that derive bytes from it are
+#      lib_m12_reactor.sh (m12_tree, the publish tree), the node-host CI job (it clones by the
+#      anchor's commits, written out because a `uses:` input cannot read a file, and asserts them
+#      equal to pins.json) and this check. Tests that compare against it may read it too, each
+#      listed below with its reason, since a pattern cannot tell reading to compare from reading
+#      to build. Every listed file must still read it, so the list cannot outlive what it excuses.
+#      A key assembled at run time (test_release_manifest_matches_pins.py takes it from the
+#      manifest) is not detected; that test compares, it builds nothing. No PROVENANCE.md row
+#      cites the anchor. test_l7_v6_sim_tests.sh consumes it through m12_tree.
 #   2. DIGESTS. Every pinned patch has its pinned sha256: this repository's from the working tree,
 #      codetracer-specs' read out of its object store AT THE PINNED COMMIT (git show), so neither a
 #      moving branch nor a dirty checkout can stand in for it.
@@ -27,15 +35,16 @@
 #      commit AND its working tree is clean (PUBLISH_FORK_NOT_PINNED, PUBLISH_FORK_NOT_CLEAN), shown
 #      on a scratch repository whose commit a scratch copy of pins.json names as the fork pin.
 #   4. NEGATIVE CONTROLS (--mutate): copies of pins.json with one digest changed, with one tree hash
-#      changed, and a copy of the repository listing with one more file naming the anchor, must each
-#      make this check fail.
+#      changed, and a scratch file that READS the anchor added to the scan, must each make this
+#      check fail; a scratch document that only CITES it must not.
 #
 # Light: no build, no checkout, no network. It needs the fork (FORK_ROOT) and the patch-series
 # repository (SPECS_ROOT, default PATCH_SERIES_ROOT: see lib_patch_series.sh) to hold the pinned
 # commits; it refuses by name when they do not.
 #
 # Run: just verify-v6-publish-anchor   (the recipe also runs --mutate)
-# Usage: verify_v6_publish_anchor.sh [--mutate] [--pins <pins.json>] [--extra-consumer <path>]
+# Usage: verify_v6_publish_anchor.sh [--mutate] [--pins <pins.json>] [--extra-consumer <file>]
+#   --extra-consumer scans <file> (any path) as if it were tracked at verification/<its name>.
 set -uo pipefail
 TEST_NAME="verify_v6_publish_anchor"
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -64,6 +73,14 @@ if [ "$MUTATE" = 1 ]; then
   else
     fail "the unmutated check FAILS, so the controls below would prove nothing: $(grep -m1 FAIL "$SCRATCH/baseline.out")"
   fi
+  control_passes() { # <label> <args...>: a case the check must NOT fail on
+    local label="$1"; shift
+    if bash "${BASH_SOURCE[0]}" "$@" >"$SCRATCH/$label.out" 2>&1; then
+      pass "control '$label' leaves the check passing"
+    else
+      fail "control '$label' makes the check FAIL: $(grep -m1 FAIL "$SCRATCH/$label.out")"
+    fi
+  }
   control() { # <label> <args...>
     local label="$1"; shift
     if bash "${BASH_SOURCE[0]}" "$@" >"$SCRATCH/$label.out" 2>&1; then
@@ -85,7 +102,13 @@ PY
   control digest --pins "$SCRATCH/digest.json"
   mutated_pins tree 'a["prepared_tree"]["through_0003"] = "0" * 40' || die "could not write the tree control"
   control tree --pins "$SCRATCH/tree.json"
-  control consumer --extra-consumer "verification/lib_l2_replay.sh"
+  # A new file that READS the anchor outside the allowed readers, and a new one that only cites it.
+  printf '%s\n' '#!/usr/bin/env bash' \
+    "base=\"\$(python3 -c 'import json;print(json.load(open(\"pins.json\"))[\"anchors\"][\"cpp_v6_publish\"][\"commit\"])')\"" \
+    >"$SCRATCH/new_reader.sh"
+  printf '%s\n' '# Notes' 'The module is built from `pins.json` `anchors.cpp_v6_publish`.' >"$SCRATCH/notes.md"
+  control consumer --extra-consumer "$SCRATCH/new_reader.sh"
+  control_passes citation --extra-consumer "$SCRATCH/notes.md"
   finish
   exit
 fi
@@ -108,18 +131,42 @@ field() { printf '%s\n' "$INFO" | sed -n "s/^$1 //p"; }
 BASE="$(field BASE)"; FORK_PIN="$(field FORK)"; SOURCE="$(field SOURCE)"
 
 echo "== 1. scope: only the publish tree reads the anchor"
-NAMERS="$(git -C "$REPO_ROOT" grep -l 'cpp_v6_publish' -- . | LC_ALL=C sort)"
-[ -n "$EXTRA" ] && NAMERS="$(printf '%s\n%s\n' "$NAMERS" "$EXTRA" | LC_ALL=C sort -u)"
-ALLOWED=".github/workflows/avm-wasm.yml
-PINS.md
-pins.json
-verification/lib_m12_reactor.sh
-verification/verify_v6_publish_anchor.sh"
-UNEXPECTED="$(comm -23 <(printf '%s\n' "$NAMERS") <(printf '%s\n' "$ALLOWED"))"
-assert_eq "no file outside the allowed five names anchors.cpp_v6_publish" "" "$UNEXPECTED"
-assert_contains "lib_m12_reactor.sh does read it" "verification/lib_m12_reactor.sh" "$NAMERS"
-CALLERS="$(git -C "$REPO_ROOT" grep -l 'm12_publish_pin' -- . | grep -v '^verification/verify_v6_publish_anchor.sh$' | LC_ALL=C sort)"
-assert_eq "m12_publish_pin is called only from lib_m12_reactor.sh" "verification/lib_m12_reactor.sh" "$CALLERS"
+# Each allowed reader with the reason it may read. Readers that derive bytes first, then tests that
+# compare against the anchor.
+ALLOWED_READERS="verification/lib_m12_reactor.sh	m12_tree: prepares the published tree from it (derives bytes)
+.github/workflows/avm-wasm.yml	the node-host job: clones by its commits and asserts them equal to pins.json
+verification/verify_v6_publish_anchor.sh	this check
+verification/verify_downstream_overlay_recorded.sh	test: compares the carry ledger's downstream list to its patch digests
+verification/verify_wasi_shim_reuse_decision_recorded.sh	test: reads the fork at its base commit, where the shipped module is built from"
+READS="$(python3 - "$REPO_ROOT" "$EXTRA" <<'PY'
+import os, re, subprocess, sys
+root, extra = sys.argv[1], sys.argv[2]
+ACCESS = re.compile(r"""\[\s*["']cpp_v6_publish["']\s*\]|\.anchors\.cpp_v6_publish\b|\bm12_publish_pin\b""")
+COMMENT = re.compile(r"^\s*(#|//|\*|/\*)")
+CODE = (".sh", ".bash", ".py", ".mjs", ".js", ".ts", ".yml", ".yaml")
+files = [(f, os.path.join(root, f)) for f in subprocess.run(
+    ["git", "-C", root, "ls-files"], capture_output=True, text=True, check=True).stdout.split("\n") if f]
+if extra:
+    files.append(("verification/" + os.path.basename(extra), extra))
+out = set()
+for rel, path in files:
+    if "node_modules/" in rel or not (rel.endswith(CODE) or os.path.basename(rel) == "Justfile"):
+        continue
+    try:
+        text = open(path, encoding="utf-8").read()
+    except (OSError, UnicodeDecodeError) as e:
+        sys.exit("cannot read %s: %s" % (rel, e))
+    if any(ACCESS.search(l) and not COMMENT.match(l) for l in text.split("\n")):
+        out.add(rel)
+print("\n".join(sorted(out)))
+PY
+)" || die "the scan for reads of the anchor did not run"
+ALLOWED="$(printf '%s\n' "$ALLOWED_READERS" | cut -f1 | LC_ALL=C sort)"
+UNEXPECTED="$(comm -23 <(printf '%s\n' "$READS") <(printf '%s\n' "$ALLOWED"))"
+assert_eq "no code outside the allowed readers reads anchors.cpp_v6_publish (citations are free)" "" "$UNEXPECTED"
+STALE="$(comm -13 <(printf '%s\n' "$READS") <(printf '%s\n' "$ALLOWED"))"
+assert_eq "every allowed reader still reads it, so the list cannot outlive what it excuses" "" "$STALE"
+assert_contains "lib_m12_reactor.sh does read it" "verification/lib_m12_reactor.sh" "$READS"
 assert_eq "no PROVENANCE.md row cites the publish anchor" 0 "$(grep -c 'cpp_v6_publish' "$REPO_ROOT/PROVENANCE.md" 2>/dev/null || true)"
 
 echo "== 2. every pinned patch has its pinned digest"
