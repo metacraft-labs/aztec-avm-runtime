@@ -108,7 +108,10 @@
               # Utilities the spike scripts and bootstrap.sh reach for.
               pkgs.git
               pkgs.jq
-              pkgs.python3
+              # PyYAML for `verification/ci_app_credential_scan.py`, which PARSES the workflows
+              # rather than grepping them: quoting, inline mappings and anchors are resolved the
+              # way the Actions runner resolves them, so none of them can hide an App credential.
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
               pkgs.gnused
               pkgs.parallel
 
