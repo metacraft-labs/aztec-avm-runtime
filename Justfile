@@ -3372,6 +3372,32 @@ verify-l7-negative-controls:
     node verification/test_l7_negative_controls.mjs || exit $?
     node verification/test_l7_negative_controls.mjs --mutate
 
+# L7's offline checks in one: the decision over the node's answer (seed test), the refusal by name
+# (refusal test), P1 over both captured bridge claims (converged round), N1-N3 and N5 over the
+# captures, and R3 at the module's export, each with its mutations. Every leg runs and the recipe
+# fails if any did. The reactor-level R1/R2 need a build and are not here.
+# AVM_WASM_PATH=<module with the overlay> AVM_WASM_NO_OVERLAY_PATH=<module without it> just verify-l7
+verify-l7:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    for v in AVM_WASM_PATH AVM_WASM_NO_OVERLAY_PATH; do
+      if [ -z "${!v:-}" ] || [ ! -f "${!v}" ]; then
+        echo "verify-l7: $v names no module (${!v:-unset})." >&2
+        exit 2
+      fi
+    done
+    failed=()
+    for r in verify-l2-l1-to-l2-seed verify-l2-l1-to-l2-refusal verify-l7-converged-round \
+             verify-l7-negative-controls verify-l7-seed-export; do
+      echo "== $r"
+      just "$r" || failed+=("$r")
+    done
+    if [ ${#failed[@]} -gt 0 ]; then
+      echo "verify-l7: FAILED: ${failed[*]}" >&2
+      exit 1
+    fi
+    echo "verify-l7: all legs pass"
+
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
 verify-l2-hydration-bound:
