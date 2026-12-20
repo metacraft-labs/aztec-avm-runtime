@@ -54,7 +54,9 @@ if [ "${1:-}" = "--mutate" ]; then
   sed 's/^  tc_cargo_path "\$tcpath"$/  printf '"'"'%s\\n'"'"' "$tcpath"/' "$LIB" >"$S/unwired.sh"
   # Not Linux-only: the uname test always succeeds.
   sed 's/"\$(uname -s 2>\/dev\/null)" = Linux/true/' "$LIB" >"$S/any-host.sh"
-  for m in unwired any-host; do
+  # CI takes the runner's repro: the GitHub Actions guard is gone.
+  sed 's/ \&\& \[ "\${GITHUB_ACTIONS:-}" != true \]//' "$LIB" >"$S/ci-path.sh"
+  for m in unwired any-host ci-path; do
     if cmp -s "$LIB" "$S/$m.sh"; then
       fail "mutation '$m' changed nothing: the text it targets is gone from $LIB"
       continue
@@ -109,7 +111,7 @@ ensure_on() {
   local host="$1" rbin="$2"; shift 2
   ( PATH="$S/$host${rbin:+:$rbin}:$S/base"
     export RUSTUP_HOME="$S/rustup-home" CARGO_HOME="$S/cargo-home"
-    unset REPRO_CARGO_SHIM_DIR
+    unset REPRO_CARGO_SHIM_DIR GITHUB_ACTIONS
     for kv in "$@"; do export "${kv?}"; done
     tc_rust_ensure 1.2.3 )
 }
@@ -133,10 +135,24 @@ assert_eq "REPRO_CARGO_SHIM_DIR without an executable cargo: shim off, prefix un
 assert_eq "REPRO_CARGO_SHIM_DIR empty: the same as unset" \
   "$SHIM:$S/tc" "$(ensure_on linux "$S/new/bin" REPRO_CARGO_SHIM_DIR=)"
 
+# In CI the shim never comes from the runner's PATH: only an explicit REPRO_CARGO_SHIM_DIR turns it on.
+assert_eq "CI (GITHUB_ACTIONS=true), shim beside the repro on PATH: NOT taken, prefix unchanged" \
+  "$S/tc" "$(ensure_on linux "$S/new/bin" GITHUB_ACTIONS=true)"
+assert_eq "CI, repro on PATH through a profile symlink: NOT taken either" \
+  "$S/tc" "$(ensure_on linux "$S/profile/bin" GITHUB_ACTIONS=true)"
+assert_eq "CI, REPRO_CARGO_SHIM_DIR names a (pinned) shim: taken" \
+  "$S/optin:$S/tc" "$(ensure_on linux "$S/new/bin" GITHUB_ACTIONS=true REPRO_CARGO_SHIM_DIR="$S/optin")"
+assert_eq "GITHUB_ACTIONS set to something other than true: the workstation lookup applies" \
+  "$SHIM:$S/tc" "$(ensure_on linux "$S/new/bin" GITHUB_ACTIONS=false)"
+# No workflow may hand the shim a directory derived from the runner's PATH.
+wf_hits="$(grep -nE 'REPRO_CARGO_SHIM_DIR.*(command -v|which |type -p|\$PATH|\$\{PATH)' \
+  "$VERIFY_DIR"/../.github/workflows/*.yml 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')"
+assert_eq "no workflow derives REPRO_CARGO_SHIM_DIR from PATH" "" "$wf_hits"
+
 ( PATH="$S/darwin:$S/base"; REPRO_CARGO_SHIM_DIR="$S/nowhere" tc_cargo_path "" >/dev/null )
 assert_eq "tc_cargo_path never fails, even with nothing to add" 0 "$?"
 assert_eq "tc_cargo_path with an empty prefix prints the shim alone" \
-  "$SHIM" "$( PATH="$S/linux:$S/new/bin:$S/base"; unset REPRO_CARGO_SHIM_DIR; tc_cargo_path "" )"
+  "$SHIM" "$( PATH="$S/linux:$S/new/bin:$S/base"; unset REPRO_CARGO_SHIM_DIR GITHUB_ACTIONS; tc_cargo_path "" )"
 
 # --- the real shim, end to end ----------------------------------------------------------------
 real="${REPRO_CARGO_SHIM_REAL:-}"

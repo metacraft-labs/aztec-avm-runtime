@@ -450,9 +450,15 @@ EOF
 # the shim is verified byte-identical on macOS. REPRO_CARGO_SHIM_DIR names the directory explicitly
 # and opts in on any host; one without an executable `cargo` turns the shim off. REPRO_CARGO_RECORD=0
 # switches recording off at run time, inside the shim.
+#
+# NEVER FROM A CI RUNNER'S PATH. Under GitHub Actions (GITHUB_ACTIONS=true) the `repro` on PATH is
+# whatever the runner image carries, not a build any pin names, and its shim would run every cargo
+# in the job. This repository's flake pins no Reprobuild, so CI has no pinned shim to name: there
+# the PATH lookup is skipped and the shim is off unless REPRO_CARGO_SHIM_DIR names a pinned store
+# path explicitly. test_cargo_shim_on_toolchain_path asserts it, with a mutation that removes it.
 tc_cargo_path() {
   local prefix="$1" dir="${REPRO_CARGO_SHIM_DIR:-}" repro
-  if [ -z "$dir" ] && [ "$(uname -s 2>/dev/null)" = Linux ]; then
+  if [ -z "$dir" ] && [ "${GITHUB_ACTIONS:-}" != true ] && [ "$(uname -s 2>/dev/null)" = Linux ]; then
     if repro="$(command -v repro 2>/dev/null)" && repro="$(readlink -f "$repro" 2>/dev/null)"; then
       dir="$(dirname "$(dirname "$repro")")/libexec/repro-cargo-shim"
     fi
