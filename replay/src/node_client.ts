@@ -48,7 +48,8 @@
 // comparison, not a string. `test_node_client_refusals_distinguishable` asserts the unwrapping
 // works AND that a successful fetch returns, so the mechanism is measured in both directions.
 
-import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import type { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import { boundedJsonRpcFetch } from './bounded_rpc_fetch.ts';
 import type { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 import { createAztecNodeClient } from '@aztec-labs/stdlib/interfaces/client';
 import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client';
@@ -229,7 +230,8 @@ export type ReplayNodeClientOptions = {
   url: string;
   /** Defaults to the pin. A caller passing `{}` is opting OUT of the version check, loudly. */
   expectedProtocolVersion?: Partial<ComponentsVersions>;
-  /** Upstream's `JsonRpcFetch` shape. Defaults to `defaultFetch` with no retries. */
+  /** Upstream's `JsonRpcFetch` shape. Defaults to `boundedJsonRpcFetch()`: upstream's `defaultFetch`
+   *  with no retries, bounded in time (60 s) and answer size (`bounded_rpc_fetch.ts`). */
   fetchImpl?: typeof defaultFetch;
 };
 
@@ -298,7 +300,8 @@ export function createReplayNodeClient(options: ReplayNodeClientOptions): Replay
   // foreign `bb` would make every body it fetches fail to decode (bb_binary.ts).
   assertNoForeignBbBinary();
   const expected = options.expectedProtocolVersion ?? PINNED_PROTOCOL_VERSION;
-  const fetchImpl = options.fetchImpl ?? defaultFetch;
+  // BOUNDED by default: upstream's `defaultFetch` has no timeout (`bounded_rpc_fetch.ts`).
+  const fetchImpl = options.fetchImpl ?? boundedJsonRpcFetch();
 
   const observed: ObservedVersionHeaders = {};
 

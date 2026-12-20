@@ -27,6 +27,7 @@
 # and, added with the fix it guards (exact leaf indexes, 2026-12-20):
 #
 #   test_leaf_index_is_exact                       replay/src/leaf_index.ts            verify-replay-working-tree
+#   test_historical_replay_guards                  tools/historical_replay.py          verify-replay-working-tree
 #
 # Every gate here runs its checks from a loop as `verification/<check>.sh`, and these three are
 # `.mjs`, so no loop picked them up and no recipe named them. The third had a second gap on top of
@@ -116,6 +117,7 @@ OWNED = [
     ("test_hydration_bound_lets_a_long_run_converge", "verify-l2-hydration-bound", "verify-replay-working-tree"),
     ("test_replay_budget_refuses_a_slow_run", "verify-l2-replay-budget", "verify-replay-working-tree"),
     ("test_leaf_index_is_exact", "verify-l2-leaf-index", "verify-replay-working-tree"),
+    ("test_historical_replay_guards", "verify-historical-guards", "verify-replay-working-tree"),
     ("test_l1_to_l2_message_seed_decides_by_node", "verify-l2-l1-to-l2-seed", "verify-replay-working-tree"),
 ]
 REFUSAL_TEST, REFUSAL_RECIPE, REPLAY_GATE = OWNED[0]

@@ -115,9 +115,12 @@ export {
 } from './historical_state.ts';
 
 export { LeafIndexMalformed, exactLeafIndex } from './leaf_index.ts';
+export { NODE_RPC_MAX_BYTES, NODE_RPC_TIMEOUT_MS, boundedJsonRpcFetch } from './bounded_rpc_fetch.ts';
 
 export {
   DEEPEST_MEASURED_REPLAY_MS,
+  DEFAULT_BLOCK_BUDGET_MS,
+  parseBlockBudgetSeconds,
   DEFAULT_REPLAY_BUDGET_MS,
   checkReplayBudget,
   parseBudgetSeconds,

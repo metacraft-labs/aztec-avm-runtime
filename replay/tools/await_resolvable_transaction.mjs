@@ -43,7 +43,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import { boundedJsonRpcFetch } from '../src/bounded_rpc_fetch.ts';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
 import { admittedOf, createReplayNodeClient, fetchSettledTransaction, resolveContractArtifact }
@@ -73,7 +73,7 @@ if (!modulePath || !ctWriterPath) {
 }
 
 await mkdir(outDir, { recursive: true });
-const client = createReplayNodeClient({ url, fetchImpl: defaultFetch });
+const client = createReplayNodeClient({ url, fetchImpl: boundedJsonRpcFetch() });
 const providers = liveChainProviders({ chain });
 const loaders = await artifactLoaders();
 

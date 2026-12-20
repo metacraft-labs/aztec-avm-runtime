@@ -61,7 +61,8 @@ import {
   type ReplayAvmHost,
   type ReplayOutcome,
 } from './replay_execution.ts';
-import { IntraBlockPredecessorsUnavailable, type HistoricalStateSource } from './historical_state.ts';
+import { IntraBlockPredecessorsUnavailable, ReplayBudgetExceeded, type HistoricalStateSource } from './historical_state.ts';
+import { DEFAULT_BLOCK_BUDGET_MS, DEFAULT_REPLAY_BUDGET_MS, replayBudgetElapsedMs, startReplayBudget } from './replay_budget.ts';
 import {
   buildIntraBlockOverlay,
   intraBlockBodyFrom,
@@ -184,7 +185,10 @@ export type BlockPassReport = {
   readonly boundary:
     | { readonly status: 'consistent'; readonly report: BoundaryReport }
     | { readonly status: 'inconsistent'; readonly refusalKind: string; readonly detail: string; readonly checks: readonly string[] }
-    | { readonly status: 'body-unavailable'; readonly detail: string };
+    | { readonly status: 'body-unavailable'; readonly detail: string }
+    // The block's effects could not be read into a body (a field the overlay cannot decode).
+    // Like 'inconsistent', it refuses every transaction after the first; the first still replays.
+    | { readonly status: 'body-malformed'; readonly refusalKind: string; readonly detail: string };
   readonly checkedByC1: number;
   readonly uncheckedLinks: number;
 };
@@ -360,6 +364,14 @@ export type BlockPassOptions = {
    * unaffected: they come from the block body, not from transaction bodies.
    */
   readonly bodyRefusals?: ReadonlyMap<string, unknown>;
+  /** Each transaction's own wall-clock budget, in milliseconds (default `DEFAULT_REPLAY_BUDGET_MS`). */
+  readonly budgetMs?: number;
+  /** The whole block's budget, in milliseconds (default `DEFAULT_BLOCK_BUDGET_MS`): each replay
+   *  gets its own budget or what is left of the block's, whichever is less, and a transaction
+   *  reached once it is spent is refused `ReplayBudgetExceeded` without a replay. */
+  readonly blockBudgetMs?: number;
+  /** The budgets' clock. Injected by tests; `performance.now()` otherwise. */
+  readonly clock?: { readonly now?: () => number; readonly cpuNowMs?: () => number | null };
 };
 
 /**
@@ -395,11 +407,24 @@ export async function replayBlockPass(
     boundary = { status: 'body-unavailable', detail };
     blockRefusal = new IntraBlockPredecessorsUnavailable('(each transaction after the first)', n, -1, detail);
   } else {
-    body = intraBlockBodyFrom({
-      blockNumber: n, txEffects: options.effects,
-      parentState: parent.header.state as unknown as StateReferenceLike, blockState: options.blockState,
-    });
+    // ONE BAD FIELD IS A BLOCK-LEVEL REFUSAL, NOT A LOST BLOCK. Building the body was outside the
+    // guard below, so a field it could not read (an effect it cannot decode) threw out of the
+    // whole pass and no transaction of the block was even recorded. It now refuses the k > 0
+    // rows by name, as an inconsistent body does, and the first transaction, which needs no
+    // overlay, is still replayed.
     try {
+      body = intraBlockBodyFrom({
+        blockNumber: n, txEffects: options.effects,
+        parentState: parent.header.state as unknown as StateReferenceLike, blockState: options.blockState,
+      });
+    } catch (err) {
+      blockRefusal = err;
+      boundary = { status: 'body-malformed', refusalKind: kindOf(err), detail: messageOf(err) };
+    }
+    if (body === undefined) {
+      // `boundary` was set in the catch above; restated for the type checker's flow analysis.
+      boundary ??= { status: 'body-malformed', refusalKind: 'unknown', detail: 'no body was built' };
+    } else try {
       verified = await verifyIntraBlockBody(client, body);
       boundary = { status: 'consistent', report: verified.report };
     } catch (err) {
@@ -409,6 +434,8 @@ export async function replayBlockPass(
     }
   }
 
+  // THE BLOCK'S BUDGET starts here, with the first transaction's turn.
+  const blockBudget = startReplayBudget(options.blockBudgetMs ?? DEFAULT_BLOCK_BUDGET_MS, options.clock ?? {});
   const limit = options.maxTransactions ?? options.effects.length;
   for (const [index, effect] of options.effects.entries()) {
     if (outcomes.length >= limit) break;
@@ -446,6 +473,16 @@ export async function replayBlockPass(
 
     const bodyRefusal = options.bodyRefusals?.get(base.txHash.toLowerCase());
     if (bodyRefusal !== undefined) { refused(bodyRefusal); continue; }
+
+    // THIS TRANSACTION'S SHARE OF THE BLOCK'S BUDGET, started before its fetches so they count.
+    const blockLeftMs = blockBudget.budgetMs - replayBudgetElapsedMs(blockBudget);
+    if (blockLeftMs < 1000) {
+      refused(new ReplayBudgetExceeded(base.txHash, blockBudget.budgetMs, replayBudgetElapsedMs(blockBudget), 0,
+        `before its replay started: block ${n}'s budget was spent on the transactions before it`, null));
+      continue;
+    }
+    const txBudget = startReplayBudget(Math.min(options.budgetMs ?? DEFAULT_REPLAY_BUDGET_MS, blockLeftMs),
+      options.clock ?? {});
 
     // Finding 5's row: does this transaction deploy a contract it calls? Known once its BODY is in
     // hand, which is the first call `fetchSettledTransaction` makes; the body is observed on its
@@ -485,7 +522,7 @@ export async function replayBlockPass(
     let outcome: ReplayOutcome;
     try {
       outcome = await replaySettledTransaction(host, source, settled, encodeInputs,
-        { l1ToL2MessageSource: client, ...(intraBlock === undefined ? {} : { intraBlock }) });
+        { l1ToL2MessageSource: client, budget: txBudget, ...(intraBlock === undefined ? {} : { intraBlock }) });
     } catch (err) {
       // ISOLATED: the block continues. The row says which transaction and why.
       refusedAfterFetch(err);

@@ -52,7 +52,7 @@ import './runtime_crash_guard.mjs';
 
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import { boundedJsonRpcFetch } from '../src/bounded_rpc_fetch.ts';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
 import {
@@ -225,7 +225,7 @@ if (fixturePath) {
   const fetchBody = createBodyFetcher({
     getNodeInfo: () => client.getNodeInfo(), bodyStore: bodyStoreArg, bodyFile, calls: bodyStoreCalls,
   });
-  const counted = countingFetch(defaultFetch);
+  const counted = countingFetch(boundedJsonRpcFetch());
   client = createReplayNodeClient({
     url,
     fetchImpl: recordingFetch(
@@ -427,7 +427,9 @@ if (ctOut) {
   // THE STEP PASS. The hydration pass ran with `collectHints` on and therefore produced NO step
   // stream — see RECORDING_PASS_REASON. This runs the same seed again with the flags the other way
   // round, and REFUSES if the two passes do not describe the same execution.
-  const pass = await recordingPass(host, settled, outcome, encodeRecordingInputs);
+  // The budget is checked again after this simulation (`recordingPass`), before the container is
+  // written, so a refusal leaves nothing behind that looks like a trace.
+  const pass = await recordingPass(host, settled, outcome, encodeRecordingInputs, { budget });
   console.error(`replay: step pass — ${pass.steps?.length ?? 'NULL'} step(s), revertCode `
     + `${pass.revertCode}, ${pass.verdict.matched}/${pass.verdict.comparisons.length} matched, `
     + 'and it agrees with the hydration pass');

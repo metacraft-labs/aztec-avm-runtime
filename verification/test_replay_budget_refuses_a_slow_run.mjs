@@ -24,7 +24,13 @@
 //      round, is refused for TIME before it reaches DEFAULT_MAX_ROUNDS);
 //   7. the default is 1200 s, at least the slowest measured converging replay (902 s), and tighter
 //      than the round bound's worst case (64 rounds x 30 s);
-//   8. a budget that is not a positive whole number is refused, at the CLI and in the library.
+//   8. a budget that is not a positive whole number is refused, at the CLI and in the library;
+//   9. the RECORDING simulation is checked too: a converged replay whose recording pass runs past
+//      the budget is refused there, with no recording returned (control: inside it, returned);
+//  10. the node's JSON-RPC transport is bounded: a node that never answers is refused within the
+//      timeout (and surfaces through the real client as NodeUnreachable), an answer over the size
+//      limit is refused, a 4xx is upstream's NoRetryError, a normal answer is returned as
+//      upstream returns it, and the client uses the bounded transport by default.
 import assert from 'node:assert/strict';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,7 +39,10 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const mod = (p) => import(pathToFileURL(join(root, p)).href);
 const exec = await mod('replay/src/replay_execution.ts');
 const budgetMod = await mod('replay/src/replay_budget.ts');
-const { replaySettledTransaction, DEFAULT_MAX_ROUNDS } = exec;
+const { replaySettledTransaction, recordingPass, DEFAULT_MAX_ROUNDS } = exec;
+const rpc = await mod('replay/src/bounded_rpc_fetch.ts');
+const { createReplayNodeClient } = await mod('replay/src/index.ts');
+const { readFileSync } = await import('node:fs');
 const { DEFAULT_REPLAY_BUDGET_MS, DEEPEST_MEASURED_REPLAY_MS, startReplayBudget, parseBudgetSeconds } = budgetMod;
 
 const ROUND_MS = 30_000;
@@ -182,6 +191,64 @@ await arm('8. a budget that is not a positive whole number is refused', async ()
     assert.throws(() => startReplayBudget(bad, fakeClock), RangeError, `budget ${bad} was accepted`);
   }
 });
+
+await arm('9. the recording simulation is checked against the budget too', async () => {
+  const host = hostNeeding(1);
+  const { outcome } = await attempt(host, sourceTaking(0), { budget: startReplayBudget(DEFAULT_REPLAY_BUDGET_MS, fakeClock) });
+  assert.ok(outcome !== undefined, 'the replay itself converged');
+  // The replay is done; the budget has 1 s left, and the recording pass's instance costs 30 s.
+  const tight = startReplayBudget(clock + 1000, fakeClock);
+  Object.assign(tight, { startedAtMs: 0, budgetMs: clock + 1000 });
+  let thrown;
+  try { await recordingPass(host, settled, outcome, encode, { budget: tight }); } catch (e) { thrown = e; }
+  assert.equal(thrown?.name, 'ReplayBudgetExceeded', `threw ${thrown?.name}: ${thrown?.message}`);
+  assert.match(thrown.phase, /after the recording simulation/);
+  const roomy = startReplayBudget(DEFAULT_REPLAY_BUDGET_MS, fakeClock);
+  const pass = await recordingPass(host, settled, outcome, encode, { budget: roomy });
+  assert.equal(pass.revertCode, outcome.revertCode, 'control: inside the budget the recording is returned');
+});
+
+await arm('10. the node JSON-RPC transport is bounded in time and size', async () => {
+  // `AbortSignal.timeout` arms an UNREF'D timer: a real request's socket keeps the process alive
+  // until it fires, and a stub `fetch` holds no socket, so this arm keeps the loop alive itself.
+  const keepAlive = setInterval(() => {}, 1000);
+  try { await arm10(); } finally { clearInterval(keepAlive); }
+});
+
+async function arm10() {
+  const hang = (_u, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')));
+  });
+  const t0 = Date.now();
+  let e1;
+  try { await rpc.boundedJsonRpcFetch({ timeoutMs: 200, fetchImpl: hang })('http://node.invalid', { id: 1 }); } catch (e) { e1 = e; }
+  assert.match(String(e1?.message), /did not answer within 200 ms/);
+  assert.ok(Date.now() - t0 < 5000, `waited ${Date.now() - t0} ms`);
+  const big = async () => new Response('{}', { status: 200, headers: { 'content-length': String(1e9) } });
+  let e2;
+  try { await rpc.boundedJsonRpcFetch({ fetchImpl: big, maxBytes: 1000 })('http://node.invalid', {}); } catch (e) { e2 = e; }
+  assert.match(String(e2?.message), /over this client's limit/);
+  const bad = async () => new Response(JSON.stringify({ error: { message: 'no' } }), { status: 404 });
+  let e3;
+  try { await rpc.boundedJsonRpcFetch({ fetchImpl: bad })('http://node.invalid', {}); } catch (e) { e3 = e; }
+  // Upstream's class does not set `name`, so it is told apart by its constructor, as `retry` does.
+  assert.equal(e3?.constructor?.name, 'NoRetryError', `threw ${e3?.constructor?.name}`);
+  const ok = async () => new Response(JSON.stringify({ jsonrpc: '2.0', id: 1, result: 7 }), { status: 200 });
+  const got = await rpc.boundedJsonRpcFetch({ fetchImpl: ok })('http://node.invalid', { id: 1 });
+  assert.deepEqual(got.response, { jsonrpc: '2.0', id: 1, result: 7 });
+  assert.equal(rpc.NODE_RPC_TIMEOUT_MS, 60000);
+  // Through the real client: the hang surfaces as NodeUnreachable, not as a wait.
+  const client = createReplayNodeClient({ url: 'http://node.invalid',
+    fetchImpl: rpc.boundedJsonRpcFetch({ timeoutMs: 200, fetchImpl: hang }) });
+  let e4;
+  try { await client.getBlockNumber(); } catch (e) { e4 = e; }
+  let c = e4; while (c && c.name !== 'NodeUnreachable') c = c.cause ?? c.data;
+  assert.ok(c?.name === 'NodeUnreachable' || /NodeUnreachable|did not answer/.test(String(e4?.message)),
+    `the hang surfaced as ${e4?.name}: ${String(e4?.message).slice(0, 160)}`);
+  // And it is the client's DEFAULT: upstream's unbounded defaultFetch is not what it falls back to.
+  const src = readFileSync(join(root, 'replay/src/node_client.ts'), 'utf8');
+  assert.match(src, /const fetchImpl = options\.fetchImpl \?\? boundedJsonRpcFetch\(\);/);
+}
 
 console.log(failed === 0 ? 'test_replay_budget_refuses_a_slow_run: all arms pass'
   : `test_replay_budget_refuses_a_slow_run: ${failed} arm(s) FAILED`);

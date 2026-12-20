@@ -954,10 +954,17 @@ export async function recordingPass(
   settled: SettledTransaction,
   hydrated: ReplayOutcome,
   encodeForRecording: (settled: SettledTransaction) => Uint8Array,
+  options: { readonly budget?: ReplayBudget } = {},
 ): Promise<RecordingPass> {
   const instance = await host.freshInstance();
   await applySeed(instance, settled, hydrated.seed);
   const outcome = instance.simulate(encodeForRecording(settled));
+  // THE BUDGET, AFTER THE RECORDING SIMULATION TOO: it is one more full simulation, so a replay
+  // that converged inside its budget can still run past it here. Checked before anything is
+  // compared or returned, so a refusal leaves no recording behind.
+  if (options.budget !== undefined) {
+    checkReplayBudget(options.budget, settled.txHash, hydrated.rounds.length, 'after the recording simulation');
+  }
   const stats = (outcome.result['stats'] ?? {}) as Record<string, unknown>;
   const instructionsExecuted = Number(stats['total_instructions_executed'] ?? -1);
   const verdict = compareToPublishedEffects(settled, outcome);

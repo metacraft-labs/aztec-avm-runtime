@@ -35,9 +35,9 @@ import './runtime_crash_guard.mjs';
 
 import { readFile } from 'node:fs/promises';
 
-import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import { boundedJsonRpcFetch } from '../src/bounded_rpc_fetch.ts';
 
-import {
+import { parseBudgetSeconds, parseBlockBudgetSeconds,
   INTRA_BLOCK_CONTROLS,
   createReplayNodeClient,
   readReplayableWindow,
@@ -64,6 +64,15 @@ const url = arg('url');
 const modulePath = arg('module', process.env.AVM_WASM_PATH);
 const control = arg('control');
 const json = argv.includes('--json');
+// THE BUDGETS: `--budget-s` per transaction (default 1200) and `--block-budget-s` per block
+// (default 3600); see `replay/src/replay_budget.ts`. A bad value is refused, never defaulted.
+let budgetMs, blockBudgetMs;
+try {
+  budgetMs = parseBudgetSeconds(arg('budget-s'));
+  blockBudgetMs = parseBlockBudgetSeconds(arg('block-budget-s'));
+} catch (err) {
+  die(err.message);
+}
 if (!url) die('--url <rpc> is required');
 if (!modulePath) die('--module <avm.wasm> (or AVM_WASM_PATH) is required');
 if (control !== undefined && !INTRA_BLOCK_CONTROLS.includes(control)) {
@@ -89,7 +98,7 @@ const window = await readReplayableWindow(client);
 /** Every body-store GET this run made, and what each one was (body_store.mjs). */
 const bodyStoreCalls = { gets: 0, verified: 0, outcomes: [] };
 const bodyStore = bodyStoreArg === undefined ? undefined : createBlockBodyCache({
-  inner: defaultFetch,
+  inner: boundedJsonRpcFetch(),
   makeClient: (fetchImpl) => createReplayNodeClient({ url, fetchImpl }),
   fetchBody: createBodyFetcher({
     getNodeInfo: () => client.getNodeInfo(), bodyStore: bodyStoreArg, calls: bodyStoreCalls,
@@ -99,7 +108,7 @@ const bodyStore = bodyStoreArg === undefined ? undefined : createBlockBodyCache(
 });
 
 const { passes, unreadable } = await replayBlocks({
-  client, host, blocks, window, ...(control === undefined ? {} : { control }),
+  client, host, blocks, window, budgetMs, blockBudgetMs, ...(control === undefined ? {} : { control }),
   ...(bodyStore === undefined ? {} : { bodyStore }),
 });
 

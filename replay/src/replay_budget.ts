@@ -31,6 +31,24 @@ import { ReplayBudgetExceeded } from './historical_state.ts';
 /** The default budget, in milliseconds: 1200 s. See the header for the measurement behind it. */
 export const DEFAULT_REPLAY_BUDGET_MS = 1_200_000;
 
+/** THE BUDGET OF ONE BLOCK'S REPLAYS TOGETHER: 3600 s, three full per-transaction budgets. A
+ *  block's transactions are replayed one after another, so without it a block of N slow ones
+ *  would take N x 1200 s. Each replay gets its own budget or what is left of the block's,
+ *  whichever is less, and a transaction reached after the block's is spent is refused
+ *  (`ReplayBudgetExceeded`) without a replay. blocktracer's producers apply the same default. */
+export const DEFAULT_BLOCK_BUDGET_MS = 3_600_000;
+
+/** Parse a command-line BLOCK budget in whole seconds (`--block-budget-s`), as
+ *  `parseBudgetSeconds` parses the per-transaction one. `undefined` means the default. */
+export function parseBlockBudgetSeconds(raw: string | undefined): number {
+  if (raw === undefined) return DEFAULT_BLOCK_BUDGET_MS;
+  if (!/^[0-9]+$/.test(raw) || Number(raw) <= 0 || !Number.isSafeInteger(Number(raw) * 1000)) {
+    throw new RangeError(`--block-budget-s must be a positive whole number of seconds, got '${raw}'. `
+      + `The default is ${DEFAULT_BLOCK_BUDGET_MS / 1000} s.`);
+  }
+  return Number(raw) * 1000;
+}
+
 /** The slowest converging replay measured (aztec mainnet, 2026-12-19), in milliseconds. */
 export const DEEPEST_MEASURED_REPLAY_MS = 902_000;
 

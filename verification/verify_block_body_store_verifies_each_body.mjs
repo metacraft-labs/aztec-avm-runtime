@@ -46,6 +46,12 @@
 //      stream is cancelled near the limit rather than read to its end.
 //  13. `verified` counts bodies that PASSED verification: with one body refused, it is 3 of 4 (it
 //      used to count every HTTP 200, before the check).
+//  16. ONE BAD FIELD IN THE BLOCK'S EFFECTS (a nullifier that is not a field) used to throw out of
+//      the whole block pass. It is now boundary `body-malformed`: the first transaction, which
+//      needs no overlay, still reaches its replay, and every later one is refused by name.
+//  15. A BLOCK'S BUDGET: with the block's budget already spent (under a second), every transaction
+//      is refused `replay-budget-exceeded` before its replay, and none reaches it; the default
+//      budget is arm 1, where all four do.
 //  14. One body whose decode throws something other than `BodyStoreRefused` refuses THAT
 //      transaction as `malformed`, with the error's name, and the block's other bodies are still
 //      served. It used to propagate and end the whole block's prefetch. The arm drives the generic
@@ -114,7 +120,7 @@ const prunedNode = () => {
 };
 
 /** The stub node: the block, its parent, the chain model's witnesses; `getTxEffect` is a marker. */
-function stubNode() {
+function stubNode(blockEffects = effects) {
   const reached = [];
   const { source } = chainModel(effects);
   const node = {
@@ -123,7 +129,7 @@ function stubNode() {
     async getNodeInfo() { return NODE_INFO; },
     async getBlock(n, opts) {
       if (Number(n) !== N || opts?.includeTransactions !== true) throw new Error(`stubNode: getBlock(${n})`);
-      return { header: { state: blockState }, body: { txEffects: effects } };
+      return { header: { state: blockState }, body: { txEffects: blockEffects } };
     },
     async getBlockData(b) {
       if (Number(b) !== N - 1) throw new Error(`stubNode: getBlockData(${b})`);
@@ -139,8 +145,8 @@ function stubNode() {
 }
 
 /** One `replayBlocks` run over block N; `bodies` undefined means no body store. */
-async function run({ bodies, finalized = N + 50 } = {}) {
-  const { node, reached } = stubNode();
+async function run({ bodies, finalized = N + 50, budgets = {}, blockEffects } = {}) {
+  const { node, reached } = stubNode(blockEffects);
   const { fetchImpl, urls } = storeFetch(bodies ?? new Map());
   const { inner, methods } = prunedNode();
   const calls = { gets: 0, verified: 0, outcomes: [] };
@@ -163,6 +169,7 @@ async function run({ bodies, finalized = N + 50 } = {}) {
     client: node, host: feeHost().host, blocks: [N], encode, log: () => {},
     window: { tip: finalized + 10, finalized, from: finalized + 1, to: finalized + 10, blocks: 10 },
     ...(bodyStore === undefined ? {} : { bodyStore }),
+    ...budgets,
   });
   return { pass: passes[0], reached, urls, calls, served, methods };
 }
@@ -344,6 +351,26 @@ await arm('14. one body whose decode throws a plain error refuses only that tran
   A.match(out.refused.get(hashes[2]).message, /TypeError: Cannot read properties/);
   A.deepEqual([...out.served.keys()].sort(), hashes.filter((h) => h !== hashes[2]).sort(),
     'every other body of the block is served');
+});
+
+await arm('15. a spent block budget refuses every transaction before its replay', async () => {
+  const r = await run({ bodies: goodBytes, budgets: { blockBudgetMs: 500 } });
+  A.equal(r.pass.outcomes.length, 4);
+  A.deepEqual(r.pass.outcomes.map((o) => o.refusalKind), effects.map(() => 'replay-budget-exceeded'),
+    JSON.stringify(r.pass.outcomes.map((o) => o.refusalKind)));
+  A.match(r.pass.outcomes[0].detail, /block .*'s budget was spent/);
+  A.deepEqual(r.reached, [], 'no transaction reached its replay');
+});
+
+await arm('16. one bad field in the block\'s effects is a block-level refusal, not a lost block', async () => {
+  const bad = effects.map((e, i) => (i === 2 ? { ...e, nullifiers: [...e.nullifiers, 'not a field'] } : e));
+  const r = await run({ bodies: goodBytes, blockEffects: bad });
+  A.equal(r.pass.block.boundary.status, 'body-malformed', JSON.stringify(r.pass.block.boundary));
+  A.match(r.pass.block.boundary.detail, /fieldKey/);
+  A.equal(r.pass.outcomes.length, 4, 'every transaction of the block has a row');
+  A.deepEqual(r.reached, [effects[0].txHash], 'the first transaction still reached its replay');
+  A.ok(r.pass.outcomes.slice(1).every((o) => o.kind === 'failed' && /fieldKey/.test(o.detail)),
+    JSON.stringify(r.pass.outcomes.map((o) => [o.kind, o.refusalKind])));
 });
 
 done();

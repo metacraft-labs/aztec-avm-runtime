@@ -29,6 +29,7 @@ import { encodeReplayInputs, replayBlockPass } from '../src/index.ts';
  */
 export async function replayBlocks({
   client, host, blocks, window, control, bodyStore, encode = encodeReplayInputs, log = console.error,
+  budgetMs, blockBudgetMs,
 }) {
   const passes = [];
   let unreadable = 0;
@@ -69,6 +70,10 @@ export async function replayBlocks({
       ...(bodies === undefined ? { finalized: window.finalized } : {}),
       ...(bodyRefusals === undefined ? {} : { bodyRefusals }),
       ...(control === undefined ? {} : { control }),
+      // Each transaction's budget, and the block's (`replay/src/replay_budget.ts`); omitted means
+      // the defaults, 1200 s and 3600 s.
+      ...(budgetMs === undefined ? {} : { budgetMs }),
+      ...(blockBudgetMs === undefined ? {} : { blockBudgetMs }),
       onOutcome: (o) => log(`replay-block: ${n}[${o.txIndexInBlock}] ${o.txHash.slice(0, 18)}… `
         + `${o.kind.toUpperCase()}${o.refusalKind ? ` ${o.refusalKind}` : ''}`
         + `${o.reproduced === undefined ? '' : ` reproduced=${o.reproduced}`}`

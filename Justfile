@@ -3226,6 +3226,7 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
 #   just verify-l2-hydration-bound   test_hydration_bound_lets_a_long_run_converge
 #   just verify-l2-replay-budget     test_replay_budget_refuses_a_slow_run
 #   just verify-l2-leaf-index        test_leaf_index_is_exact
+#   just verify-historical-guards    test_historical_replay_guards
 #   just verify-l6-overlay-construction  verify_intra_block_overlay_construction
 #   just verify-l6-overlay-refusals      verify_intra_block_overlay_inconsistency_refuses
 #   just verify-l6-note-hash-refusal     verify_note_hash_read_refuses_not_absent
@@ -3340,6 +3341,11 @@ verify-l2-replay-budget:
       exit 2
     fi
     node verification/test_replay_budget_refuses_a_slow_run.mjs
+
+# The historical runtime's cache cannot be pointed anywhere, deletes only what is its own, and is
+# vouched for by a record outside itself. Working tree.
+verify-historical-guards:
+    @node verification/test_historical_replay_guards.mjs
 
 # A tree leaf index becomes a number only when that is exact; otherwise it is refused by name. Working
 # tree.
@@ -3468,6 +3474,7 @@ verify-replay-working-tree:
       verify-l2-hydration-bound \
       verify-l2-replay-budget \
       verify-l2-leaf-index \
+      verify-historical-guards \
       verify-l6-overlay-construction \
       verify-l6-overlay-refusals \
       verify-l6-note-hash-refusal \

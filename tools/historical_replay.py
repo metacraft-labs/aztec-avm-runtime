@@ -39,9 +39,15 @@ which is arbitrary code from the dependency tree running at materialise time and
 anywhere the cache lives. So `materialize` passes `--ignore-scripts`; the runtime needs none (its
 dependencies are JavaScript and prebuilt wasm). And `verify` re-hashes the installed
 `replay/node_modules` tree (every path, file content and link target) against the digest
-`materialize` recorded in the stamp, so a later change to the cached install is a refusal, not a
-silent input. A stamp without that digest predates it, and its install ran with scripts:
-`verify` refuses it and `materialize` replaces it.
+`materialize` recorded, so a later change to the cached install is a refusal, not a silent input.
+THE DIGEST IS KEPT OUTSIDE THE CACHE, in this checkout's git directory
+(`<git dir>/aztec-historical-replay/<cache dir name>.json`): a digest inside the cache could be
+rewritten together with the install it vouches for. A cache with no record here (made before
+this, or by another checkout) is refused by `verify` and replaced by `materialize`.
+
+THE DIRECTORY IS ALWAYS UNDER ~/.cache/aztec-historical-replay. `AZTEC_HISTORICAL_REPLAY_DIR` may
+name another directory there and nowhere else, and nothing is deleted unless it is under that
+root, is not a symlink, and is this tool's own (it carries the stamp, or is its `.tmp`).
 
   historical_replay.py path [--name replay_v5]
       Print the directory, nothing else (for recipes).
@@ -127,15 +133,57 @@ def load_decl(name: str) -> dict:
     return decl
 
 
+# EVERY DIRECTORY THIS TOOL MAY CREATE OR DELETE IS UNDER THIS ROOT. `materialize` deletes and
+# replaces its target, so a target taken from the environment unchecked would let a typo or a
+# hostile environment (`AZTEC_HISTORICAL_REPLAY_DIR=$HOME`) delete anything the user can. The
+# override is therefore refused unless it resolves strictly under the root, and every delete goes
+# through `safe_rmtree`, which checks again at the moment of deleting.
+CACHE_ROOT = os.path.expanduser("~/.cache/aztec-historical-replay")
+
+
+def is_strictly_under(path: str, root: str) -> bool:
+    """Is `path` (resolved) inside `root` (resolved) and not `root` itself? By path component."""
+    p, r = os.path.realpath(path), os.path.realpath(root)
+    return p != r and os.path.commonpath([p, r]) == r
+
+
 def target_dir(decl: dict) -> str:
     override = os.environ.get("AZTEC_HISTORICAL_REPLAY_DIR")
     if override:
-        return os.path.abspath(override)
+        d = os.path.abspath(override)
+        if os.path.islink(d) or not is_strictly_under(d, CACHE_ROOT):
+            raise Fatal("AZTEC_HISTORICAL_REPLAY_DIR is %s, which is not a directory strictly under "
+                        "%s. This tool deletes and replaces its directory, so it refuses one "
+                        "anywhere else." % (override, CACHE_ROOT))
+        return d
     key = hashlib.sha256(os.path.realpath(REPO).encode()).hexdigest()[:8]
-    return os.path.join(
-        os.path.expanduser("~/.cache/aztec-historical-replay"),
-        "%s-%s-%s" % (decl["_name"], decl["commit"][:10], key),
-    )
+    return os.path.join(CACHE_ROOT, "%s-%s-%s" % (decl["_name"], decl["commit"][:10], key))
+
+
+def safe_rmtree(path: str) -> None:
+    """Delete `path` only if it is strictly under CACHE_ROOT, is not a symlink, and is either
+    absent, this tool's own scratch (`*.tmp`), or a directory carrying this tool's stamp. Anything
+    else is refused, never deleted: an unvalidated path is not `rm -rf`ed."""
+    if not is_strictly_under(path, CACHE_ROOT):
+        raise Fatal("refusing to delete %s: it is not strictly under %s" % (path, CACHE_ROOT))
+    if os.path.islink(path):
+        raise Fatal("refusing to delete %s: it is a symlink" % path)
+    if not os.path.exists(path):
+        return
+    if not os.path.isdir(path):
+        raise Fatal("refusing to delete %s: it is not a directory" % path)
+    if not (path.endswith(".tmp") or os.path.isfile(os.path.join(path, STAMP))):
+        raise Fatal("refusing to delete %s: it carries no %s, so it is not a runtime this tool "
+                    "materialised. Remove it by hand if it should go." % (path, STAMP))
+    shutil.rmtree(path)
+
+
+def install_record_path(d: str) -> str:
+    """THE INSTALL DIGEST LIVES OUTSIDE THE CACHE IT PROTECTS: in this checkout's own git
+    directory, which the job owns, keyed by the cache directory's name. A digest stored inside the
+    cache could be rewritten along with the install it vouches for."""
+    git_dir = git("rev-parse", "--absolute-git-dir").decode().strip()
+    return os.path.join(git_dir, "aztec-historical-replay", os.path.basename(d) + ".json")
 
 
 def have_commit(commit: str) -> bool:
@@ -291,14 +339,22 @@ def verify(decl: dict, expect_commit: str | None = None, tamper: str | None = No
         problems.append("the runtime source directories hold %d file(s) %s does not track: %s"
                         % (len(extra), commit[:10], ", ".join(sorted(extra)[:5])))
 
-    # THE INSTALL IS THE ONE THAT WAS MADE, re-hashed rather than trusted (see the header).
+    # THE INSTALL IS THE ONE THAT WAS MADE, re-hashed rather than trusted (see the header), against
+    # the record OUTSIDE the cache (`install_record_path`), never against the cache's own stamp.
     digest, files = install_digest(d, tamper_install)
     lines.append(("install_entries", str(files)))
-    recorded = stamp.get("install_sha256")
+    try:
+        with open(install_record_path(d), encoding="utf-8") as fh:
+            record = json.load(fh)
+    except (OSError, ValueError):
+        record = {}
+    lines.append(("install_record", install_record_path(d)))
+    recorded = record.get("install_sha256") if record.get("commit") == commit else None
     if not recorded:
         lines.append(("install_digest_matches", "unrecorded"))
-        problems.append("the stamp records no install digest: this install predates it and ran "
-                        "with install scripts (Remedy: just materialize-historical-replay)")
+        problems.append("this checkout holds no install record for %s at %s: it was not "
+                        "materialised from here since the record moved out of the cache "
+                        "(Remedy: just materialize-historical-replay)" % (commit[:10], install_record_path(d)))
     else:
         lines.append(("install_digest_matches", "yes" if digest == recorded else "no"))
         if digest != recorded:
@@ -349,7 +405,7 @@ def materialize(decl: dict) -> int:
             print("historical_replay: %s already verifies; nothing to do" % d, file=sys.stderr)
             return 1 if verify(decl) else 0
         tmp = d + ".tmp"
-        shutil.rmtree(tmp, ignore_errors=True)
+        safe_rmtree(tmp)
         os.makedirs(tmp)
         archive = git("archive", "--format=tar", decl["commit"])
         res = subprocess.run(["tar", "-x", "-C", tmp], input=archive, capture_output=True)
@@ -377,8 +433,15 @@ def materialize(decl: dict) -> int:
                            open(os.path.join(tmp, "replay/package-lock.json"), "rb").read()
                        ).hexdigest()}, fh, indent=2)
             fh.write("\n")
-        shutil.rmtree(d, ignore_errors=True)
+        safe_rmtree(d)
         os.rename(tmp, d)
+        # The digest's authoritative copy, outside the cache (`install_record_path`).
+        rec = install_record_path(d)
+        os.makedirs(os.path.dirname(rec), exist_ok=True)
+        with open(rec, "w", encoding="utf-8") as fh:
+            json.dump({"dir": d, "commit": decl["commit"], "install_sha256": digest,
+                       "install_entries": files}, fh, indent=2)
+            fh.write("\n")
     return 1 if verify(decl) else 0
 
 
