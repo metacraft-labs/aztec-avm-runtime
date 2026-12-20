@@ -51,14 +51,27 @@
 //   R19 a dependency the install lacks FAILS: a parent node_modules shadow cannot supply it, and one
 //       missing everywhere refuses;
 //   R20 the install carries no native code (no .node, no ELF or Mach-O magic, no exec bit), and R1
-//       recomputes without it.
+//       recomputes without it;
+//   R21 PRODUCTION, run from the release build (replay-recomputer-runtime) through its launcher: it
+//       uses only the pin embedded at build time and the install that pin names; a pin or install
+//       named by the environment is REFUSED, including a self-consistent forged tree and pin both
+//       added to the store; its test entry point is refused; a source checkout embeds no pin and
+//       refuses;
+//   R22 the launcher removes NODE_OPTIONS and NODE_PATH and refuses --inspect*, --preserve-symlinks*,
+//       -C and --conditions;
+//   R23 the whole lockfile closure must be installed inside the store path.
+//
+// Every arm but R21 reaches the checks through `classRecomputersForTests`, the test entry point,
+// with the dev shell's install and pin passed explicitly.
 //
 // MUTATIONS (--mutate), each a scratch copy of one module, each required to turn its arm RED:
 // `classIdBinds` always true (R5 and R6 bind); the read-only-store check returning no problem
 // (R10: the writable install loads); realpath skipped in the store check (R14: the symlink out of
 // the store passes); the pin compare skipped (R16: another store path is accepted); the entry
 // modules resolved again at import (R17: the swapped link redirects them); the module-hook check
-// removed (R18); the resolution walk skipped (R19); `nodeAnswerIsTheClass` always true (R11: another class is
+// removed (R18); the resolution walk skipped (R19); a release build honouring a pin from the
+// environment (R21: the forged pair is no longer refused as such); a launcher that keeps the
+// environment (R22); the lockfile-closure walk skipped (R23); `nodeAnswerIsTheClass` always true (R11: another class is
 // used); the report defaulting to `node` (R12); the container's class-source token dropped (R13).
 //
 // MOCKS, JUSTIFIED. The node is a function answering `null` or the captured class: the real
@@ -70,7 +83,7 @@
 //
 // Run: just verify-class-recomputation   (in the dev shell; the recipe also runs --mutate)
 
-import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -116,7 +129,11 @@ const RELEASE_VERSION = '5.3.0-nightly.20260819';
 
 const releases = sources.pinnedReleaseFetches();
 const pinned = releases.find(r => r.packageName === '@aztec/protocol-contracts' && r.version === RELEASE_VERSION);
-const { recomputers, absent } = sources.classRecomputers();
+// The checks run through the TEST entry point with the dev shell's install and pin; R21 runs the
+// production entry point of the release build.
+const testRecomputers = (src, over = {}) => src.classRecomputersForTests({ installRoot: process.env.AZTEC_RECOMPUTER_INSTALL,
+  pinPath: process.env.AZTEC_RECOMPUTER_PIN, ...over });
+const { recomputers, absent } = testRecomputers(sources);
 const asLike = (c) => ({ id: c.id, artifactHash: c.artifactHash, privateFunctionsRoot: c.privateFunctionsRoot,
   packedBytecode: c.packedBytecode });
 const only = (r, names) => ({ ...r, artifacts: Object.fromEntries(names.map(n => [n, r.artifacts[n]])) });
@@ -271,7 +288,10 @@ const realpathCases = (src) => {
   try {
     mk(store);
     // An outside, READ-ONLY tree that is not in the store.
-    const outside = mk(join(base, 'outside')); mk(join(outside, 'node_modules', '@aztec', 'stdlib')); ro(outside);
+    const lockOf = (root, packages) => writeFileSync(join(root, 'package-lock.json'),
+      JSON.stringify({ lockfileVersion: 3, packages: { '': {}, ...packages } }));
+    // Complete with a lock of its own, so only RESOLVING the path can tell that it is outside the store.
+    const outside = mk(join(base, 'outside')); mk(join(outside, 'node_modules', '@aztec', 'stdlib')); lockOf(outside, {}); ro(outside);
     // A: a writable directory whose node_modules links into the real store install.
     const linker = mk(join(base, 'linker'));
     symlinkSync(join(realpathSync(process.env.AZTEC_RECOMPUTER_INSTALL), 'node_modules'), join(linker, 'node_modules'));
@@ -285,7 +305,13 @@ const realpathCases = (src) => {
     // E (control): a read-only install inside the store, its package inside it.
     const e = mk(join(store, 'dddd-ok')); mk(join(e, 'node_modules', '@aztec', 'stdlib'));
     writeFileSync(join(e, 'node_modules', '@aztec', 'stdlib', 'package.json'), JSON.stringify({ name: '@aztec/stdlib', version: '0.0.0' }));
+    lockOf(e, { 'node_modules/@aztec/stdlib': { version: '0.0.0' } });
     chmodSync(join(e, 'node_modules', '@aztec', 'stdlib'), 0o555); ro(e);
+    // H: complete for what @aztec/stdlib declares, but its LOCK lists a package that is not installed.
+    const h = mk(join(store, 'gggg-lock-missing')); mk(join(h, 'node_modules', '@aztec', 'stdlib'));
+    writeFileSync(join(h, 'node_modules', '@aztec', 'stdlib', 'package.json'), JSON.stringify({ name: '@aztec/stdlib', version: '0.0.0' }));
+    lockOf(h, { 'node_modules/@aztec/stdlib': { version: '0.0.0' }, 'node_modules/lockonly': { version: '1.0.0' } });
+    chmodSync(join(h, 'node_modules', '@aztec', 'stdlib'), 0o555); ro(h);
     // F: a read-only install whose package depends on `shadowdep`, which the install LACKS while a
     // PARENT directory's node_modules has it: Node would load the shadow. G: the dependency is
     // missing everywhere.
@@ -293,6 +319,7 @@ const realpathCases = (src) => {
       const root = mk(join(store, name)); const pkg = mk(join(root, 'node_modules', '@aztec', 'stdlib'));
       writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@aztec/stdlib', version: '0.0.0', dependencies: { shadowdep: '1.0.0' } }));
       if (shadow) { const s = mk(join(store, 'node_modules', 'shadowdep')); writeFileSync(join(s, 'package.json'), JSON.stringify({ name: 'shadowdep', version: '1.0.0' })); }
+      lockOf(root, { 'node_modules/@aztec/stdlib': { version: '0.0.0', dependencies: { shadowdep: '1.0.0' } } });
       chmodSync(pkg, 0o555); ro(root); return root;
     };
     const f = withDep('eeee-shadowed', true);
@@ -306,6 +333,7 @@ const realpathCases = (src) => {
       E: refused(e, { packages: ['@aztec/stdlib'] }),
       F: refused(f, { packages: ['@aztec/stdlib'] }),
       G: refused(g, { packages: ['@aztec/stdlib'] }),
+      H: refused(h, { packages: ['@aztec/stdlib'] }),
     };
   } finally {
     spawnSync('chmod', ['-R', 'u+w', base]);
@@ -325,13 +353,15 @@ const storeFile = (name, text) => {
     return r.stdout.trim();
   } finally { rmSync(d, { recursive: true, force: true }); }
 };
-const pinText = (storePath, narHash) => JSON.stringify({ format: 'aztec-avm-runtime/recomputer-install-pin@1', storePath, narHash });
+// Differs from the dev shell's real pin in exactly the fields given (it keeps the real nixBin).
+const pinText = (storePath, narHash) => JSON.stringify({ format: 'aztec-avm-runtime/recomputer-install-pin@1', storePath, narHash,
+  nixBin: JSON.parse(readFileSync(process.env.AZTEC_RECOMPUTER_PIN, 'utf8')).nixBin });
 const pinRefusals = (src) => {
   const { storePath, narHash } = realInstall();
   const other = realpathSync(process.env.AZTEC_PINNED_RELEASE_FETCHES); // another store path
   const tmpPin = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-tmppin-')), 'pin.json');
   writeFileSync(tmpPin, pinText(storePath, narHash));
-  const absentFor = (pinPath) => src.classRecomputers({ pinPath }).absent.install ?? null;
+  const absentFor = (pinPath) => testRecomputers(src, { pinPath }).absent.install ?? null;
   return {
     otherPath: absentFor(storeFile('pin-other-path.json', pinText(other, narHash))),
     otherHash: absentFor(storeFile('pin-other-hash.json', pinText(storePath, 'sha256-' + 'A'.repeat(43) + '='))),
@@ -346,7 +376,7 @@ const survivesSwap = async (src) => {
   try {
     const link = join(d, 'install'); const empty = mkdirSync(join(d, 'empty'), { recursive: true }) ?? join(d, 'empty');
     symlinkSync(process.env.AZTEC_RECOMPUTER_INSTALL, link);
-    const r = src.classRecomputers({ installRoot: link });
+    const r = testRecomputers(src, { installRoot: link });
     const recomputer = r.recomputers.get(RELEASE_VERSION);
     if (recomputer === undefined) return `not constructed: ${JSON.stringify(r.absent)}`;
     rmSync(link); symlinkSync(join(d, 'empty'), link); // the swap, after the check
@@ -370,6 +400,68 @@ const envRefusals = (src) => {
       control: P({ env: { NODE_OPTIONS: '--max-old-space-size=4096' } }),
     };
   } finally { rmSync(d, { recursive: true, force: true }); }
+};
+
+// R21: the PRODUCTION entry point of the release build, in a child started by its own launcher,
+// with an environment this check controls. `runtime` is the release output, or a scratch copy of
+// it (for a mutation). Answers what classRecomputers() said.
+const RELEASE = process.env.AZTEC_RECOMPUTER_RELEASE_RUNTIME;
+const probeScript = () => {
+  const p = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-probe-')), 'probe.mjs');
+  writeFileSync(p, `const m = await import(process.argv[2] + '/replay/tools/artifact_sources.mjs');
+const r = m.classRecomputers();
+const t = m.classRecomputersForTests({ installRoot: process.env.FORGED_INSTALL ?? '/nonexistent', pinPath: process.env.FORGED_PIN ?? '/nonexistent' });
+console.log(JSON.stringify({ kind: m.recomputerBuildKind(), n: r.recomputers.size, absent: r.absent,
+  storePath: [...r.recomputers.values()][0]?.install?.storePath ?? null, testEntry: t.absent?.install ?? null }));`);
+  return p;
+};
+const cleanEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('AZTEC_RECOMPUTER_') && k !== 'NODE_OPTIONS' && k !== 'NODE_PATH'));
+const production = (runtime, env = {}, launcher = join(RELEASE, 'bin', 'recompute-node')) => {
+  const r = spawnSync(launcher, ['--experimental-strip-types', probeScript(), runtime],
+    { encoding: 'utf8', env: { ...cleanEnv(), ...env }, timeout: 120000 });
+  try { return JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { return { failed: r.status, stderr: r.stderr.slice(0, 300) }; }
+};
+// A SELF-CONSISTENT FORGED PAIR: a small tree and a pin naming exactly its store path and NAR hash,
+// both added to the store the way any user can.
+let forged = null;
+const forgedPair = () => {
+  if (forged) return forged;
+  const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-forge-'));
+  const tree = join(d, 'forged-install');
+  for (const pkg of ['@aztec/stdlib', '@aztec/foundation', '@aztec/bb.js']) {
+    mkdirSync(join(tree, 'node_modules', pkg), { recursive: true });
+    writeFileSync(join(tree, 'node_modules', pkg, 'package.json'), JSON.stringify({ name: pkg, version: RELEASE_VERSION }));
+  }
+  writeFileSync(join(tree, 'package.json'), JSON.stringify({ dependencies: {} }));
+  writeFileSync(join(tree, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': {} } }));
+  const nixc = (...a) => spawnSync('nix', ['--extra-experimental-features', 'nix-command', ...a], { encoding: 'utf8' });
+  const added = nixc('store', 'add-path', tree);
+  if (added.status !== 0) throw new Error(`nix store add-path failed: ${added.stderr}`);
+  const storePath = added.stdout.trim();
+  const narHash = nixc('hash', 'path', '--type', 'sha256', '--sri', storePath).stdout.trim();
+  const nixBin = JSON.parse(readFileSync(process.env.AZTEC_RECOMPUTER_PIN, 'utf8')).nixBin;
+  const pin = storeFile('forged-pin.json', JSON.stringify({ format: 'aztec-avm-runtime/recomputer-install-pin@1', storePath, narHash, nixBin }));
+  rmSync(d, { recursive: true, force: true });
+  forged = { storePath, pin, narHash };
+  return forged;
+};
+// A writable scratch copy of the release output, for a mutation of its artifact_sources.mjs.
+const releaseCopy = (needle, replacement) => {
+  const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-release-'));
+  cpSync(RELEASE, d, { recursive: true, verbatimSymlinks: true });
+  spawnSync('chmod', ['-R', 'u+w', d]);
+  const f = join(d, 'replay', 'tools', 'artifact_sources.mjs');
+  const src = readFileSync(f, 'utf8');
+  if (src.split(needle).length !== 2) throw new Error('the release mutation site is not exactly once');
+  writeFileSync(f, src.replace(needle, replacement));
+  return d;
+};
+// R22: the launcher, given a script that prints what node saw.
+const launcherSees = (launcher, env, args = []) => {
+  const p = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-launch-')), 'see.mjs');
+  writeFileSync(p, 'console.log(JSON.stringify({ NODE_OPTIONS: process.env.NODE_OPTIONS ?? null, NODE_PATH: process.env.NODE_PATH ?? null }));');
+  const r = spawnSync(launcher, [...args, p], { encoding: 'utf8', env: { ...cleanEnv(), ...env } });
+  return { status: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
 };
 
 // A mutant copy of one module: replay/src/<f> goes to replay/.g3-mutant-src/<f> with its './'
@@ -426,7 +518,7 @@ if (MUTATE) {
     });
     await arm('mutation: with the module-hook check removed, R18 goes RED (NODE_OPTIONS --require passes)', async () => {
       const m = await mutant('replay/tools/artifact_sources.mjs',
-        '  if (hook !== undefined) return `node runs with a module hook (${hook}), which loads code before the recomputation`;',
+        '  if (hook !== undefined) return `node runs with a module hook (${hook}), which loads code before the recomputation or changes how modules resolve`;',
         '  // MUTANT: hooks ignored');
       A.equal(envRefusals(m).require, null, 'a module hook is still refused under the mutation');
     });
@@ -436,6 +528,32 @@ if (MUTATE) {
         '  return null; // MUTANT: no resolution check');
       const c = realpathCases(m);
       A.ok(c.F === false && c.G === false, `still refused under the mutation: ${JSON.stringify(c)}`);
+    });
+    await arm('mutation: a release build that honours a pin from the environment, R21 goes RED (the forged pair is not refused as such)', async () => {
+      const f = forgedPair();
+      const copy = releaseCopy("  const read = readPin(EMBEDDED_RECOMPUTER_PIN);\n  if (read.problem) return none(read.problem);\n  return recomputersFrom({ installRoot: read.pin.storePath, pinPath: EMBEDDED_RECOMPUTER_PIN });",
+        "  const pinPath = process.env.AZTEC_RECOMPUTER_PIN || EMBEDDED_RECOMPUTER_PIN; // MUTANT: an env override\n  const read = readPin(pinPath);\n  if (read.problem) return none(read.problem);\n  return recomputersFrom({ installRoot: read.pin.storePath, pinPath });");
+      const twice = releaseCopy("  if (kind !== 'test') {", "  if (false) { // MUTANT: no refusal");
+      // Both edits in ONE copy: the env refusal removed AND the env pin honoured.
+      const both = join(twice, 'replay', 'tools', 'artifact_sources.mjs');
+      writeFileSync(both, readFileSync(both, 'utf8').replace("  const read = readPin(EMBEDDED_RECOMPUTER_PIN);\n  if (read.problem) return none(read.problem);\n  return recomputersFrom({ installRoot: read.pin.storePath, pinPath: EMBEDDED_RECOMPUTER_PIN });",
+        "  const pinPath = process.env.AZTEC_RECOMPUTER_PIN || EMBEDDED_RECOMPUTER_PIN;\n  const read = readPin(pinPath);\n  if (read.problem) return none(read.problem);\n  return recomputersFrom({ installRoot: read.pin.storePath, pinPath });"));
+      const r = production(twice, { AZTEC_RECOMPUTER_PIN: f.pin });
+      A.ok(!/honoured only by a test build/.test(r.absent?.install ?? ''), `the mutant still refuses as the fix does: ${JSON.stringify(r)}`);
+      rmSync(copy, { recursive: true, force: true }); rmSync(twice, { recursive: true, force: true });
+    });
+    await arm('mutation: a launcher that keeps the environment, R22 goes RED (NODE_OPTIONS reaches node)', async () => {
+      const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-launchmut-'));
+      const text = readFileSync(join(RELEASE, 'bin', 'recompute-node'), 'utf8');
+      A.equal(text.split(' -u NODE_OPTIONS -u NODE_PATH').length, 2, 'the launcher mutation site is not exactly once');
+      writeFileSync(join(d, 'recompute-node'), text.replace(' -u NODE_OPTIONS -u NODE_PATH', ''), { mode: 0o755 });
+      const seen = launcherSees(join(d, 'recompute-node'), { NODE_OPTIONS: '--max-old-space-size=200' });
+      A.ok(seen.out.includes('--max-old-space-size=200'), `NODE_OPTIONS did not reach node under the mutation: ${seen.out}`);
+      rmSync(d, { recursive: true, force: true });
+    });
+    await arm('mutation: with the lockfile-closure walk skipped, R23 goes RED (a lock-listed package that is missing passes)', async () => {
+      const m = await mutant('replay/tools/artifact_sources.mjs', '  return lockClosureProblem(top, real, inside);', '  return null; // MUTANT: no lock walk');
+      A.equal(realpathCases(m).H, false, 'the missing lock-listed package is still refused under the mutation');
     });
     await arm('mutation: with the node-answer check disabled, R11 goes RED (another class is used)', async () => {
       const m = await mutant('replay/src/class_recomputation.ts', '  return sameField(served.id, classId);',
@@ -507,7 +625,7 @@ await arm('R9 the pins are checked: a missing or different sha256, and an instal
       /has sha256 808ea3d6\S+, not the reviewed f+/);
     const install = join(scratch, 'install');
     mkdirSync(join(install, 'node_modules'), { recursive: true });
-    const r = sources.classRecomputers({ installRoot: install });
+    const r = testRecomputers(sources, { installRoot: install });
     A.equal(r.recomputers.size, 0);
     A.match(r.absent.install, /is not in the Nix store/, 'a scratch install was not refused as outside the store');
   } finally {
@@ -519,9 +637,9 @@ await arm('R10 the recomputing stdlib loads only from a read-only Nix-built inst
   A.ok(process.env.AZTEC_RECOMPUTER_INSTALL?.startsWith('/nix/store/'), 'the dev shell names no Nix-built install');
   A.ok(recomputers.has(RELEASE_VERSION), 'the Nix-built install was not accepted');
   A.ok(writableRefused(sources), 'the store rule accepted the writable dev install (replay/)');
-  A.equal(sources.classRecomputers({ installRoot: join(root, 'replay') }).recomputers.size, 0,
+  A.equal(testRecomputers(sources, { installRoot: join(root, 'replay') }).recomputers.size, 0,
     'classRecomputers accepted the writable dev install');
-  A.match(sources.classRecomputers({ installRoot: join(root, 'replay') }).absent.install, /not in the Nix store|is writable/);
+  A.match(testRecomputers(sources, { installRoot: join(root, 'replay') }).absent.install, /not in the Nix store|is writable/);
 });
 
 await arm('R11 the executed id is the caller\'s: a node naming another class is refused, and no current class is read', async () => {
@@ -611,6 +729,51 @@ await arm('R20 the install carries no native code: no .node, no ELF or Mach-O, n
   walk(join(realpathSync(process.env.AZTEC_RECOMPUTER_INSTALL), 'node_modules'));
   A.ok(files > 1000, `the scan covered ${files} files`);
   A.deepEqual(found.slice(0, 5), [], `native code or an exec bit in the install: ${found.slice(0, 5).join(', ')}`);
+});
+
+await arm('R21 PRODUCTION: the release build uses only its embedded pin; a pin or install from the environment, and a forged self-consistent pair, are refused', async () => {
+  A.ok(RELEASE?.startsWith('/nix/store/'), 'the dev shell names no release runtime');
+  const clean = production(RELEASE);
+  A.equal(clean.kind, 'release');
+  A.equal(clean.n, 1, `the release build did not recompute: ${JSON.stringify(clean)}`);
+  A.equal(clean.storePath, realpathSync(process.env.AZTEC_RECOMPUTER_INSTALL), 'the release build loaded another install');
+  A.match(clean.testEntry ?? '', /refused in a release build/, 'the test entry point answered in a release build');
+  const f = forgedPair();
+  // The forged pair IS self-consistent: the test entry point (in a source checkout) gets past the
+  // store and pin checks with it and stops only at the install's own content.
+  const viaTests = testRecomputers(sources, { installRoot: f.storePath, pinPath: f.pin }).absent;
+  A.ok(!/the pin names|NAR hash is|not in the Nix store|is writable/.test(JSON.stringify(viaTests)),
+    `precondition: the forged pair is not self-consistent: ${JSON.stringify(viaTests)}`);
+  for (const env of [{ AZTEC_RECOMPUTER_PIN: f.pin }, { AZTEC_RECOMPUTER_INSTALL: f.storePath },
+    { AZTEC_RECOMPUTER_PIN: f.pin, AZTEC_RECOMPUTER_INSTALL: f.storePath }]) {
+    const r = production(RELEASE, env);
+    A.equal(r.n, 0, `the release build accepted ${Object.keys(env)}`);
+    A.match(r.absent?.install ?? '', /honoured only by a test build/, `refused for another reason: ${JSON.stringify(r)}`);
+  }
+  // A source checkout's production entry point embeds no pin, and refuses.
+  const src = spawnSync(process.execPath, ['--experimental-strip-types', '-e',
+    `import(${JSON.stringify(join(root, 'replay/tools/artifact_sources.mjs'))}).then((m) => console.log(JSON.stringify(m.classRecomputers().absent)))`],
+    { encoding: 'utf8', env: cleanEnv() });
+  A.match(src.stdout, /embeds no recomputer pin/, `a source checkout did not refuse: ${src.stdout}${src.stderr.slice(0, 200)}`);
+});
+
+await arm('R22 the launcher clears NODE_OPTIONS and NODE_PATH, and refuses --inspect, --preserve-symlinks, -C and --conditions', async () => {
+  const launcher = join(RELEASE, 'bin', 'recompute-node');
+  const seen = launcherSees(launcher, { NODE_OPTIONS: '--max-old-space-size=200', NODE_PATH: '/tmp/shadow' });
+  A.equal(seen.status, 0, seen.err);
+  A.deepEqual(JSON.parse(seen.out), { NODE_OPTIONS: null, NODE_PATH: null });
+  for (const args of [['--inspect'], ['--inspect-brk=0'], ['--preserve-symlinks'], ['--preserve-symlinks-main'],
+    ['-C', 'x'], ['-Cx'], ['--conditions=x'], ['--conditions', 'x']]) {
+    const r = launcherSees(launcher, {}, args);
+    A.equal(r.status, 2, `${args.join(' ')} was not refused: ${r.err}`);
+    A.match(r.err, /is refused/);
+  }
+});
+
+await arm('R23 the whole lockfile closure must be installed inside the store path: a lock-listed package that is missing refuses', async () => {
+  const c = realpathCases(sources);
+  A.equal(c.E, false, 'control: the complete install with its lock was refused');
+  A.equal(c.H, true, 'a lock-listed package that is not installed was accepted');
 });
 
 done();

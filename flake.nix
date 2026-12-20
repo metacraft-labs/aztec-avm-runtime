@@ -45,9 +45,53 @@
             narHash="$(nix --extra-experimental-features nix-command hash path --type sha256 --sri ${replayNodeModules})"
             case "$narHash" in sha256-*) ;; *) echo "nix hash path gave no NAR hash: $narHash" >&2; exit 1 ;; esac
             cat > "$out" <<PIN
-            {"format":"aztec-avm-runtime/recomputer-install-pin@1","storePath":"${replayNodeModules}","narHash":"$narHash"}
+            {"format":"aztec-avm-runtime/recomputer-install-pin@1","storePath":"${replayNodeModules}","narHash":"$narHash","nixBin":"${pkgs.nix}/bin/nix"}
             PIN
           '';
+          # THE RELEASE RUNTIME OF THE CLASS RECOMPUTATION: the replay code, its install and its
+          # pin in one store output. The pin's store path is SUBSTITUTED into artifact_sources.mjs
+          # here, at build time, so it is an input of this derivation and nothing at run time can
+          # name another; the build kind is `release`, so AZTEC_RECOMPUTER_PIN is refused, not
+          # honoured. `bin/recompute-node` is the launcher a caller runs it through.
+          replayRecomputerRuntime = pkgs.stdenvNoCC.mkDerivation {
+            pname = "aztec-avm-runtime-replay-recomputer";
+            version = "0";
+            src = pkgs.lib.fileset.toSource {
+              root = ./.;
+              fileset = pkgs.lib.fileset.unions [
+                ./replay/src ./replay/tools ./replay/package.json ./replay/pinned-release-fetches.json
+              ];
+            };
+            dontConfigure = true;
+            dontBuild = true;
+            dontFixup = true;
+            installPhase = ''
+              mkdir -p "$out/bin"
+              cp -r replay "$out/replay"
+              ln -s ${replayNodeModules}/node_modules "$out/replay/node_modules"
+              ln -s ${pinnedReleaseFetches} "$out/pinned-release-fetches"
+              substituteInPlace "$out/replay/tools/artifact_sources.mjs" \
+                --replace-fail "'@embeddedRecomputerPin@'" "'${replayNodeModulesPin}'" \
+                --replace-fail "'@recomputerBuildKind@'" "'release'"
+              cat > "$out/bin/recompute-node" <<'LAUNCHER'
+            #!${pkgs.bash}/bin/bash
+            # Starts node for the class recomputation with NO module environment of the caller's:
+            # NODE_OPTIONS and NODE_PATH are removed (a preload hook would run before any check),
+            # and node options that change resolution or attach a debugger are refused, up to the
+            # script argument.
+            for a in "$@"; do
+              case "$a" in
+                --inspect*|--preserve-symlinks*|-C|-C?*|--conditions|--conditions=*)
+                  echo "recompute-node: the node option $a is refused" >&2; exit 2 ;;
+                -*) ;;
+                *) break ;;
+              esac
+            done
+            exec ${pkgs.coreutils}/bin/env -u NODE_OPTIONS -u NODE_PATH ${pkgs.nodejs_24}/bin/node "$@"
+            LAUNCHER
+              chmod 555 "$out/bin/recompute-node"
+            '';
+          };
           bbNativeRuntime =
             if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.callPackage ./nix/bb-native-runtime.nix { }
@@ -59,6 +103,7 @@
           packages.pinned-release-fetches = pinnedReleaseFetches;
           packages.replay-node-modules = replayNodeModules;
           packages.replay-node-modules-pin = replayNodeModulesPin;
+          packages.replay-recomputer-runtime = replayRecomputerRuntime;
 
           # The version barretenberg currently pins. Not in any dev shell and not
           # used by any build here — it is the negative control the M4 checks
@@ -160,6 +205,9 @@
             AZTEC_RECOMPUTER_INSTALL = "${replayNodeModules}";
             # Its pin (exact store path and NAR hash), which `classRecomputers` compares it with.
             AZTEC_RECOMPUTER_PIN = "${replayNodeModulesPin}";
+            # The release build, for the checks that run the PRODUCTION path (its embedded pin,
+            # its refusal of AZTEC_RECOMPUTER_PIN, its launcher). Read only by verification.
+            AZTEC_RECOMPUTER_RELEASE_RUNTIME = "${replayRecomputerRuntime}";
 
             WASI_SDK_PATH = "${wasi-sdk}";
             WASI_SDK_PREFIX = "${wasi-sdk}";

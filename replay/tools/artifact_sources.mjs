@@ -464,15 +464,21 @@ export async function artifactLoaders({ v5InstallRoot = V5_LOADER_INSTALL } = {}
 // ────────────────────────────────────────────────────────────────────────────────────────────────
 
 /**
- * The install the class recomputers come from. ONLY A READ-ONLY, NIX-BUILT INSTALL IS ACCEPTED
- * ({@link readOnlyStoreInstallProblem}): the runtime flake's `replay-node-modules` (its dev shell
- * names it in AZTEC_RECOMPUTER_INSTALL), or, inside a Nix-built runtime, this package itself. The
- * lockfile checks below prove which releases a tree was extracted from, not that its files are
- * still those bytes; a store path is immutable and addressed by its derivation, whose npm
- * dependencies are fixed by their hash, so an edit after install is impossible rather than
- * undetected. A writable `node_modules` (a developer's `npm ci`) is refused.
+ * THE PIN OF THE RECOMPUTER INSTALL, EMBEDDED AT BUILD TIME. The runtime flake's
+ * `replay-recomputer-runtime` substitutes the store path of `replay-node-modules-pin` (a store file
+ * naming the install's exact store path, NAR hash and the absolute `nix` to check it with) for the
+ * placeholder below, so the pin is an input of the runtime's own derivation and nothing at run time
+ * can name another. There is NO fallback: in a source checkout the placeholder is unsubstituted and
+ * the production entry point refuses. There is no environment override either: AZTEC_RECOMPUTER_PIN
+ * and AZTEC_RECOMPUTER_INSTALL are honoured only by the test entry point, and their presence makes a
+ * non-test build REFUSE rather than ignore them.
  */
-export const RECOMPUTER_INSTALL = process.env.AZTEC_RECOMPUTER_INSTALL || join(HERE, '..');
+const EMBEDDED_RECOMPUTER_PIN = '@embeddedRecomputerPin@';
+/** `release` in the runtime derivation; the placeholder in a source checkout; `test` in a test build. */
+const RECOMPUTER_BUILD_KIND = '@recomputerBuildKind@';
+const substituted = (v) => !v.startsWith('@');
+/** What this copy of the code is: `release`, `test`, or `source` (an unsubstituted checkout). */
+export const recomputerBuildKind = () => (substituted(RECOMPUTER_BUILD_KIND) ? RECOMPUTER_BUILD_KIND : 'source');
 
 /** The Nix store a read-only install must be in. */
 const NIX_STORE_PREFIX = '/nix/store/';
@@ -590,6 +596,55 @@ export function moduleResolutionProblem(top, real, packages) {
       queue.push(found);
     }
   }
+  return lockClosureProblem(top, real, inside);
+}
+
+/**
+ * THE WHOLE LOCKFILE CLOSURE, not only what the imported packages declare: every package the
+ * install's lock lists (a dev-only one is not installed; an optional one may be absent) must be
+ * installed inside the store path, and each of its dependencies, optional dependencies and
+ * non-optional peers must be found, in Node's search order, inside it too.
+ */
+function lockClosureProblem(top, real, inside) {
+  let lock;
+  try {
+    lock = JSON.parse(readFileSync(join(real, 'package-lock.json'), 'utf8'));
+  } catch (err) {
+    return `the install has no readable package-lock.json (${err?.message ?? err})`;
+  }
+  for (const [key, entry] of Object.entries(lock.packages ?? {})) {
+    if (!key.startsWith('node_modules/') || entry?.dev === true) continue;
+    const dir = join(real, key);
+    if (!existsSync(join(dir, 'package.json'))) {
+      if (entry?.optional === true || entry?.devOptional === true) continue;
+      return `the lock lists ${key}, which is not installed`;
+    }
+    let pkgDir;
+    try {
+      pkgDir = realpathSync(dir);
+    } catch (err) {
+      return `${dir} does not resolve (${err?.message ?? err})`;
+    }
+    if (!inside(pkgDir)) return `${key} resolves to ${pkgDir}, outside the install's store path ${top}`;
+    const lookup = createRequire(join(pkgDir, 'package.json')).resolve.paths;
+    const optionalPeer = (d) => entry?.peerDependenciesMeta?.[d]?.optional === true;
+    const deps = { ...entry?.peerDependencies, ...entry?.optionalDependencies, ...entry?.dependencies };
+    for (const dep of Object.keys(deps)) {
+      if (isBuiltin(dep)) continue;
+      const found = (lookup(dep) ?? []).map((p) => join(p, dep)).find((d) => existsSync(join(d, 'package.json')));
+      if (found === undefined) {
+        if (entry?.optionalDependencies?.[dep] !== undefined || optionalPeer(dep)) continue;
+        return `${key} depends on ${dep}, which Node cannot find`;
+      }
+      let rp;
+      try {
+        rp = realpathSync(found);
+      } catch (err) {
+        return `${found} does not resolve (${err?.message ?? err})`;
+      }
+      if (!inside(rp)) return `${key} depends on ${dep}, which Node would load from ${rp}, outside the install's store path ${top}`;
+    }
+  }
   return null;
 }
 
@@ -601,8 +656,11 @@ export const storePathOf = (real, storePrefix = NIX_STORE_PREFIX) => storePrefix
  * --json`, no network), or `unavailable: <why>` when it cannot be read. Recorded with every
  * recomputation, beside the store path, so a reader can check the install the stdlib came from.
  */
-export function narHashOf(storePath) {
-  const r = spawnSync('nix', ['--extra-experimental-features', 'nix-command', 'path-info', '--json', storePath],
+export function narHashOf(storePath, nixBin) {
+  if (typeof nixBin !== 'string' || !nixBin.startsWith(NIX_STORE_PREFIX)) {
+    return `unavailable: no absolute nix in the store to ask (${nixBin})`;
+  }
+  const r = spawnSync(nixBin, ['--extra-experimental-features', 'nix-command', 'path-info', '--json', storePath],
     { encoding: 'utf8', timeout: 30000 });
   if (r.status !== 0) return `unavailable: nix path-info exited ${r.status ?? r.signal} ${String(r.stderr ?? r.error ?? '').trim().slice(0, 120)}`;
   try {
@@ -615,7 +673,7 @@ export function narHashOf(storePath) {
 }
 
 /** Options that make Node load a module before (or instead of) the code it was asked to run. */
-const MODULE_HOOK = /^(--require|-r|--import|--loader|--experimental-loader)(=|$)/;
+const MODULE_HOOK = /^(--require|-r|--import|--loader|--experimental-loader|--inspect[a-z-]*|--preserve-symlinks[a-z-]*|-C|--conditions)(=|$)|^-C./;
 
 /**
  * Why Node's module loading is not the plain, cleared one the recomputation needs, or `null`: no
@@ -627,17 +685,36 @@ export function moduleEnvironmentProblem({ env = process.env, execArgv = process
   globalPaths = Module.globalPaths ?? [], home = homedir() } = {}) {
   const opts = (env.NODE_OPTIONS ?? '').split(/\s+/).filter(Boolean);
   const hook = opts.find((o) => MODULE_HOOK.test(o)) ?? execArgv.find((a) => MODULE_HOOK.test(a));
-  if (hook !== undefined) return `node runs with a module hook (${hook}), which loads code before the recomputation`;
+  if (hook !== undefined) return `node runs with a module hook (${hook}), which loads code before the recomputation or changes how modules resolve`;
   if ((env.NODE_PATH ?? '') !== '') return `NODE_PATH is set (${env.NODE_PATH}): Node may resolve a module from it`;
   const homePath = globalPaths.find((p) => home && (p === home || p.startsWith(`${home}/`)) && existsSync(p));
   if (homePath !== undefined) return `a global module folder exists under $HOME (${homePath}); Node searches it`;
   return null;
 }
 
-/** The pin of the recomputer install: a store file the runtime flake writes (or a Nix-built
- *  runtime bakes beside this code), naming the install's exact store path and NAR hash. */
-export const RECOMPUTER_PIN = process.env.AZTEC_RECOMPUTER_PIN || join(HERE, '..', 'recomputer-install-pin.json');
 const PIN_FORMAT = 'aztec-avm-runtime/recomputer-install-pin@1';
+
+/** The pin at `pinPath`, read only after it is shown to be a read-only store file, or `{ problem }`. */
+export function readPin(pinPath, { storePrefix = NIX_STORE_PREFIX } = {}) {
+  let real;
+  try {
+    real = realpathSync(pinPath);
+  } catch (err) {
+    return { problem: `no pin for the recomputer install (${pinPath}: ${err?.message ?? err}); an unpinned install is refused` };
+  }
+  if (!real.startsWith(storePrefix)) return { problem: `the pin ${pinPath} resolves to ${real}, which is not in the Nix store` };
+  try {
+    accessSync(real, fsConstants.W_OK);
+    return { problem: `the pin ${real} is writable` };
+  } catch { /* read-only: required */ }
+  try {
+    const pin = JSON.parse(readFileSync(real, 'utf8'));
+    if (pin?.format !== PIN_FORMAT) return { problem: `the pin ${real} has format ${pin?.format}, not ${PIN_FORMAT}` };
+    return { pin, real };
+  } catch (err) {
+    return { problem: `the pin ${real} is unreadable (${err?.message ?? err})` };
+  }
+}
 
 /**
  * Why the install at `storePath` (NAR hash `narHash`) is not the PINNED one, or `null`. The pin is
@@ -645,7 +722,7 @@ const PIN_FORMAT = 'aztec-avm-runtime/recomputer-install-pin@1';
  * exactly its store path AND have exactly its NAR hash. Any other store path is refused, however
  * it got there: a tree added to the store by hand lands at a different, content-addressed path.
  */
-export function installPinProblem(storePath, narHash, pinPath = RECOMPUTER_PIN, { storePrefix = NIX_STORE_PREFIX } = {}) {
+export function installPinProblem(storePath, narHash, pinPath, { storePrefix = NIX_STORE_PREFIX } = {}) {
   let real;
   try {
     real = realpathSync(pinPath);
@@ -664,6 +741,7 @@ export function installPinProblem(storePath, narHash, pinPath = RECOMPUTER_PIN, 
     return `the pin ${real} is unreadable (${err?.message ?? err})`;
   }
   if (pin?.format !== PIN_FORMAT) return `the pin ${real} has format ${pin?.format}, not ${PIN_FORMAT}`;
+  if (typeof pin.nixBin !== 'string' || !pin.nixBin.startsWith(storePrefix)) return `the pin ${real} names no absolute nix in the store`;
   if (pin.storePath !== storePath) return `the install is ${storePath}, the pin names ${pin.storePath}`;
   if (pin.narHash !== narHash) return `the install's NAR hash is ${narHash}, the pin's ${pin.narHash}`;
   return null;
@@ -674,7 +752,38 @@ export function installPinProblem(storePath, narHash, pinPath = RECOMPUTER_PIN, 
  * there are none (`{ recomputers: Map, absent: { [name]: reason } }`). Verified as the header above
  * says before anything is imported.
  */
-export function classRecomputers({ installRoot = RECOMPUTER_INSTALL, pinPath = RECOMPUTER_PIN } = {}) {
+export function classRecomputers() {
+  const none = (why) => ({ recomputers: new Map(), absent: { install: why } });
+  const kind = recomputerBuildKind();
+  if (kind !== 'test') {
+    const named = ['AZTEC_RECOMPUTER_PIN', 'AZTEC_RECOMPUTER_INSTALL'].filter((k) => (process.env[k] ?? '') !== '');
+    if (named.length > 0) {
+      return none(`${named.join(' and ')} ${named.length > 1 ? 'are' : 'is'} set, and this is a ${kind} build: `
+        + 'a pin or install named by the environment is honoured only by a test build');
+    }
+  }
+  if (!substituted(EMBEDDED_RECOMPUTER_PIN)) {
+    return none('this copy of the code embeds no recomputer pin (a source checkout): only the runtime '
+      + 'derivation (replay-recomputer-runtime) can recompute a class');
+  }
+  const read = readPin(EMBEDDED_RECOMPUTER_PIN);
+  if (read.problem) return none(read.problem);
+  return recomputersFrom({ installRoot: read.pin.storePath, pinPath: EMBEDDED_RECOMPUTER_PIN });
+}
+
+/**
+ * TEST ENTRY POINT. The recomputers for an explicitly named install and pin, so the checks can be
+ * exercised from a source checkout. Refused in a release build: production reaches recomputation
+ * only through {@link classRecomputers} and its embedded pin.
+ */
+export function classRecomputersForTests({ installRoot, pinPath }) {
+  if (recomputerBuildKind() === 'release') {
+    return { recomputers: new Map(), absent: { install: 'the test entry point is refused in a release build' } };
+  }
+  return recomputersFrom({ installRoot, pinPath });
+}
+
+function recomputersFrom({ installRoot, pinPath }) {
   const none = (why) => ({ recomputers: new Map(), absent: { install: why } });
   const environment = moduleEnvironmentProblem();
   if (environment !== null) return none(environment);
@@ -686,7 +795,10 @@ export function classRecomputers({ installRoot = RECOMPUTER_INSTALL, pinPath = R
   // resolved again, so a symlink swapped after the check cannot redirect anything.
   const importRoot = checked.real;
   const storePath = checked.top;
-  const install = { storePath, narHash: narHashOf(storePath) };
+  const read = readPin(pinPath);
+  if (read.problem) return none(read.problem);
+  // nix BY ABSOLUTE PATH, the one the pin names (a store path), never a PATH lookup.
+  const install = { storePath, narHash: narHashOf(storePath, read.pin.nixBin) };
   const pinned = installPinProblem(storePath, install.narHash, pinPath);
   if (pinned !== null) return none(pinned);
   const nm = join(importRoot, 'node_modules');
