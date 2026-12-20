@@ -217,21 +217,36 @@ export async function confirmL1ToL2MessageReads(
   tx: { txHash: string; l2BlockNumber: number },
   reads: readonly L1ToL2MessageRead[],
   seed: L1ToL2Seed,
+  /**
+   * DEFERRAL, for a round that is not converged. Given, an unconfirmable read is pushed here instead
+   * of thrown, and the remaining reads are still decided. The hydration loop passes it on a round
+   * that seeded other state: a read's hash is computed by the contract and can depend on storage
+   * that round has only just fetched (a bridge's portal address is the measured case), so the
+   * round's hash is not yet the transaction's. Omitted, every unconfirmable read refuses at once.
+   */
+  deferred?: L1ToL2MessageNotConfirmed[],
 ): Promise<number> {
   let added = 0;
+  const refuse = (err: L1ToL2MessageNotConfirmed) => {
+    if (deferred === undefined) throw err;
+    deferred.push(err);
+  };
   for (const read of reads) {
     const k = key(read.leafIndex, read.msgHash);
     if (seed.has(k)) continue;
     if (BigInt(read.msgHash) === 0n) {
-      throw new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'zero-hash');
+      refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'zero-hash'));
+      continue;
     }
     const witness = await source.getL1ToL2MessageMembershipWitness(settlingBlock, Fr.fromHexString(read.msgHash));
     if (witness === undefined) {
-      throw new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'no-witness');
+      refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'no-witness'));
+      continue;
     }
     const [witnessIndex] = witness;
     if (witnessIndex !== read.leafIndex) {
-      throw new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'index-mismatch', witnessIndex);
+      refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'index-mismatch', witnessIndex));
+      continue;
     }
     seed.set(k, { leafIndex: read.leafIndex, msgHash: read.msgHash, confirmedAtBlock: settlingBlock });
     added += 1;

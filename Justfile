@@ -3294,6 +3294,22 @@ verify-l2-l1-to-l2-refusal:
     fi
     node verification/test_l1_to_l2_message_read_refuses_by_name.mjs
 
+# An L1->L2 read the node does not confirm is refused only on a round that changed nothing else; on a
+# round that also seeded state it is decided again next round. Both live-captured bridge claims in
+# replay/fixtures replay offline and reproduce, each after a deferral; the second line runs them
+# against a copy of the replay that confirms on every round, which must refuse both. Needs a module
+# with the L1-to-L2 overlay: AVM_WASM_PATH=<avm.wasm> just verify-l7-converged-round. Working tree.
+verify-l7-converged-round:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-converged-round: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_read_decided_on_converged_round.mjs || exit $?
+    node verification/test_l1_to_l2_read_decided_on_converged_round.mjs --mutate
+
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
 verify-l2-hydration-bound:

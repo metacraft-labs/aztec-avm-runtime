@@ -79,6 +79,7 @@ import {
   checkConvergedL1ToL2Reads,
   confirmL1ToL2MessageReads,
   decodeL1ToL2MessageReads,
+  type L1ToL2MessageNotConfirmed,
   type L1ToL2MessageWitnessSource,
 } from './l1_to_l2_message_seed.ts';
 
@@ -660,9 +661,6 @@ async function hydrateAndReplay(
 
     const answered = await answerQueries(source, parent, queries, seed, excluded, view);
     const placedNoteHashes = outcome === undefined ? 0 : placeOverlayNoteHashes(view, instance, outcome.result, seed, settled);
-    const confirmedL1ToL2 = outcome === undefined
-      ? 0
-      : await confirmRoundL1ToL2Reads(options.l1ToL2MessageSource, instance, settled, seed);
 
     // UNDECLARED CALLEES, FOUND FROM WHAT THE ROUND ALREADY HAS. See
     // `discoverContractsFromSeed`: this is the difference between a replay that executes and one
@@ -672,6 +670,23 @@ async function hydrateAndReplay(
     const discovered = options.discovery === undefined
       ? { added: 0, addresses: [] as string[], unreachable: undefined as string | undefined }
       : await discoverContractsFromSeed(options.discovery, settled, seed, queries);
+
+    // THE L1->L2 READS ARE DECIDED LAST, AND ONLY A ROUND THAT CHANGED NOTHING ELSE MAY REFUSE ONE.
+    // The message hash an L1TOL2MSGEXISTS checks is computed by the contract, often from its own
+    // storage: a bridge hashes its portal address into it. A round that has just fetched storage the
+    // module did not have ran with zeros there, so its hash is not the transaction's, and the node
+    // rightly holds no such message. Measured on two testnet bridge claims (blocks 80425, 81685):
+    // round 4 first reached the portal-address slot, hashed with sender 0, and was refused before
+    // round 5 could seed the slot. So on a round that made other progress an unconfirmable read is
+    // DEFERRED to the next round, which re-runs it with that state; on a round that made none, it
+    // refuses by name exactly as before.
+    const otherProgress = answered.added + discovered.added + placedNoteHashes
+      + (round === 1 ? seedSize(seed).nullifiers + seedSize(seed).publicData : 0);
+    const deferredL1ToL2: L1ToL2MessageNotConfirmed[] = [];
+    const confirmedL1ToL2 = outcome === undefined
+      ? 0
+      : await confirmRoundL1ToL2Reads(options.l1ToL2MessageSource, instance, settled, seed,
+        otherProgress > 0 ? deferredL1ToL2 : undefined);
     spent(round - 1, `after answering the queries of round ${round}`);
 
     const record: HydrationRound = {
@@ -679,6 +694,9 @@ async function hydrateAndReplay(
       seeded: answered.seeded, skipped: answered.skipped,
       ...(discovered.added === 0 ? {} : { discoveredContracts: discovered.addresses }),
       ...(discovered.unreachable === undefined ? {} : { discoveryUnreachable: discovered.unreachable }),
+      ...(deferredL1ToL2.length === 0 ? {} : {
+        deferredL1ToL2Reads: deferredL1ToL2.map((e) => ({ leafIndex: e.leafIndex.toString(), msgHash: e.msgHash, reason: e.reason })),
+      }),
       ...(refusal === undefined ? {} : { refusal }),
       ...(round === 1 ? { openingSeed: seedSize(seed) } : {}),
     };
@@ -690,8 +708,7 @@ async function hydrateAndReplay(
     // seeded opening position reads as no progress at all.
     // A DISCOVERED CONTRACT IS PROGRESS. It changes what the next round executes just as surely as
     // a seeded leaf does, and without this the loop can stop on the round that found one.
-    const progress = answered.added + discovered.added + placedNoteHashes + confirmedL1ToL2
-      + (round === 1 ? seedSize(seed).nullifiers + seedSize(seed).publicData : 0);
+    const progress = otherProgress + confirmedL1ToL2;
 
     if (round > 1 && progress === 0 && outcome !== undefined) {
       // L6: A CONVERGED RUN THAT READ A NOTE HASH THE SEED DOES NOT HOLD. `UNANSWERABLE_TREES`
@@ -745,12 +762,13 @@ async function confirmRoundL1ToL2Reads(
   instance: ReplayAvmInstance,
   settled: SettledTransaction,
   seed: ResidentSeed,
+  deferred?: L1ToL2MessageNotConfirmed[],
 ): Promise<number> {
   if (source === undefined || typeof instance.seedL1ToL2Message !== 'function') return 0;
   const raw = instance.l1ToL2MessageReads?.() ?? null;
   if (raw === null || raw.length === 0) return 0;
   return confirmL1ToL2MessageReads(source, BlockNumber(settled.l2BlockNumber), settled,
-    decodeL1ToL2MessageReads(raw), seed.l1ToL2Messages);
+    decodeL1ToL2MessageReads(raw), seed.l1ToL2Messages, deferred);
 }
 
 function finish(

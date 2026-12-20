@@ -46,7 +46,7 @@
     "reproduced": true,
     "released": false,
     "known_defects": [
-      "known defect: L1-to-L2 message hash computed in wasm differs from the chain (differential pending). On two testnet bridge claims (blocks 80425 and 81685) the module records the right leaf index and a message hash the node does not hold, while the node's witness for the hash the L1 Inbox emitted is at that index; the replay refuses them as L1ToL2MessageNotConfirmed. No pin or promotion moves to this module until the operation is named and a fix is tested."
+      "FIXED IN THE REPLAY, NOT IN THIS MODULE: the L1-to-L2 message hash a bridge claim records was computed on a hydration round that had not yet seeded the bridge's own storage (its portal address, the message's sender), so the node held no such message and the replay refused L1ToL2MessageNotConfirmed before the next round could recompute it. A native build of the same reactor source answers the same 32 module calls byte for byte, so the module computes what it is given; the replay now refuses an unconfirmed read only on a round that changed nothing else, and the two testnet claims (blocks 80425 and 81685) reproduce. No pin or promotion moves to this module until the replay fix has landed and the L7 checks have run over it."
     ],
     "outstanding": [
       "the L7 milestone's verify-l7 over a live-captured fixture (P1) and its closure",

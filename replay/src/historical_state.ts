@@ -628,6 +628,12 @@ export type HydrationRound = {
    * then aborts on `maybe_instance.has_value()` needs to know which of the two this round was.
    */
   readonly discoveryUnreachable?: string;
+  /**
+   * L1-to-L2 reads this round could not confirm and DEFERRED, because the round also seeded other
+   * state its message hash may depend on. Present only when there were some. A deferred read is
+   * decided again next round; on a round with no other progress it refuses by name.
+   */
+  readonly deferredL1ToL2Reads?: readonly { leafIndex: string; msgHash: string; reason: string }[];
   /** Round 1 only: what the opening position seeded before any query had been reported. */
   readonly openingSeed?: { nullifiers: number; publicData: number; contracts: number };
 };

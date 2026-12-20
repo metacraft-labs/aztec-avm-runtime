@@ -300,7 +300,13 @@ try {
       // like a recording that could not be asked.
       + (r.discoveryUnreachable === undefined
         ? ''
-        : `, discovery could not ask (${r.discoveryUnreachable})`)),
+        : `, discovery could not ask (${r.discoveryUnreachable})`)
+      // A read deferred because the round also seeded state its hash may depend on: decided again
+      // next round, refused by name only on a round that changes nothing else.
+      + (r.deferredL1ToL2Reads === undefined
+        ? ''
+        : `, DEFERRED ${r.deferredL1ToL2Reads.length} L1->L2 read(s) to the next round (`
+          + r.deferredL1ToL2Reads.map((d) => `leaf ${d.leafIndex}: ${d.reason}`).join('; ') + ')')),
   });
 } catch (err) {
   if (capturePath) {

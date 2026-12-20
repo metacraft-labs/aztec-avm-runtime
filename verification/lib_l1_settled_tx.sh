@@ -88,7 +88,14 @@ export L5_FIXTURES
 NOIR_FRAMES_FIXTURES=(published_snapshot_step_positions.json)
 export NOIR_FRAMES_FIXTURES
 
-L1_ALL_FIXTURES=("${L1_FIXTURES[@]}" "${L2_FIXTURES[@]}")
+# L7'S FIXTURES: two live-captured testnet bridge claims, each a recorded JSON-RPC session of the
+# whole replay (`replay_settled_transaction.mjs --capture`), including the node's
+# `getL1ToL2MessageMembershipWitness` answer. Recorded sessions like L2's, so they go through the
+# same capturedBy loop; declared apart so an L1 or L2 assertion never ranges over them.
+L7_FIXTURES=(testnet_l1_to_l2_claim_tx.json testnet_l1_to_l2_claim_tx_2.json)
+export L7_FIXTURES
+
+L1_ALL_FIXTURES=("${L1_FIXTURES[@]}" "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}")
 export L1_ALL_FIXTURES
 
 l1_prepare() {
@@ -116,8 +123,8 @@ l1_prepare() {
   # L2's are asserted present and tracked too — a declared fixture that is not committed is the
   # failure this pair exists for, and it does not become less of one for belonging to a later
   # milestone.
-  for f in "${L2_FIXTURES[@]}"; do
-    assert_file "…the declared L2 fixture $f" "$L1_FIXTURE_DIR/$f"
+  for f in "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}"; do
+    assert_file "…the declared L2/L7 fixture $f" "$L1_FIXTURE_DIR/$f"
     assert_true "…and $f is TRACKED, so the suite runs from a clean checkout" \
       git -C "$REPO_ROOT" ls-files --error-unmatch "replay/fixtures/$f"
   done
@@ -152,7 +159,7 @@ l1_prepare() {
   done
 
   # The set, not just the members: an undeclared fixture is as much a finding as a missing one.
-  assert_eq "the fixtures on disk are exactly the ones declared here, L1's, L2's, L5's and the frame gate's" \
+  assert_eq "the fixtures on disk are exactly the ones declared here, L1's, L2's, L7's, L5's and the frame gate's" \
     "$(printf '%s\n' "${L1_ALL_FIXTURES[@]}" "${L5_FIXTURES[@]}" "${NOIR_FRAMES_FIXTURES[@]}" | sort | tr '\n' ' ')" \
     "$(cd "$L1_FIXTURE_DIR" && ls -1 ./*.json 2>/dev/null | sed 's|^\./||' | sort | tr '\n' ' ')"
 }
