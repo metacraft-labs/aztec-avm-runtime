@@ -49,7 +49,7 @@ TEST_NAME="verify_carry_ledger_complete"
 
 SERIES="$REPO_ROOT/carry/series.json"
 LEDGER="$REPO_ROOT/CARRY-LEDGER.md"
-SPECS="$WORKSPACE_ROOT/codetracer-specs"
+SPECS="$PATCH_SERIES_ROOT"
 
 assert_file "the carry set manifest exists" "$SERIES"
 assert_file "the carry ledger exists" "$LEDGER"
@@ -221,7 +221,12 @@ for p in d["patches"]:
         bad.append("%s: submission script is not executable" % p["id"])
     # The convention requires the URL in the entry's PR.md too.
     md = os.path.join(specs, "upstream-bugs", p["entry"], "PR.md")
-    text = open(md).read() if os.path.isfile(md) else ""
+    if not os.path.isfile(md):
+        # An absent PR.md is not one without a Status line: name the cause, which is usually a
+        # missing or misplaced patch-series checkout (PATCH_SERIES_ROOT in lib.sh).
+        bad.append("%s: %s not found (is the patch-series checkout at %s?)" % (p["id"], md, specs))
+        continue
+    text = open(md).read()
     m = re.search(r"^\*\*Status:\*\*(.*)$", text, re.MULTILINE)
     if not m:
         bad.append("%s: %s has no **Status:** line" % (p["id"], md))
