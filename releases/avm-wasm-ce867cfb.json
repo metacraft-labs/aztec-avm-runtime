@@ -45,6 +45,9 @@
   "status": {
     "reproduced": true,
     "released": false,
+    "known_defects": [
+      "known defect: L1-to-L2 message hash computed in wasm differs from the chain (differential pending). On two testnet bridge claims (blocks 80425 and 81685) the module records the right leaf index and a message hash the node does not hold, while the node's witness for the hash the L1 Inbox emitted is at that index; the replay refuses them as L1ToL2MessageNotConfirmed. No pin or promotion moves to this module until the operation is named and a fix is tested."
+    ],
     "outstanding": [
       "the L7 milestone's verify-l7 over a live-captured fixture (P1) and its closure",
       "a release carrying these bytes, cut by the release path the project approves",
