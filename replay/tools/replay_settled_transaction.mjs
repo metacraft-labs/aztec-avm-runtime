@@ -147,6 +147,27 @@ const compactThreshold = (() => {
 })();
 const json = argv.includes('--json');
 
+// `--control skip-l1-to-l2-seed`: L7's N4 control, and NOTHING ELSE. It replays a recorded
+// transaction with the L1-to-L2 seed switched off, so a claim that read that tree runs against an
+// empty one and must diverge from the chain. Its output is the evidence of a control, never of a
+// replay, so it is accepted only on an OFFLINE fixture replay and refused beside every flag that
+// reaches a node or writes something a publisher could pick up. The report says it is a control.
+const control = arg('control');
+if (control !== undefined) {
+  const CONTROLS = ['skip-l1-to-l2-seed'];
+  const forbidden = ['url', 'tx', 'capture', 'ct', 'body-store', 'body-file', 'sources']
+    .filter((f) => argv.includes(`--${f}`));
+  const why = !CONTROLS.includes(control) ? `'${control}' is not a control (known: ${CONTROLS.join(', ')})`
+    : fixturePath === undefined ? 'a control replays a recorded fixture: pass --fixture'
+      : forbidden.length > 0 ? `a control cannot be combined with ${forbidden.map((f) => `--${f}`).join(', ')}`
+        : null;
+  if (why !== null) {
+    console.error(`replay: refusing --control: ${why}.`);
+    process.exit(2);
+  }
+  console.error(`replay: CONTROL RUN (${control}): the L1-to-L2 seed is off; this output is not a replay.`);
+}
+
 // THE WALL-CLOCK BUDGET (`replay/src/replay_budget.ts`): `--budget-s <whole seconds>`, default 1200,
 // justified there by the slowest converging replay measured (902 s). Started HERE, before the first
 // node call, so the time spent fetching the transaction and its block body counts against it too.
@@ -272,6 +293,7 @@ let outcome;
 try {
   outcome = await replaySettledTransaction(host, client, settled, encodeReplayInputs, {
     budget,
+    ...(control === 'skip-l1-to-l2-seed' ? { skipL1ToL2SeedForControl: true } : {}),
     // L1->L2 MESSAGE READS are confirmed against the same client, at the settling block
     // (`l1_to_l2_message_seed.ts`); a read it does not confirm is refused by name.
     l1ToL2MessageSource: client,
@@ -515,6 +537,7 @@ if (capturePath) {
 
 // ---- the report -------------------------------------------------------------------------------
 const report = {
+  ...(control === undefined ? {} : { control }),
   // Which revision of this runtime made the decisions below (binding, pin, admission).
   runtime: runtimeIdentity(),
   txHash: settled.txHash,

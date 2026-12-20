@@ -13,7 +13,10 @@
 //       of replay/tools/l1_to_l2_host_methods.ts -> L1ToL2MessageNotConfirmed (no-witness).
 //   N5  a module WITHOUT the record export (the published 0f2fb11e, $AVM_WASM_NO_OVERLAY_PATH) over
 //       BOTH captured claims, unedited -> L1ToL2MessageReadUnanswerable.
-//   (N4, the seed skipped by a controls-only flag, is its own commit with the flag.)
+//   N4  the seed skipped (`--control skip-l1-to-l2-seed`), unedited fixture: the replay reverts where
+//       the chain did not, the comparator reports it divergent, and the report says it is a control.
+//       The flag is refused (exit 2) without --fixture, beside --url, --ct, --capture or
+//       --body-file, and when it names no known control.
 //
 // WHAT IS SYNTHESISED, AND WHY. N1's moved answer and the null answers in N1 and N3 are written
 // into the copy, because they are answers the live node cannot be made to give on demand: a node
@@ -23,7 +26,9 @@
 // MUTATIONS (--mutate), the spec's two, each against a mutant copy of
 // replay/src/l1_to_l2_message_seed.ts; the arm named must go RED:
 //   - drop the index comparison           -> N2 no longer refuses;
-//   - accept a missing witness as absent  -> N1 no longer refuses as NotConfirmed.
+//   - accept a missing witness as absent  -> N1 no longer refuses as NotConfirmed;
+// and one for N4's flag:
+//   - the loop ignores the control option -> N4 reproduces instead of diverging.
 //
 // Usage: test_l7_negative_controls.mjs [--mutate]
 //   $AVM_WASM_PATH           a module with the L1-to-L2 overlay (N1-N3)
@@ -91,6 +96,11 @@ const PERTURB_RECORDS = {
       });`,
 };
 const DROP_INDEX_CHECK = { file: 'src/l1_to_l2_message_seed.ts', from: 'if (witnessIndex !== read.leafIndex) {', to: 'if (false) {' };
+const IGNORE_CONTROL = {
+  file: 'src/replay_execution.ts',
+  from: "outcome === undefined || options.skipL1ToL2SeedForControl === true",
+  to: 'outcome === undefined',
+};
 const MISSING_AS_ABSENT = {
   file: 'src/l1_to_l2_message_seed.ts',
   from: `    if (witness === undefined) {
@@ -129,6 +139,27 @@ try {
       t.check(n5.report === null && n5.refusal === 'L1ToL2MessageReadUnanswerable',
         `N5: ${f.split('/').pop()} on a module without the record export is refused as read-unanswerable`, said(n5));
     }
+    const n4 = replayFixture(root, { fixturePath: FIXTURE, modulePath: overlay, extraArgs: ['--control', 'skip-l1-to-l2-seed'] });
+    // A divergent replay exits 1 WITH a report; a refusal exits non-zero WITHOUT one.
+    t.check(n4.status === 1 && n4.report !== null && n4.report?.control === 'skip-l1-to-l2-seed'
+      && n4.report?.verdict?.reproduced === false && n4.report?.replayed?.revertCode !== n4.report?.published?.revertCode,
+      'N4: with the seed skipped the replay reverts where the chain did not, and is reported divergent, as a control',
+      `${said(n4)}; published ${JSON.stringify(n4.report?.published)}, replayed ${JSON.stringify(n4.report?.replayed)}, `
+      + `verdict ${JSON.stringify(n4.report?.verdict && { r: n4.report.verdict.reproduced, m: n4.report.verdict.mismatched })}`);
+    for (const [why, args] of [
+      ['without --fixture', ['--url', 'https://example.invalid', '--tx', '0x' + '11'.repeat(32), '--control', 'skip-l1-to-l2-seed']],
+      ['beside --ct', ['--ct', join(tmp.dir, 'x.ct'), '--control', 'skip-l1-to-l2-seed']],
+      ['beside --capture', ['--capture', join(tmp.dir, 'x.json'), '--control', 'skip-l1-to-l2-seed']],
+      ['beside --body-file', ['--body-file', join(tmp.dir, 'x.bin'), '--control', 'skip-l1-to-l2-seed']],
+      ['naming no known control', ['--control', 'skip-everything']],
+    ]) {
+      const r = why === 'without --fixture'
+        ? replayFixture(root, { fixturePath: FIXTURE, modulePath: overlay, extraArgs: [] , rawArgs: args })
+        : replayFixture(root, { fixturePath: FIXTURE, modulePath: overlay, extraArgs: args });
+      t.check(r.status === 2 && /refusing --control/.test(r.stderr) && r.report === null,
+        `N4: the control flag is refused ${why}`, `status ${r.status}`);
+    }
+
     // CONTROL: the unedited fixture on the overlay module reproduces, so each refusal above is the
     // edit's doing and not the fixture's.
     const ok = replayFixture(root, { fixturePath: FIXTURE, modulePath: overlay });
@@ -138,6 +169,11 @@ try {
     cleanups.push(mi.cleanup);
     const n2 = replayFixture(root, { tool: mi.tool, fixturePath: fx('N2'), modulePath: overlay });
     t.check(!notConfirmed(n2, 'index-mismatch'), 'mutation "drop the index comparison" turns N2 red', said(n2));
+
+    const mc = makeMutant(root, [IGNORE_CONTROL], 'mut-control');
+    cleanups.push(mc.cleanup);
+    const n4 = replayFixture(root, { tool: mc.tool, fixturePath: FIXTURE, modulePath: overlay, extraArgs: ['--control', 'skip-l1-to-l2-seed'] });
+    t.check(!(n4.report?.verdict?.reproduced === false), 'mutation "the loop ignores the control option" turns N4 red', said(n4));
 
     const ma = makeMutant(root, [MISSING_AS_ABSENT], 'mut-absent');
     cleanups.push(ma.cleanup);

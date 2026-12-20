@@ -3356,9 +3356,11 @@ verify-l7-seed-export:
 
 # L7's negative controls over the live-captured bridge claims, offline: N1 (the node holds the
 # message under another hash: not confirmed, no trace), N2 (index i+1: not confirmed), N3 (the
-# recorded hash perturbed: not confirmed) and N5 (a module without the record export: unanswerable),
-# with the unedited fixture reproducing as the control. Second line: the spec's mutations (drop the
-# index comparison; accept a missing witness as absent) must each turn their arm red.
+# recorded hash perturbed: not confirmed), N4 (the seed skipped by `--control skip-l1-to-l2-seed`:
+# the replay diverges, reported as a control; the flag refused beside any production flag) and N5
+# (a module without the record export: unanswerable), with the unedited fixture reproducing as the
+# control. Second line: the spec's mutations (drop the index comparison; accept a missing witness as
+# absent) and one for N4 (the loop ignores the control option) must each turn their arm red.
 # AVM_WASM_PATH=<module with the overlay> AVM_WASM_NO_OVERLAY_PATH=<module without it, e.g. the
 # published 0f2fb11e> just verify-l7-negative-controls.
 verify-l7-negative-controls:

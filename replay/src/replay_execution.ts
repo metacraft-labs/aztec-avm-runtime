@@ -381,6 +381,14 @@ export type ReplayOptions = {
   /** How many rounds the loop may take before refusing. A bound, not a target. */
   readonly maxRounds?: number;
   /**
+   * CONTROL ONLY (L7's N4): never confirm or seed an L1-to-L2 read, and do not hold the converged
+   * run to its L1-to-L2 reads. The claim then runs against an empty L1-to-L2 tree, so a replay of a
+   * transaction that read it must diverge from the chain; that divergence is the control. Nothing a
+   * replay publishes may set this: the driver accepts it only on an offline fixture replay, refuses
+   * it beside any flag that reaches a node or writes an artifact, and marks its report as a control.
+   */
+  readonly skipL1ToL2SeedForControl?: boolean;
+  /**
    * THE WALL-CLOCK BUDGET (`replay_budget.ts`). Over it, the loop refuses as `ReplayBudgetExceeded`
    * and reports no outcome. Omitted means a budget of `DEFAULT_REPLAY_BUDGET_MS` started when this
    * call begins; a caller that runs several replays for one request (a driver with a control pass)
@@ -683,7 +691,7 @@ async function hydrateAndReplay(
     const otherProgress = answered.added + discovered.added + placedNoteHashes
       + (round === 1 ? seedSize(seed).nullifiers + seedSize(seed).publicData : 0);
     const deferredL1ToL2: L1ToL2MessageNotConfirmed[] = [];
-    const confirmedL1ToL2 = outcome === undefined
+    const confirmedL1ToL2 = outcome === undefined || options.skipL1ToL2SeedForControl === true
       ? 0
       : await confirmRoundL1ToL2Reads(options.l1ToL2MessageSource, instance, settled, seed,
         otherProgress > 0 ? deferredL1ToL2 : undefined);
@@ -727,8 +735,10 @@ async function hydrateAndReplay(
       // outcome below would be an execution whose L1TOL2MSGEXISTS answered "absent" off an empty
       // tree, whatever the chain held. Checked on the converged run only, because that is the run
       // that would be reported.
-      checkConvergedL1ToL2Reads(settled, outcome.result, instance.l1ToL2MessageReads?.() ?? null,
-        seed.l1ToL2Messages);
+      if (options.skipL1ToL2SeedForControl !== true) {
+        checkConvergedL1ToL2Reads(settled, outcome.result, instance.l1ToL2MessageReads?.() ?? null,
+          seed.l1ToL2Messages);
+      }
       return finish(instance, outcome, settled, rounds, seed, parent);
     }
     if (round > 1 && progress === 0 && outcome === undefined) {

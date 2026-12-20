@@ -20,9 +20,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 /** Run the driver over `fixturePath`. Returns { status, report (or null), stderr, refusal }. */
-export function replayFixture(root, { tool, fixturePath, modulePath, extraArgs = [] }) {
+export function replayFixture(root, { tool, fixturePath, modulePath, extraArgs = [], rawArgs }) {
+  // `rawArgs` replaces the fixture arguments entirely, for an arm that must run WITHOUT --fixture.
+  const args = rawArgs ?? ['--fixture', fixturePath, ...extraArgs];
   const r = spawnSync(process.execPath,
-    [tool ?? join(root, 'replay/tools/replay_settled_transaction.mjs'), '--fixture', fixturePath, '--module', modulePath, '--json', ...extraArgs],
+    [tool ?? join(root, 'replay/tools/replay_settled_transaction.mjs'), ...args, '--module', modulePath, '--json'],
     { cwd: root, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, env: { ...process.env, BB_BINARY_PATH: '' } });
   let report = null;
   try { report = JSON.parse(r.stdout); } catch { /* a refusal prints no report */ }
