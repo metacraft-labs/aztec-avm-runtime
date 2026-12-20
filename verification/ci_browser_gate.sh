@@ -385,7 +385,7 @@ assert_eq "…and every one of them is handed the CI token, which env-flavor: ni
 # guard. Its residue is printed, so a failure names the file and the YAML path.
 CRED_SCAN="$(python3 "$VERIFY_DIR/ci_app_credential_scan.py" "$REPO_ROOT" 2>&1)"
 CRED_RC=$?
-assert_eq "no workflow or local action hands a job an App credential, and every self-hosted job a fork's pull_request reaches is guarded" \
+assert_eq "no workflow or local action hands a job an App credential, every self-hosted job a fork's pull_request reaches is guarded, every action is pinned by commit, and no cache is restored by prefix" \
   "0" "$CRED_RC$(printf '%s\n' "$CRED_SCAN" | grep -E '^(FOUND|UNPARSED)|NOTHING SCANNED' | sed 's/^/ /' | tr -d '\n')"
 # THE SCANNER'S OWN INSTRUMENT CHECK: every form it must catch, injected one at a time into a copy
 # of this tree, turns it red; the tree as it is stays green; an empty scan is red.
@@ -423,7 +423,7 @@ python3 - "$M28_WORKFLOW" "$WF_BROKEN" <<'PY'
 import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 fixed = ("      - name: Setup Dev Environment\n"
-         "        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev\n"
+         "        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18\n"
          "        with:\n"
          "          env-flavor: nix\n"
          "          gh-token: ${{ github.token }}\n")

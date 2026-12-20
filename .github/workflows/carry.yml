@@ -75,12 +75,12 @@ jobs:
       # The workspace layout the checks assume: aztec-packages and
       # codetracer-specs are SIBLINGS of this repository.
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
@@ -92,7 +92,7 @@ jobs:
       # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
       # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
@@ -115,7 +115,7 @@ jobs:
       # The job's own GITHUB_TOKEN, which lives as long as the job, so setup-dev-env's credential
       # broker is not needed (SEC-996; "THE CI TOKEN" at the top of avm-wasm.yml).
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           env-flavor: nix
           gh-token: ${{ github.token }}
@@ -154,7 +154,7 @@ jobs:
 
       - name: Upload the reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: downstream-carry-reports
           path: artifacts-carry
