@@ -1116,7 +1116,7 @@ for (const [label, pinOf] of NOT_LISTED) {
     const { paths, names } = debugTextsOf(genuine(), pinned.artifact.files);
     const provenance = logs.get(recording.RECORDING_METADATA_KEYS.sourceProvenance) ?? '';
     const entryOfB = provenance.split(' || ').find((e) => e.startsWith(`${ADDRESS_B} `)) ?? '';
-    A.equal(entryOfB, `${ADDRESS_B} rung=${recording.RUNG_BYTECODE_VALUE} artifact=BYTECODE-ONLY binding=pinned-package admitted=no`,
+    A.equal(entryOfB, `${ADDRESS_B} rung=${recording.RUNG_BYTECODE_VALUE} artifact=BYTECODE-ONLY binding=pinned-package admitted=no classSource=node`,
       `${label}: the provenance entry is ${JSON.stringify(entryOfB)}`);
     const step = logs.get(recording.RECORDING_METADATA_KEYS.stepProducer) ?? '';
     A.ok(paths.length > 0 && names.length > 0, 'precondition: the artifact carries paths and names');

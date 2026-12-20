@@ -221,12 +221,27 @@ export async function recomputeContractClass(
       + `(${releases.length} release(s), ${bound} artifact(s) tried)` };
 }
 
+/**
+ * Whether the node's answer is the class that was asked for. A node that answers
+ * `getContractClass(X)` with another class is refused, never used: the class proved against must
+ * be the executed one, and its id is the caller's, taken from the chain's record of the execution.
+ */
+export function nodeAnswerIsTheClass(served: ContractClassPublicLike, classId: string): boolean {
+  return sameField(served.id, classId);
+}
+
 /** A node's answer to `getContractClass`, as the resolver reads it, or nothing. */
 export type NodeClassLookup = (classId: string) => Promise<ContractClassPublicLike | null | undefined>;
 
 /**
  * The class `classId`: the node's when it serves one, otherwise recomputed from a pinned artifact.
  * The ONLY entry to recomputation: it never runs while the node answers.
+ *
+ * `classId` IS THE EXECUTED CLASS ID, FROM THE CHAIN'S RECORD OF THE EXECUTION, and nothing here
+ * derives it: a traced row's `artifacts[].contractClassId` whose `contractReferenceBlock` is its
+ * block, a capture-time block-pinned `getContract(address, block)`, or a block-pinned node query.
+ * NEVER an instance's `currentContractClassId` (wrong for an upgraded contract), an unpinned
+ * query, the artifact or the recomputation.
  */
 export async function contractClassFor(
   classId: string,
@@ -239,7 +254,13 @@ export async function contractClassFor(
   | { readonly refused: string; readonly attempts: readonly RecomputationAttempt[] }
 > {
   const served = await fromNode(classId);
-  if (served !== null && served !== undefined) return { contractClass: served, source: { kind: 'node' } };
+  if (served !== null && served !== undefined) {
+    if (!nodeAnswerIsTheClass(served, classId)) {
+      return { refused: `the node answered getContractClass(${classId}) with class ${served.id}; `
+        + 'a class other than the executed one is refused, never used', attempts: [] };
+    }
+    return { contractClass: served, source: { kind: 'node' } };
+  }
   const r = await recomputeContractClass(classId, releases, recomputers, options);
   if (r.ok) return { contractClass: r.contractClass, source: r.source };
   return { refused: `the node no longer serves class ${classId}, and ${r.reason}`, attempts: r.attempts };

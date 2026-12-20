@@ -35,6 +35,9 @@
           # Protocol-contract releases this tree does not install, pinned as fixed-output fetches
           # of their registry tarballs (replay/pinned-release-fetches.json). Data only.
           pinnedReleaseFetches = pkgs.callPackage ./nix/pinned-release-fetches.nix { };
+          # replay/'s npm dependencies in a read-only store path: the only install the class
+          # recomputation loads its stdlib from (nix/replay-node-modules.nix).
+          replayNodeModules = pkgs.callPackage ./nix/replay-node-modules.nix { nodejs = pkgs.nodejs_24; };
           bbNativeRuntime =
             if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.callPackage ./nix/bb-native-runtime.nix { }
@@ -44,6 +47,7 @@
         {
           packages.wasi-sdk = wasi-sdk;
           packages.pinned-release-fetches = pinnedReleaseFetches;
+          packages.replay-node-modules = replayNodeModules;
 
           # The version barretenberg currently pins. Not in any dev shell and not
           # used by any build here — it is the negative control the M4 checks
@@ -139,6 +143,10 @@
             # The unpacked artifacts of the releases in replay/pinned-release-fetches.json, which
             # replay/tools/artifact_sources.mjs offers as `pinned-package` candidates.
             AZTEC_PINNED_RELEASE_FETCHES = "${pinnedReleaseFetches}";
+
+            # The read-only, Nix-built install the class recomputation loads its stdlib from
+            # (replay/tools/artifact_sources.mjs `classRecomputers` refuses any writable one).
+            AZTEC_RECOMPUTER_INSTALL = "${replayNodeModules}";
 
             WASI_SDK_PATH = "${wasi-sdk}";
             WASI_SDK_PREFIX = "${wasi-sdk}";

@@ -23,7 +23,7 @@
 // byte-identical bytecode. The install is a convenience about WHERE to look and never about
 // whether the answer is right.
 
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, existsSync, realpathSync, accessSync, constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
@@ -460,8 +460,43 @@ export async function artifactLoaders({ v5InstallRoot = V5_LOADER_INSTALL } = {}
 // load.
 // ────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** The install the class recomputers come from: this package, replay/. */
-export const RECOMPUTER_INSTALL = join(HERE, '..');
+/**
+ * The install the class recomputers come from. ONLY A READ-ONLY, NIX-BUILT INSTALL IS ACCEPTED
+ * ({@link readOnlyStoreInstallProblem}): the runtime flake's `replay-node-modules` (its dev shell
+ * names it in AZTEC_RECOMPUTER_INSTALL), or, inside a Nix-built runtime, this package itself. The
+ * lockfile checks below prove which releases a tree was extracted from, not that its files are
+ * still those bytes; a store path is immutable and addressed by its derivation, whose npm
+ * dependencies are fixed by their hash, so an edit after install is impossible rather than
+ * undetected. A writable `node_modules` (a developer's `npm ci`) is refused.
+ */
+export const RECOMPUTER_INSTALL = process.env.AZTEC_RECOMPUTER_INSTALL || join(HERE, '..');
+
+/** The Nix store a read-only install must be in. */
+const NIX_STORE_PREFIX = '/nix/store/';
+
+/**
+ * Why `installRoot` is not a read-only Nix-built install, or `null` when it is: it must resolve
+ * (symlinks followed) into the Nix store, and neither it nor its node_modules may be writable.
+ */
+export function readOnlyStoreInstallProblem(installRoot) {
+  let real;
+  try {
+    real = realpathSync(installRoot);
+  } catch (err) {
+    return `${installRoot} does not resolve (${err?.message ?? err})`;
+  }
+  if (!real.startsWith(NIX_STORE_PREFIX)) {
+    return `${installRoot} resolves to ${real}, which is not in the Nix store: the recomputing stdlib `
+      + 'is loaded only from a read-only Nix-built install (the runtime flake\'s replay-node-modules)';
+  }
+  for (const p of [real, join(real, 'node_modules')]) {
+    try {
+      accessSync(p, fsConstants.W_OK);
+      return `${p} is writable: a Nix store path that can be written to is not a read-only install`;
+    } catch { /* not writable: what is required */ }
+  }
+  return null;
+}
 
 /**
  * The class recomputers, keyed by the exact stdlib release each recomputes with, or the reason
@@ -469,6 +504,9 @@ export const RECOMPUTER_INSTALL = join(HERE, '..');
  * says before anything is imported.
  */
 export function classRecomputers({ installRoot = RECOMPUTER_INSTALL } = {}) {
+  const readOnly = readOnlyStoreInstallProblem(installRoot);
+  if (readOnly !== null) return { recomputers: new Map(), absent: { install: readOnly } };
+  installRoot = realpathSync(installRoot);
   const nm = join(installRoot, 'node_modules');
   const lockOpts = { lockfilePath: join(installRoot, 'package-lock.json'), manifestPath: join(installRoot, 'package.json') };
   const recomputers = new Map();

@@ -25,10 +25,20 @@
 //   R8  end to end: resolveExecutedClass with a node that answers null resolves FeeJuice at
 //       pinned-package, and the resolution and its class binding carry the recomputed source;
 //   R9  the pins are checked: a reviewed entry with no sha256, or a different one, is refused at
-//       load; a recomputer install that does not declare an exact version yields no recomputer.
+//       load; an install outside the Nix store yields no recomputer;
+//   R10 the recomputing stdlib loads only from a read-only Nix-built install (the dev shell's
+//       AZTEC_RECOMPUTER_INSTALL); the writable dev install, replay/, is refused;
+//   R11 the executed class id is the caller's: a node that answers with another class is refused,
+//       and class_recomputation.ts never reads an instance's currentContractClassId;
+//   R12 an unresolved class (the node served nothing, nothing recomputed) carries no class source
+//       in its report entry; a node-served one says `node`;
+//   R13 the container's ct.source-provenance record ends with the class source: recomputed (with
+//       the release and tarball sha256), node, or nothing for a class no source supplied.
 //
-// MUTATION (--mutate): the module with `classIdBinds` answering true for every pair, imported from
-// a scratch copy. R5 and R6 must go RED (the changed artifact and the swapped root then bind).
+// MUTATIONS (--mutate), each a scratch copy of one module, each required to turn its arm RED:
+// `classIdBinds` always true (R5 and R6 bind); the read-only-store check returning no problem
+// (R10: the writable install loads); `nodeAnswerIsTheClass` always true (R11: another class is
+// used); the report defaulting to `node` (R12); the container's class-source token dropped (R13).
 //
 // MOCKS, JUSTIFIED. The node is a function answering `null` or the captured class: the real
 // testnet node does answer null for 0x1f85d8b9… today, but a check that needs the network and a
@@ -181,12 +191,101 @@ await arm(`R6 a swapped privateFunctionsRoot refuses${MUTATE ? ' (mutation)' : '
   if (MUTATE) A.ok(true);
 });
 
+// ── Probes for R10-R13, each a function of the module it tests, so --mutate can run the same probe
+// against a mutant copy and require the opposite answer. ───────────────────────────────────────
+const recording = await mod('replay/src/recording.ts');
+const outputs = await mod('replay/tools/capture_outputs.mjs');
+const RECOMPUTED_SOURCE = { kind: 'recomputed', classId: CLASS.id,
+  artifactRelease: `@aztec/protocol-contracts@${RELEASE_VERSION}`, artifact: 'FeeJuice',
+  tarballSha256: TARBALL_SHA256, tarballIntegrity: 'sha512-x', recomputedWith: [] };
+// R10: is the dev install (replay/, a writable `npm ci` tree) refused?
+const writableRefused = (src) => src.classRecomputers({ installRoot: join(root, 'replay') }).recomputers.size === 0;
+// R11: is a node answer naming ANOTHER class refused?
+const otherClassRefused = async (m) => {
+  const r = await m.contractClassFor(CLASS.id, async () => ({ ...asLike(CLASS), id: TOKEN_ROOT }), [], new Map());
+  return 'refused' in r && /answered getContractClass/.test(r.refused);
+};
+// R12: does an unresolved class (the node served nothing, nothing recomputed) carry no class source?
+const unresolvedCarriesNone = async (out) => {
+  const r = await rec.resolveExecutedClass(CAPTURED.address, CLASS.id, async () => null, [], new Map(), [], recomputers);
+  return r.resolved === false && out.artifactReportEntryFor(r).classSource === null;
+};
+// R13: the container's provenance record for a class, given its binding.
+const provenanceOf = (recMod, classSource) => {
+  const logs = new Map();
+  const writer = { declareRung: () => {}, call: () => {}, returnFrame: () => {}, push: () => {},
+    logEvent: (k, t) => logs.set(k, t), internPath: () => 0,
+    close: () => ({ container: new Uint8Array(0), events: 0, callsOpened: 0, logEvents: 0,
+      stepsPositioned: 0, stepsUnpositioned: 2, writerKind: 0 }) };
+  const address = CAPTURED.address;
+  const bytes = new Uint8Array(Buffer.from(address.slice(2).padStart(64, '0'), 'hex'));
+  const steps = [0, 1].map((pc) => ({ contextId: 0, pc, opcode: 1, gasUsed: { l2Gas: 1, daGas: 0 }, contractAddress: bytes }));
+  const settled = { txHash: `0x${'1'.repeat(64)}`, l2BlockNumber: 1, l2BlockHash: `0x${'0'.repeat(64)}`, txIndexInBlock: 0,
+    revertCode: 0, source: { url: 'offline://verify_class_recomputation' }, contracts: [{ address, resolvedAsOf: 1 }],
+    privateHalf: { status: 'unavailable', origin: 'offline', reason: 'not part of this check' } };
+  const outcome = { instructionsExecuted: 2, preStateBlock: 0, revertCode: 0,
+    verdict: { reproduced: true, matched: 0, mismatched: 0, comparisons: [] },
+    roots: { declarations: [], reason: 'not compared', anyAgrees: false }, rounds: [] };
+  const binding = { address, contractClassId: CLASS.id, binding: 'pinned-package', bindingRefusal: null,
+    pin: null, admitted: false, classSource };
+  recMod.buildSettledRecording(writer, settled, outcome, steps, [], [binding]);
+  return (logs.get(recMod.RECORDING_METADATA_KEYS.sourceProvenance) ?? '').split(' || ')
+    .find((e) => e.startsWith(`${address} `)) ?? '';
+};
+const recordsRecomputed = (recMod) => provenanceOf(recMod, RECOMPUTED_SOURCE).endsWith(
+  ` classSource=recomputed release=@aztec/protocol-contracts@${RELEASE_VERSION}/FeeJuice tarballSha256=${TARBALL_SHA256}`);
+
+// A mutant copy of one module: replay/src/<f> goes to replay/.g3-mutant-src/<f> with its './'
+// imports pointed back at replay/src/; replay/tools/<f> goes beside it as .g3m-<f>.
+const mutantPaths = [];
+const mutant = async (rel, needle, replacement) => {
+  const src = readFileSync(join(root, rel), 'utf8');
+  if (src.split(needle).length !== 2) throw new Error(`the mutation site is not exactly once in ${rel}`);
+  let text = src.replace(needle, replacement);
+  let out;
+  if (rel.startsWith('replay/src/')) {
+    mkdirSync(join(root, 'replay', '.g3-mutant-src'), { recursive: true });
+    out = join(root, 'replay', '.g3-mutant-src', `m${mutantPaths.length}-${rel.split('/').at(-1)}`);
+    text = text.replaceAll("from './", "from '../src/");
+  } else {
+    out = join(root, rel.replace(/[^/]+$/, (n) => `.g3m${mutantPaths.length}-${n}`));
+  }
+  writeFileSync(out, text);
+  mutantPaths.push(out);
+  return import(pathToFileURL(out).href);
+};
+
 if (MUTATE) {
   await arm('mutation: with the id comparison skipped, R5 and R6 both go RED (the bad artifact binds)', async () => {
     A.equal(red.R5, true, 'R5 still refused under the mutation: it does not depend on the id comparison');
     A.equal(red.R6, true, 'R6 still refused under the mutation: it does not depend on the id comparison');
   });
-  rmSync(mutantDir, { recursive: true, force: true });
+  try {
+    await arm('mutation: with the read-only-store check disabled, R10 goes RED (the writable install loads)', async () => {
+      const m = await mutant('replay/tools/artifact_sources.mjs', '  let real;\n  try {\n    real = realpathSync(installRoot);',
+        '  return null; // MUTANT: every install accepted\n  let real;\n  try {\n    real = realpathSync(installRoot);');
+      A.equal(writableRefused(m), false, 'the writable install is still refused under the mutation');
+    });
+    await arm('mutation: with the node-answer check disabled, R11 goes RED (another class is used)', async () => {
+      const m = await mutant('replay/src/class_recomputation.ts', '  return sameField(served.id, classId);',
+        '  return served.id.length >= 0 && classId.length >= 0; // MUTANT: any answer accepted');
+      A.equal(await otherClassRefused(m), false, 'another class is still refused under the mutation');
+    });
+    await arm('mutation: with the report defaulting to the node, R12 goes RED (an unresolved class claims it)', async () => {
+      const m = await mutant('replay/tools/capture_outputs.mjs',
+        '      // recomputation did, it has none, and is never labelled as the node\'s.\n      classSource: r.classSource ?? null,',
+        "      classSource: r.classSource ?? { kind: 'node' }, // MUTANT");
+      A.equal(await unresolvedCarriesNone(m), false, 'the unresolved entry still carries no source under the mutation');
+    });
+    await arm('mutation: with the record token dropped, R13 goes RED (the container does not say it)', async () => {
+      const m = await mutant('replay/src/recording.ts', "  if (cs.kind === 'node') return ' classSource=node';",
+        "  return ''; // MUTANT");
+      A.equal(recordsRecomputed(m), false, 'the container still states the recomputed source under the mutation');
+    });
+  } finally {
+    for (const p of mutantPaths) rmSync(p, { force: true });
+    rmSync(mutantDir, { recursive: true, force: true });
+  }
   done();
 }
 
@@ -223,7 +322,7 @@ await arm('R8 end to end: a null node resolves FeeJuice at pinned-package, recor
   A.deepEqual(viaNode.classSource, { kind: 'node' });
 });
 
-await arm('R9 the pins are checked: a missing or different sha256, and an install without an exact version', async () => {
+await arm('R9 the pins are checked: a missing or different sha256, and an install outside the Nix store', async () => {
   const scratch = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-pins-'));
   try {
     const manifest = JSON.parse(readFileSync(sources.PINNED_RELEASE_FETCHES_MANIFEST, 'utf8'));
@@ -237,14 +336,39 @@ await arm('R9 the pins are checked: a missing or different sha256, and an instal
       /has sha256 808ea3d6\S+, not the reviewed f+/);
     const install = join(scratch, 'install');
     mkdirSync(join(install, 'node_modules'), { recursive: true });
-    writeFileSync(join(install, 'package.json'), JSON.stringify({ dependencies: { '@aztec/stdlib': `^${RELEASE_VERSION}` } }));
-    copyFileSync(join(root, 'replay', 'package-lock.json'), join(install, 'package-lock.json'));
     const r = sources.classRecomputers({ installRoot: install });
     A.equal(r.recomputers.size, 0);
-    A.match(r.absent['@aztec/stdlib'], /does not declare an exact version/);
+    A.match(r.absent.install, /is not in the Nix store/, 'a scratch install was not refused as outside the store');
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+});
+
+await arm('R10 the recomputing stdlib loads only from a read-only Nix-built install', async () => {
+  A.ok(process.env.AZTEC_RECOMPUTER_INSTALL?.startsWith('/nix/store/'), 'the dev shell names no Nix-built install');
+  A.ok(recomputers.has(RELEASE_VERSION), 'the Nix-built install was not accepted');
+  A.ok(writableRefused(sources), 'the writable dev install (replay/) was accepted');
+  A.match(sources.classRecomputers({ installRoot: join(root, 'replay') }).absent.install, /not in the Nix store|is writable/);
+});
+
+await arm('R11 the executed id is the caller\'s: a node naming another class is refused, and no current class is read', async () => {
+  A.ok(await otherClassRefused(rec), 'a node answer naming another class was used');
+  const code = readFileSync(join(root, 'replay/src/class_recomputation.ts'), 'utf8').split('\n')
+    .filter((l) => !/^\s*(\/\/|\*|\/\*)/.test(l)).join('\n');
+  A.ok(!/currentContractClassId/.test(code), 'class_recomputation.ts reads currentContractClassId');
+});
+
+await arm('R12 an unresolved class carries no class source; a node-served one says node', async () => {
+  A.ok(await unresolvedCarriesNone(outputs), 'the unresolved report entry carries a class source');
+  const served = await rec.resolveExecutedClass(CAPTURED.address, CLASS.id, async () => asLike(CLASS), releases,
+    recomputers, sources.liveChainProviders({ pinnedFetches: releases }), await sources.artifactLoaders());
+  A.deepEqual(outputs.artifactReportEntryFor(served).classSource, { kind: 'node' });
+});
+
+await arm('R13 the container\'s provenance record states the class source, and nothing for none', async () => {
+  A.ok(recordsRecomputed(recording), `the record is ${JSON.stringify(provenanceOf(recording, RECOMPUTED_SOURCE))}`);
+  A.ok(provenanceOf(recording, { kind: 'node' }).endsWith(' classSource=node'));
+  A.ok(!provenanceOf(recording, null).includes('classSource='), 'a class with no source was given one');
 });
 
 done();

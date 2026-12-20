@@ -1105,8 +1105,9 @@ export interface ClassBinding {
   readonly pin: ArtifactPin | null;
   /** {@link admissionOf}: whether this runtime admitted the class's debug information. */
   readonly admitted: boolean;
-  /** Where the class came from (`node`, or `recomputed` with its release and tarball digest). */
-  readonly classSource: ClassSource;
+  /** Where the class came from (`node`, or `recomputed` with its release and tarball digest);
+   *  `null` when the resolution does not say, which is never read as the node. */
+  readonly classSource: ClassSource | null;
 }
 
 /** The binding of every resolved class, for the records that describe a class without its source. */
@@ -1114,6 +1115,6 @@ export function classBindingsFor(resolutions: readonly ArtifactResolution[]): Cl
   return resolutions.flatMap(r => (r.resolved
     ? [{ address: r.address, contractClassId: r.contractClassId, binding: r.binding,
       bindingRefusal: r.bindingRefusal, pin: r.pin, admitted: admittedOf(r),
-      classSource: r.classSource ?? { kind: 'node' } }]
+      classSource: r.classSource ?? null }]
     : []));
 }
