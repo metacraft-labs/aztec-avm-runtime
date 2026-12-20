@@ -192,18 +192,20 @@ l1_prepare() {
   rm -f "$probe"
 }
 
-# l1_local_paths <file> <allowed-prefix-or-empty> — every absolute local path in a fixture, one per
-# line, sorted and unique; empty when there is none. Not preceded by a letter, digit or '+', so the
-# '/' inside base64 or hex never matches.
+# l1_local_paths <file> <allowed-prefix-or-empty> — every local path or local host name in a fixture,
+# one per line, sorted and unique; empty when there is none. The scan is verification/
+# scan_local_paths.py, which also parses the file: when it cannot read or parse it, or python3 is
+# missing, this prints SCAN-FAILED(<status>), so a caller asserting an empty answer goes RED
+# instead of reading a failure as "no paths".
 l1_local_paths() {
-  python3 - "$1" "$2" <<'PY'
-import re, sys
-text = open(sys.argv[1], encoding='utf-8').read()
-allow = sys.argv[2]
-pat = re.compile(r'(?<![A-Za-z0-9+])(?:/home/|/Users/|/tmp/|/private/var/|/var/folders/|/root/|/nix/store/|file:///)[^"\s,\]]*')
-hits = sorted({h for h in pat.findall(text) if not (allow and h.startswith(allow))})
-print('\n'.join(hits))
-PY
+  local out rc
+  out="$(python3 "$VERIFY_DIR/scan_local_paths.py" ${2:+--allow "$2"} "$1" 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'SCAN-FAILED(%s): %s\n' "$rc" "$out"
+    return 0
+  fi
+  printf '%s' "$out" | sed "s|^$1: ||"
 }
 
 # l1_json <file> <python-expression over `d`> — read one datum out of a fixture.

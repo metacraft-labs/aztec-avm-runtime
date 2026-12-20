@@ -3375,7 +3375,8 @@ verify-l7-negative-controls:
 
 # L7's offline checks in one: the decision over the node's answer (seed test), the refusal by name
 # (refusal test), P1 over both captured bridge claims (converged round), N1-N3 and N5 over the
-# captures, and R3 at the module's export, each with its mutations. Every leg runs and the recipe
+# captures, R3 at the module's export, and that no fixture names a local path, each with its
+# mutations. Every leg runs and the recipe
 # fails if any did. The reactor-level R1/R2 need a build and are not here.
 # AVM_WASM_PATH=<module with the overlay> AVM_WASM_NO_OVERLAY_PATH=<module without it> just verify-l7
 verify-l7:
@@ -3389,7 +3390,7 @@ verify-l7:
     done
     failed=()
     for r in verify-l2-l1-to-l2-seed verify-l2-l1-to-l2-refusal verify-l7-converged-round \
-             verify-l7-negative-controls verify-l7-seed-export; do
+             verify-l7-negative-controls verify-l7-seed-export verify-fixtures-no-local-paths; do
       echo "== $r"
       just "$r" || failed+=("$r")
     done
@@ -3407,6 +3408,14 @@ verify-measure-rung-paths:
     set -uo pipefail
     node verification/test_measure_protocol_contract_rung_paths.mjs || exit $?
     node verification/test_measure_protocol_contract_rung_paths.mjs --mutate
+
+# No committed fixture names a local path or host (absolute, Windows, ~/, ../, *.home.arpa, *.local,
+# file://): verification/scan_local_paths.py over every fixture, which FAILS when a file cannot be
+# read or parsed. Controls: every injected kind is found; a file that does not parse fails the scan.
+# Second line: a scanner that ignores a parse failure must be caught. Offline, no module.
+verify-fixtures-no-local-paths:
+    @verification/verify_fixtures_carry_no_local_paths.sh
+    @verification/verify_fixtures_carry_no_local_paths.sh --mutate
 
 # A hydration run still converging past 12 rounds is reported; one that never converges is refused by
 # name at the bound. Working tree.
