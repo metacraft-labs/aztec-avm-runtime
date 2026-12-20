@@ -147,7 +147,7 @@ jobs:
     name: vm2 suite under wasm32-wasip1
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -296,7 +296,7 @@ jobs:
     name: native-versus-wasm differential, including tree roots
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -464,7 +464,7 @@ jobs:
     name: avm.wasm reactor, host ABI and size budget
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -598,7 +598,7 @@ jobs:
     name: shippable contract DB and checkpoint coordination
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -751,7 +751,7 @@ jobs:
     name: block-level world-state coverage and the compiler cache
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -921,7 +921,7 @@ jobs:
     name: the integration shape across the wasm boundary, and the checkpoint cost
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -1106,7 +1106,7 @@ jobs:
     name: the TypeScript-trees fallback — triggers evaluated, cost priced, not taken
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -1250,7 +1250,7 @@ jobs:
     # pull request or the weekly schedule there is no token to clone with.
     if: >-
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, x86-64-v3, gpu]
     # M17. It builds what M12's job builds — the same nine-patch tree, the same two build
     # directories — because the host has to be driven against a real module and compared against a
@@ -1775,7 +1775,7 @@ jobs:
     name: TypeScript orchestration over the wasm interpreter
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -1967,7 +1967,7 @@ jobs:
     name: three-way differential — wasm AVM vs native C++ AVM vs TypeScript interpreter
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -2190,7 +2190,7 @@ jobs:
     name: Form A — a transaction whose private half ran elsewhere
     runs-on: [self-hosted, x86-64-v3, gpu]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read
@@ -2388,7 +2388,7 @@ jobs:
     name: Noir call frames — the tree the recorder writes, and the subtrees a view folds
     # A self-hosted runner runs only this repository's own code: a pull request from a fork
     # never reaches it. Pushes, the schedule and manual runs are unaffected.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, ephemeral, incus]
     # THE CHEAPEST JOB IN THIS FILE, ON PURPOSE. It builds no wasm, launches no browser and reaches
     # no network at run time. `test_noir_frames_open_at_function_boundaries` drives
@@ -2528,7 +2528,7 @@ jobs:
     name: the browser gate — no Node.js dependencies
     runs-on: [self-hosted, linux, x64, ephemeral, incus]
     # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     # The job reads this repository and nothing else; the job token gets nothing more.
     permissions:
       contents: read

@@ -10,8 +10,13 @@ scanner (`ci_app_credential_scan.py`) as a separate process, the way the gate do
 ones the previous line-based check let through: the key without its id, a quoted key, an inline
 `with: {...}` mapping, a value reached through a YAML anchor, the step in `carry.yml`, a step that is
 not `setup-dev-env`, and a new workflow file; plus a secret read in `env:`, the token action, and a
-local composite action. An arm that injects nothing would pass vacuously, so every arm first checks
-that its injection changed the file it targets.
+local composite action. Then every read of the secrets context but secrets.GITHUB_TOKEN
+(toJSON(secrets), `secrets: inherit` or a map, secrets[format()], secrets[env.N], an innocently
+named secret, a read in a bare `if:`) and a third-party token action; every pull-request event
+(the review events included, and behind the old guard) and every event no guard can make safe; a
+runner label that only looks GitHub-hosted; and a local action wherever it lives. An arm that
+injects nothing would pass vacuously, so every arm first checks that its injection changed the file
+it targets.
 
 No mock: the inputs are copies of the real workflow files and the scanner is the real one.
 """
@@ -150,7 +155,7 @@ def main(repo):
 
     # THE FORK GUARD. Every self-hosted job reachable from `pull_request` carries it; each arm
     # removes or weakens it in one way.
-    guard = ("github.event_name != 'pull_request' || "
+    guard = ("github.event.pull_request == null || "
              "github.event.pull_request.head.repo.full_name == github.repository")
 
     def edit(path, old, new):
@@ -189,6 +194,113 @@ def main(repo):
                      "    steps:\n      - run: make\n")
         rc, out = scan(d)
         report(rc == 0, "control: an unguarded pull_request job on a GitHub-hosted runner stays GREEN",
+               f"scanner exit {rc}:\n{out}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+    # D1: THE SECRETS CONTEXT. This tree reads no secret but the job token, so every other read
+    # is a finding, however it is spelled and whatever the secret is called.
+    def wf(d, name, text):
+        with open(os.path.join(d, ".github/workflows", name), "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return True
+
+    hosted = "on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n"
+    arm_red(repo, "16. toJSON(secrets) dumped into env",
+            lambda d: append_step(carry(d), first_job(carry(d)),
+                                  ["- run: echo hi", "  env:", "    ALL: ${{ toJSON(secrets) }}"]))
+    arm_red(repo, "17. 'secrets: inherit' to a LOCAL reusable workflow",
+            lambda d: wf(d, "zz-reuse.yml", "on: workflow_call\njobs:\n  r:\n    runs-on: ubuntu-latest\n"
+                         "    steps:\n      - run: echo reused\n")
+            and wf(d, "zz-caller.yml", "on: push\njobs:\n  call:\n"
+                   "    uses: ./.github/workflows/zz-reuse.yml\n    secrets: inherit\n"))
+    arm_red(repo, "18. 'secrets: inherit' to a REMOTE reusable workflow",
+            lambda d: wf(d, "zz-remote.yml", "on: push\njobs:\n  call:\n"
+                         "    uses: other-org/repo/.github/workflows/w.yml@v1\n    secrets: inherit\n"))
+    arm_red(repo, "19. a job-level 'secrets:' map",
+            lambda d: wf(d, "zz-map.yml", "on: push\njobs:\n  call:\n"
+                         "    uses: other-org/repo/.github/workflows/w.yml@v1\n"
+                         "    secrets:\n      token: ${{ github.token }}\n"))
+    arm_red(repo, "20. secrets[format(...)]",
+            lambda d: wf(d, "zz-fmt.yml", hosted + "      - run: echo x\n        env:\n"
+                         "          T: ${{ secrets[format('{0}_{1}', 'A', 'B')] }}\n"))
+    arm_red(repo, "21. secrets[env.N]",
+            lambda d: wf(d, "zz-env.yml", hosted + "      - run: echo x\n        env:\n"
+                         "          T: ${{ secrets[env.N] }}\n"))
+    arm_red(repo, "22. an innocently named secret (secrets.BUILD_CACHE_URL)",
+            lambda d: insert_under(carry(d), SETUP, ["cache-url: ${{ secrets.BUILD_CACHE_URL }}"]))
+    arm_red(repo, "23. a secret read in a job-level if: with no ${{ }}",
+            lambda d: wf(d, "zz-if.yml", "on: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n"
+                         "    if: secrets.FLAG != ''\n    steps:\n      - run: echo x\n"))
+    arm_red(repo, "24. a third-party token action with no secret passed",
+            lambda d: wf(d, "zz-3p.yml", hosted + "      - uses: tibdex/github-app-token@v2\n"))
+    d = scratch(repo)
+    try:
+        wf(d, "zz-ok.yml", hosted + "      - run: echo x\n        env:\n"
+           "          T: ${{ secrets.GITHUB_TOKEN }}\n          U: ${{ secrets.github_token }}\n")
+        rc, out = scan(d)
+        report(rc == 0, "control: secrets.GITHUB_TOKEN (either case) stays GREEN", f"scanner exit {rc}:\n{out}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+    # D2: EVERY EVENT THAT CARRIES A PULL REQUEST, AND EVERY ONE NO GUARD CAN MAKE SAFE.
+    unguarded_sh = "jobs:\n  j:\n    runs-on: [self-hosted, linux]\n    steps:\n      - run: make\n"
+    guarded_sh = ("jobs:\n  j:\n    runs-on: [self-hosted, linux]\n"
+                  f"    if: {guard}\n    steps:\n      - run: make\n")
+    for i, ev in enumerate(["pull_request_review", "pull_request_review_comment"], 25):
+        arm_red(repo, f"{i}. {ev} on a self-hosted runner, unguarded",
+                lambda d, ev=ev: wf(d, f"zz-{ev}.yml", f"on: [{ev}]\n" + unguarded_sh))
+    old_guard = ("github.event_name != 'pull_request' || "
+                 "github.event.pull_request.head.repo.full_name == github.repository")
+    arm_red(repo, "27. pull_request_review behind the OLD guard, which its event name walks past",
+            lambda d: wf(d, "zz-oldguard.yml", "on: [pull_request_review]\njobs:\n  j:\n"
+                         f"    runs-on: [self-hosted]\n    if: {old_guard}\n    steps:\n      - run: make\n"))
+    for i, ev in enumerate(["issue_comment", "workflow_run", "discussion_comment", "commit_comment"], 28):
+        arm_red(repo, f"{i}. {ev} on a self-hosted runner, even guarded",
+                lambda d, ev=ev: wf(d, f"zz-{ev}.yml", f"on: [{ev}]\n" + guarded_sh))
+    d = scratch(repo)
+    try:
+        wf(d, "zz-review-ok.yml", "on: [pull_request_review]\n" + guarded_sh)
+        wf(d, "zz-comment-hosted.yml", "on: [issue_comment]\njobs:\n  j:\n    runs-on: ubuntu-latest\n"
+           "    steps:\n      - run: make\n")
+        rc, out = scan(d)
+        report(rc == 0, "control: a guarded review job, and a comment job on a GitHub-hosted runner, stay GREEN",
+               f"scanner exit {rc}:\n{out}")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+    # D3: ONLY AN EXACT GITHUB-HOSTED LABEL IS GITHUB-HOSTED, and a local action is found wherever
+    # it lives, not only where a path prefix says.
+    arm_red(repo, "32. a runner label that merely starts with ubuntu- counts as self-hosted",
+            lambda d: wf(d, "zz-prefix.yml", "on: [pull_request]\njobs:\n  j:\n    runs-on: ubuntu-gpu-box\n"
+                         "    steps:\n      - run: make\n"))
+    arm_red(repo, "33. a GitHub-hosted label beside a self-hosted one counts as self-hosted",
+            lambda d: wf(d, "zz-mixed.yml", "on: [pull_request]\njobs:\n  j:\n"
+                         "    runs-on: [ubuntu-latest, self-hosted]\n    steps:\n      - run: make\n"))
+    arm_red(repo, "34. an action under .github/workflows-extra/ (a prefix sibling) is scanned",
+            lambda d: (os.makedirs(os.path.join(d, ".github/workflows-extra/mint"), exist_ok=True),
+                       bool(open(os.path.join(d, ".github/workflows-extra/mint/action.yml"), "w").write(
+                           "name: m\nruns:\n  using: composite\n  steps:\n    - uses: x/y@v1\n"
+                           "      with:\n        private-key: k\n")))[1])
+    arm_red(repo, "35. a local action OUTSIDE .github, reached by uses: ./tools/mint",
+            lambda d: (os.makedirs(os.path.join(d, "tools/mint"), exist_ok=True),
+                       bool(open(os.path.join(d, "tools/mint/action.yml"), "w").write(
+                           "name: m\nruns:\n  using: composite\n  steps:\n    - uses: x/y@v1\n"
+                           "      with:\n        app-id: '1'\n")),
+                       wf(d, "zz-local.yml", hosted + "      - uses: ./tools/mint\n"))[2])
+    arm_red(repo, "36. a local uses: that names nothing cannot be checked",
+            lambda d: wf(d, "zz-missing.yml", hosted + "      - uses: ./tools/not-here\n"))
+    arm_red(repo, "37. a local uses: that leaves the repository",
+            lambda d: wf(d, "zz-escape.yml", hosted + "      - uses: ./../outside\n"))
+    d = scratch(repo)
+    try:
+        os.makedirs(os.path.join(d, "tools/clean"), exist_ok=True)
+        with open(os.path.join(d, "tools/clean/action.yml"), "w") as fh:
+            fh.write("name: c\nruns:\n  using: composite\n  steps:\n    - run: echo ok\n      shell: bash\n")
+        wf(d, "zz-clean-local.yml", hosted + "      - uses: ./tools/clean\n")
+        rc, out = scan(d)
+        report(rc == 0 and "tools/clean/action.yml" not in out,
+               "control: a clean local action outside .github is followed and stays GREEN",
                f"scanner exit {rc}:\n{out}")
     finally:
         shutil.rmtree(d, ignore_errors=True)
