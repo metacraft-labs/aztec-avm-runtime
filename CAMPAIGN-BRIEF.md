@@ -2,7 +2,7 @@
 
 Durable brief for every remaining milestone (M19–M36; M29 opened the M29–M36 extension). Read this **before** the
 milestone's own section in
-`codetracer-specs/Planned-Work/Aztec-AVM-Runtime.milestones.org`.
+the Aztec-AVM-Runtime campaign plan.
 
 It exists so that an interrupted agent — or an interrupted coordinator — can
 resume without re-deriving anything. If you are picking this up cold: the
@@ -1401,7 +1401,7 @@ measures rather than reads: ask what else had to run first before treating the n
 fixture after its own sweep and M1 went red. M20 committed the phase splitter after its own sweep
 and M1 went **149 → 151** (`PROVENANCE.md` 70 rows → 71; `verify_provenance_complete` loops per
 vendored file, so one row is +2 — confirmed by deleting that one row and re-measuring at 41). M20
-committed a sixth candidate contribution to `codetracer-specs` after its own sweep and **M11 and
+committed a sixth candidate contribution to the upstream patch series after its own sweep and **M11 and
 M14 both went red**, neither for anything in the repository the checks live in.
 
 So: **run your sweep after your last commit, not before it**, and when a milestone you did not
@@ -2257,7 +2257,7 @@ the 45 the review added are itemised in M31's Verification section, in three che
 else. **M11 is 262 with rc=1 and NINE failing assertions**, which is the recorded signature of the
 ninth upstream move (`7471a61f1a`) and unchanged; `verify_carry_set_complete` reads **46**, which
 is the whole of the +3 and is M31's doing, verified mechanically (three assertions per declared
-`not_carried` entry, and `codetracer-specs` carries six `aztec-*` directories at HEAD and seven
+`not_carried` entry, and the upstream patch series carries six `aztec-*` directories at HEAD and seven
 with M31's).
 
 **TWO MILESTONES FLAKED IN THE SWEEP AND BOTH PASSED ALONE, WHICH IS THE SETTLED PROCEDURE.**
@@ -2299,7 +2299,7 @@ m28 353  m29 127  m30 218  m31 376
 names both moves in advance. **M31's own 376** is 123 / 59 / 114 / 80 across four checks.
 
 **M11 262, AND THE TWO FACTS ABOUT IT ARE SEPARATE.** The count moved 259 -> 262 because M31 adds
-a **seventh** `aztec-*` directory under `codetracer-specs/upstream-bugs/` and declares it
+a **seventh** `aztec-*` directory under the patch series' `upstream-bugs/` and declares it
 `not_carried`
 in `carry/series.json`; `verify_carry_set_complete` makes exactly three assertions per declared
 entry (it exists on disk, its reason is stated, it is not also in the carry set) and reads 46
@@ -2319,7 +2319,7 @@ one from `git ls-tree <anchor> noir/noir-repo`), adds no `| grep -q` predicate
 `just check-repo-hygiene` stays 28.
 
 (Both this paragraph and M31's own log said "a **sixth**" directory. Measured by M31's review:
-`codetracer-specs` HEAD carries **six** `aztec-*` directories and M31 adds the **seventh**, of
+the patch series' HEAD carries **six** `aztec-*` directories and M31 adds the **seventh**, of
 which two are now `not_carried`. The +3 mechanism and the 43 -> 46 / 259 -> 262 attribution are
 right; only the ordinal was wrong, and it is corrected here because this file is where the campaign
 states such things once.)
@@ -2838,7 +2838,7 @@ Format spec: `~/ah/dev/agent-harbor/ah-lib/specs/Milestones-Files.md`.
 
 ## Environment
 
-- `direnv exec /home/zahary/m/blocktracer nix shell nixpkgs#rustup --command bash -c 'cd <repo> && …'`
+- `direnv exec <workspace> nix shell nixpkgs#rustup --command bash -c 'cd <repo> && …'`
 - **`/tmp` IS RAM, AND THE MECHANISM MATTERS BECAUSE IT DECIDES THE FIX.** Measured on this host by
   M22's review: `/tmp` is a **32 GB tmpfs** (20 GB used, 12 GB free at the time), `/home` is a
   953 GB disk with 220 GB free, and there is **no per-user quota** — `quota` is not even installed.
@@ -3000,7 +3000,7 @@ Format spec: `~/ah/dev/agent-harbor/ah-lib/specs/Milestones-Files.md`.
 
   **And the prose is the half that actually went stale.** The fifth move repaired all three data
   files and left FOUR sites naming `142dfcf4b2` as current — this bullet, two in
-  `codetracer-specs`' M11 section, and one in a verification description that also quoted
+  the campaign plan's M11 section, and one in a verification description that also quoted
   "78 paths" where the new tip measures **79**. `CARRY-LEDGER.md` did not go stale, because it
   renders the tip from `carry/rebase.json`. Same remedy as the running total above: one place
   states it, the rest point here.
