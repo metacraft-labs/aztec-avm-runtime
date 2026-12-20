@@ -3660,6 +3660,12 @@ verify-recomputer-runtime-standalone:
     @verification/verify_recomputer_runtime_standalone.sh
     @verification/verify_recomputer_runtime_standalone.sh --mutate
 
+# THE RECOMPUTATION TOOL A SERVICE UNIT RUNS (replay/tools/recompute_executed_classes.mjs), run
+# through the release runtime's launcher with fixed arguments and requests on stdin.
+verify-recompute-executed-classes:
+    @node --experimental-strip-types verification/verify_recompute_executed_classes.mjs
+    @node --experimental-strip-types verification/verify_recompute_executed_classes.mjs --mutate
+
 verify-replay-working-tree:
     #!/usr/bin/env bash
     set -uo pipefail
@@ -3683,7 +3689,8 @@ verify-replay-working-tree:
       verify-l6-live-run-script \
       verify-l5-debug-binding \
       verify-class-recomputation \
-      verify-recomputer-runtime-standalone
+      verify-recomputer-runtime-standalone \
+      verify-recompute-executed-classes
     do
       echo "=== $recipe"
       "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
