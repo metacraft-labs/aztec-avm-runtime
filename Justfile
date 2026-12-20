@@ -3588,8 +3588,9 @@ verify-l5-debug-binding:
 verify-class-recomputation:
     #!/usr/bin/env bash
     set -uo pipefail
-    if [ -z "${AZTEC_RECOMPUTER_INSTALL:-}" ] || [ ! -d "$AZTEC_RECOMPUTER_INSTALL/node_modules/@aztec/stdlib" ]; then
-      echo "verify-class-recomputation: no Nix-built recomputer install (AZTEC_RECOMPUTER_INSTALL)." >&2
+    if [ -z "${AZTEC_RECOMPUTER_INSTALL:-}" ] || [ ! -d "$AZTEC_RECOMPUTER_INSTALL/node_modules/@aztec/stdlib" ] \
+       || [ -z "${AZTEC_RECOMPUTER_PIN:-}" ] || [ ! -f "$AZTEC_RECOMPUTER_PIN" ]; then
+      echo "verify-class-recomputation: no Nix-built recomputer install and pin (AZTEC_RECOMPUTER_INSTALL, AZTEC_RECOMPUTER_PIN)." >&2
       echo "  Remedy: enter this repository's dev shell (nix develop)." >&2
       exit 2
     fi

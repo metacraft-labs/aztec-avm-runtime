@@ -38,6 +38,16 @@
           # replay/'s npm dependencies in a read-only store path: the only install the class
           # recomputation loads its stdlib from (nix/replay-node-modules.nix).
           replayNodeModules = pkgs.callPackage ./nix/replay-node-modules.nix { nodejs = pkgs.nodejs_24; };
+          # THE PIN the recomputer compares that install with: its exact store path and NAR hash,
+          # written by Nix into a store file, so neither can be edited or swapped after the build.
+          replayNodeModulesPin = pkgs.runCommand "replay-node-modules-pin.json" { nativeBuildInputs = [ pkgs.nix ]; } ''
+            export HOME="$TMPDIR"
+            narHash="$(nix --extra-experimental-features nix-command hash path --type sha256 --sri ${replayNodeModules})"
+            case "$narHash" in sha256-*) ;; *) echo "nix hash path gave no NAR hash: $narHash" >&2; exit 1 ;; esac
+            cat > "$out" <<PIN
+            {"format":"aztec-avm-runtime/recomputer-install-pin@1","storePath":"${replayNodeModules}","narHash":"$narHash"}
+            PIN
+          '';
           bbNativeRuntime =
             if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.callPackage ./nix/bb-native-runtime.nix { }
@@ -48,6 +58,7 @@
           packages.wasi-sdk = wasi-sdk;
           packages.pinned-release-fetches = pinnedReleaseFetches;
           packages.replay-node-modules = replayNodeModules;
+          packages.replay-node-modules-pin = replayNodeModulesPin;
 
           # The version barretenberg currently pins. Not in any dev shell and not
           # used by any build here — it is the negative control the M4 checks
@@ -147,6 +158,8 @@
             # The read-only, Nix-built install the class recomputation loads its stdlib from
             # (replay/tools/artifact_sources.mjs `classRecomputers` refuses any writable one).
             AZTEC_RECOMPUTER_INSTALL = "${replayNodeModules}";
+            # Its pin (exact store path and NAR hash), which `classRecomputers` compares it with.
+            AZTEC_RECOMPUTER_PIN = "${replayNodeModulesPin}";
 
             WASI_SDK_PATH = "${wasi-sdk}";
             WASI_SDK_PREFIX = "${wasi-sdk}";

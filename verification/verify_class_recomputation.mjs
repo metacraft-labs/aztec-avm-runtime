@@ -40,12 +40,25 @@
 //       the install are each refused; a read-only install inside the store is accepted;
 //   R15 each recomputation records the install's store path and its NAR hash (from the local store
 //       database), equal to an independent `nix hash path`, in the class source and at the end of
-//       the container record.
+//       the container record;
+//   R16 the install is the PINNED one (the flake's replay-node-modules-pin, a store file naming its
+//       exact store path and NAR hash): a store-resident pin naming another store path, or another
+//       NAR hash, a pin outside the store, and no pin are each refused;
+//   R17 imports go through the ONE resolved path: a recomputer built through a symlink still binds
+//       after the symlink is swapped to an empty directory;
+//   R18 the module environment is cleared: a module hook in NODE_OPTIONS or node's arguments
+//       (--require, --import, --loader), NODE_PATH, and a global module folder under $HOME refuse;
+//   R19 a dependency the install lacks FAILS: a parent node_modules shadow cannot supply it, and one
+//       missing everywhere refuses;
+//   R20 the install carries no native code (no .node, no ELF or Mach-O magic, no exec bit), and R1
+//       recomputes without it.
 //
 // MUTATIONS (--mutate), each a scratch copy of one module, each required to turn its arm RED:
 // `classIdBinds` always true (R5 and R6 bind); the read-only-store check returning no problem
 // (R10: the writable install loads); realpath skipped in the store check (R14: the symlink out of
-// the store passes); `nodeAnswerIsTheClass` always true (R11: another class is
+// the store passes); the pin compare skipped (R16: another store path is accepted); the entry
+// modules resolved again at import (R17: the swapped link redirects them); the module-hook check
+// removed (R18); the resolution walk skipped (R19); `nodeAnswerIsTheClass` always true (R11: another class is
 // used); the report defaulting to `node` (R12); the container's class-source token dropped (R13).
 //
 // MOCKS, JUSTIFIED. The node is a function answering `null` or the captured class: the real
@@ -57,7 +70,7 @@
 //
 // Run: just verify-class-recomputation   (in the dev shell; the recipe also runs --mutate)
 
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -209,7 +222,9 @@ const RECOMPUTED_SOURCE = { kind: 'recomputed', classId: CLASS.id,
   tarballSha256: TARBALL_SHA256, tarballIntegrity: 'sha512-x', recomputedWith: [],
   install: { storePath: '/nix/store/0000000000000000000000000000000a-recomputer', narHash: 'sha256-AAAA=' } };
 // R10: is the dev install (replay/, a writable `npm ci` tree) refused?
-const writableRefused = (src) => src.classRecomputers({ installRoot: join(root, 'replay') }).recomputers.size === 0;
+// The store rule on its own (classRecomputers also refuses it through the pin, R16).
+const writableRefused = (src) => src.readOnlyStoreInstallProblem(join(root, 'replay'),
+  { packages: ['@aztec/stdlib', '@aztec/foundation', '@aztec/bb.js'] }) !== null;
 // R11: is a node answer naming ANOTHER class refused?
 const otherClassRefused = async (m) => {
   const r = await m.contractClassFor(CLASS.id, async () => ({ ...asLike(CLASS), id: TOKEN_ROOT }), [], new Map());
@@ -268,7 +283,20 @@ const realpathCases = (src) => {
     const d = mk(join(store, 'cccc-pkg-out')); mk(join(d, 'node_modules', '@aztec'));
     symlinkSync(join(outside, 'node_modules', '@aztec', 'stdlib'), join(d, 'node_modules', '@aztec', 'stdlib')); ro(d);
     // E (control): a read-only install inside the store, its package inside it.
-    const e = mk(join(store, 'dddd-ok')); mk(join(e, 'node_modules', '@aztec', 'stdlib')); chmodSync(join(e, 'node_modules', '@aztec', 'stdlib'), 0o555); ro(e);
+    const e = mk(join(store, 'dddd-ok')); mk(join(e, 'node_modules', '@aztec', 'stdlib'));
+    writeFileSync(join(e, 'node_modules', '@aztec', 'stdlib', 'package.json'), JSON.stringify({ name: '@aztec/stdlib', version: '0.0.0' }));
+    chmodSync(join(e, 'node_modules', '@aztec', 'stdlib'), 0o555); ro(e);
+    // F: a read-only install whose package depends on `shadowdep`, which the install LACKS while a
+    // PARENT directory's node_modules has it: Node would load the shadow. G: the dependency is
+    // missing everywhere.
+    const withDep = (name, shadow) => {
+      const root = mk(join(store, name)); const pkg = mk(join(root, 'node_modules', '@aztec', 'stdlib'));
+      writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: '@aztec/stdlib', version: '0.0.0', dependencies: { shadowdep: '1.0.0' } }));
+      if (shadow) { const s = mk(join(store, 'node_modules', 'shadowdep')); writeFileSync(join(s, 'package.json'), JSON.stringify({ name: 'shadowdep', version: '1.0.0' })); }
+      chmodSync(pkg, 0o555); ro(root); return root;
+    };
+    const f = withDep('eeee-shadowed', true);
+    const g = withDep('ffff-missing', false);
     const refused = (root, opts = {}) => src.readOnlyStoreInstallProblem(root, { storePrefix: store, ...opts }) !== null;
     return {
       A: src.readOnlyStoreInstallProblem(linker) !== null,
@@ -276,11 +304,72 @@ const realpathCases = (src) => {
       C: refused(join(store, 'bbbb-writable')),
       D: refused(d, { packages: ['@aztec/stdlib'] }),
       E: refused(e, { packages: ['@aztec/stdlib'] }),
+      F: refused(f, { packages: ['@aztec/stdlib'] }),
+      G: refused(g, { packages: ['@aztec/stdlib'] }),
     };
   } finally {
     spawnSync('chmod', ['-R', 'u+w', base]);
     rmSync(base, { recursive: true, force: true });
   }
+};
+
+// R16: fabricated pins, each a READ-ONLY STORE FILE (added with `nix store add-file`, which any user
+// can do: exactly the capability the pin must hold out against).
+const realInstall = () => [...recomputers.values()][0].install;
+const storeFile = (name, text) => {
+  const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-pin-'));
+  try {
+    writeFileSync(join(d, name), text);
+    const r = spawnSync('nix', ['--extra-experimental-features', 'nix-command', 'store', 'add-file', join(d, name)], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`nix store add-file failed: ${r.stderr}`);
+    return r.stdout.trim();
+  } finally { rmSync(d, { recursive: true, force: true }); }
+};
+const pinText = (storePath, narHash) => JSON.stringify({ format: 'aztec-avm-runtime/recomputer-install-pin@1', storePath, narHash });
+const pinRefusals = (src) => {
+  const { storePath, narHash } = realInstall();
+  const other = realpathSync(process.env.AZTEC_PINNED_RELEASE_FETCHES); // another store path
+  const tmpPin = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-tmppin-')), 'pin.json');
+  writeFileSync(tmpPin, pinText(storePath, narHash));
+  const absentFor = (pinPath) => src.classRecomputers({ pinPath }).absent.install ?? null;
+  return {
+    otherPath: absentFor(storeFile('pin-other-path.json', pinText(other, narHash))),
+    otherHash: absentFor(storeFile('pin-other-hash.json', pinText(storePath, 'sha256-' + 'A'.repeat(43) + '='))),
+    outside: absentFor(tmpPin),
+    missing: absentFor(join(process.env.TMPDIR ?? tmpdir(), 'no-such-pin.json')),
+    control: absentFor(process.env.AZTEC_RECOMPUTER_PIN),
+  };
+};
+// R17: build the recomputer through a symlink, swap the symlink, then recompute.
+const survivesSwap = async (src) => {
+  const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-swap-'));
+  try {
+    const link = join(d, 'install'); const empty = mkdirSync(join(d, 'empty'), { recursive: true }) ?? join(d, 'empty');
+    symlinkSync(process.env.AZTEC_RECOMPUTER_INSTALL, link);
+    const r = src.classRecomputers({ installRoot: link });
+    const recomputer = r.recomputers.get(RELEASE_VERSION);
+    if (recomputer === undefined) return `not constructed: ${JSON.stringify(r.absent)}`;
+    rmSync(link); symlinkSync(join(d, 'empty'), link); // the swap, after the check
+    const out = await rec.recomputeContractClass(CLASS.id, [only(pinned, ['FeeJuice'])],
+      new Map([[RELEASE_VERSION, recomputer]]));
+    return out.ok === true ? 'bound' : `refused: ${JSON.stringify(out.attempts?.[0])}`;
+  } finally { rmSync(d, { recursive: true, force: true }); }
+};
+// R18: the module environment.
+const envRefusals = (src) => {
+  const d = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-home-'));
+  try {
+    mkdirSync(join(d, '.node_modules'));
+    const P = (o) => src.moduleEnvironmentProblem({ env: {}, execArgv: [], globalPaths: [], home: d, ...o });
+    return {
+      require: P({ env: { NODE_OPTIONS: '--max-old-space-size=4096 --require /tmp/x.js' } }),
+      importArg: P({ execArgv: ['--import=/tmp/x.mjs'] }),
+      loader: P({ env: { NODE_OPTIONS: '--experimental-loader /tmp/l.mjs' } }),
+      nodePath: P({ env: { NODE_PATH: '/tmp/shadow' } }),
+      homeModules: P({ globalPaths: [join(d, '.node_modules')] }),
+      control: P({ env: { NODE_OPTIONS: '--max-old-space-size=4096' } }),
+    };
+  } finally { rmSync(d, { recursive: true, force: true }); }
 };
 
 // A mutant copy of one module: replay/src/<f> goes to replay/.g3-mutant-src/<f> with its './'
@@ -311,7 +400,7 @@ if (MUTATE) {
   try {
     await arm('mutation: with the read-only-store check disabled, R10 goes RED (the writable install loads)', async () => {
       const m = await mutant('replay/tools/artifact_sources.mjs', '  let real;\n  try {\n    real = realpathSync(installRoot);',
-        '  return null; // MUTANT: every install accepted\n  let real;\n  try {\n    real = realpathSync(installRoot);');
+        '  return { problem: null, real: installRoot, top: installRoot }; // MUTANT: every install accepted\n  let real;\n  try {\n    real = realpathSync(installRoot);');
       A.equal(writableRefused(m), false, 'the writable install is still refused under the mutation');
     });
     await arm('mutation: with realpath skipped in the store check, R14 goes RED (a symlink out of the store passes)', async () => {
@@ -322,6 +411,31 @@ if (MUTATE) {
       const m = await mutant('replay/tools/artifact_sources.mjs', body,
         body.replaceAll('realpathSync(', '((p) => p)(') /* MUTANT: no path is resolved */);
       A.equal(realpathCases(m).B, false, 'the symlink out of the store is still refused under the mutation');
+    });
+    await arm('mutation: with the pin compare skipped, R16 goes RED (a pin naming another store path is accepted)', async () => {
+      const m = await mutant('replay/tools/artifact_sources.mjs',
+        "  if (pin.storePath !== storePath) return `the install is ${storePath}, the pin names ${pin.storePath}`;\n  if (pin.narHash !== narHash) return `the install's NAR hash is ${narHash}, the pin's ${pin.narHash}`;",
+        '  // MUTANT: no compare');
+      A.equal(pinRefusals(m).otherPath, null, 'a pin naming another store path is still refused under the mutation');
+    });
+    await arm('mutation: with the entry modules resolved again at import, R17 goes RED (the swapped link redirects them)', async () => {
+      const m = await mutant('replay/tools/artifact_sources.mjs',
+        '    ENTRY_URLS[k] = pathToFileURL(f).href;',
+        "    Object.defineProperty(ENTRY_URLS, k, { enumerable: true, get: () => pathToFileURL(join(installRoot, 'node_modules', '@aztec', rel)).href }); // MUTANT");
+      A.notEqual(await survivesSwap(m), 'bound', 'the swap is still survived under the mutation');
+    });
+    await arm('mutation: with the module-hook check removed, R18 goes RED (NODE_OPTIONS --require passes)', async () => {
+      const m = await mutant('replay/tools/artifact_sources.mjs',
+        '  if (hook !== undefined) return `node runs with a module hook (${hook}), which loads code before the recomputation`;',
+        '  // MUTANT: hooks ignored');
+      A.equal(envRefusals(m).require, null, 'a module hook is still refused under the mutation');
+    });
+    await arm('mutation: with the resolution walk skipped, R19 goes RED (a parent shadow and a missing package pass)', async () => {
+      const m = await mutant('replay/tools/artifact_sources.mjs',
+        "  if ((process.env.NODE_PATH ?? '') !== '') {\n    return `NODE_PATH is set (${process.env.NODE_PATH}): Node may resolve a module the install lacks from it`;\n  }",
+        '  return null; // MUTANT: no resolution check');
+      const c = realpathCases(m);
+      A.ok(c.F === false && c.G === false, `still refused under the mutation: ${JSON.stringify(c)}`);
     });
     await arm('mutation: with the node-answer check disabled, R11 goes RED (another class is used)', async () => {
       const m = await mutant('replay/src/class_recomputation.ts', '  return sameField(served.id, classId);',
@@ -404,7 +518,9 @@ await arm('R9 the pins are checked: a missing or different sha256, and an instal
 await arm('R10 the recomputing stdlib loads only from a read-only Nix-built install', async () => {
   A.ok(process.env.AZTEC_RECOMPUTER_INSTALL?.startsWith('/nix/store/'), 'the dev shell names no Nix-built install');
   A.ok(recomputers.has(RELEASE_VERSION), 'the Nix-built install was not accepted');
-  A.ok(writableRefused(sources), 'the writable dev install (replay/) was accepted');
+  A.ok(writableRefused(sources), 'the store rule accepted the writable dev install (replay/)');
+  A.equal(sources.classRecomputers({ installRoot: join(root, 'replay') }).recomputers.size, 0,
+    'classRecomputers accepted the writable dev install');
   A.match(sources.classRecomputers({ installRoot: join(root, 'replay') }).absent.install, /not in the Nix store|is writable/);
 });
 
@@ -449,6 +565,52 @@ await arm('R15 each recomputation records the install\'s store path and its NAR 
   A.deepEqual(r.source.install, install);
   A.ok(provenanceOf(recording, r.source).endsWith(` installRoot=${storePath} narHash=${independent}`),
     'the container record does not end with the install and its NAR hash');
+});
+
+await arm('R16 the install is the PINNED one: another store path, another NAR hash, a pin outside the store and no pin are refused', async () => {
+  const r = pinRefusals(sources);
+  A.equal(r.control, null, `control: the flake's own pin was refused: ${r.control}`);
+  A.match(r.otherPath ?? '', /the pin names/, 'a pin naming another store path was accepted');
+  A.match(r.otherHash ?? '', /NAR hash is .*, the pin's/, 'a pin with another NAR hash was accepted');
+  A.match(r.outside ?? '', /not in the Nix store/, 'a pin outside the store was accepted');
+  A.match(r.missing ?? '', /no pin for the recomputer install/, 'no pin was accepted');
+});
+
+await arm('R17 imports go through the one resolved path: a symlink swapped after the check changes nothing', async () => {
+  A.equal(await survivesSwap(sources), 'bound');
+});
+
+await arm('R18 the module environment is cleared: hooks, NODE_PATH and a $HOME module folder are refused', async () => {
+  const r = envRefusals(sources);
+  A.equal(r.control, null, `control: a harmless NODE_OPTIONS was refused: ${r.control}`);
+  for (const k of ['require', 'importArg', 'loader']) A.match(r[k] ?? '', /module hook/, `${k} was accepted`);
+  A.match(r.nodePath ?? '', /NODE_PATH is set/);
+  A.match(r.homeModules ?? '', /global module folder exists under \$HOME/);
+});
+
+await arm('R19 a dependency the install lacks fails: a parent node_modules shadow cannot win, and a missing one refuses', async () => {
+  const c = realpathCases(sources);
+  A.equal(c.E, false, 'control: the complete read-only install was refused');
+  A.equal(c.F, true, 'a parent node_modules shadow was accepted');
+  A.equal(c.G, true, 'a dependency missing everywhere was accepted');
+});
+
+await arm('R20 the install carries no native code: no .node, no ELF or Mach-O, no exec bit (and R1 recomputes without them)', async () => {
+  const MAGIC = new Set(['7f454c46', 'cffaedfe', 'cefaedfe', 'feedfacf', 'feedface', 'cafebabe', 'bebafeca']);
+  const found = []; let files = 0;
+  const walk = (dir) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const p = join(dir, e.name);
+      if (e.isSymbolicLink()) continue;
+      if (e.isDirectory()) { walk(p); continue; }
+      files += 1;
+      const head = Buffer.alloc(4); const fd = openSync(p, 'r'); readSync(fd, head, 0, 4, 0); closeSync(fd);
+      if (p.endsWith('.node') || MAGIC.has(head.toString('hex')) || (lstatSync(p).mode & 0o111) !== 0) found.push(p);
+    }
+  };
+  walk(join(realpathSync(process.env.AZTEC_RECOMPUTER_INSTALL), 'node_modules'));
+  A.ok(files > 1000, `the scan covered ${files} files`);
+  A.deepEqual(found.slice(0, 5), [], `native code or an exec bit in the install: ${found.slice(0, 5).join(', ')}`);
 });
 
 done();

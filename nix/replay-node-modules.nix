@@ -15,9 +15,14 @@
 # same value a consumer that builds replay/ (blocktracer's chain runtime) records for it. It moves
 # whenever the lock changes; a stale value fails the fetch, by name.
 #
-# NOTHING IS RUN FROM THE PACKAGES: `--ignore-scripts`, offline, from the fetched cache. The
-# prebuilt native barretenberg binaries are removed from every bb.js, so bb.js runs its wasm build
-# here as it does in the stripped production runtime (and an x86-64-v2 host cannot SIGILL on them).
+# NOTHING IS RUN FROM THE PACKAGES: `--ignore-scripts`, offline, from the fetched cache. And NO
+# NATIVE CODE IS LEFT IN THE TREE: every file carrying ELF or Mach-O magic, every `.node` addon
+# (leveldown's prebuilds, node-eth-kzg, msgpackr-extract, bb.js's binaries) is removed and every
+# exec bit is cleared, so what the recomputation can load is JavaScript and wasm only (bb.js runs
+# its wasm build, as in the stripped production runtime, and an x86-64-v2 host cannot SIGILL). The
+# build FAILS if a scan afterwards finds one. Removing them was measured to leave the class
+# recomputation working: each is optional (msgpackr falls back to JavaScript; node-eth-kzg and
+# leveldown are not reached by it).
 {
   lib,
   stdenvNoCC,
@@ -60,13 +65,10 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$out"
     cp package.json package-lock.json "$out/"
     cp -r node_modules "$out/node_modules"
-    # Every bb.js's prebuilt native binaries, whatever its scope: bb.js then runs its wasm build.
-    find "$out/node_modules" -path '*bb.js/build/*-linux/*' -type f -delete
-    find "$out/node_modules" -path '*bb.js/build/*-macos/*' -type f -delete
-    if [ -n "$(find "$out/node_modules" -path '*bb.js/build/*-*/*' -type f | head -1)" ]; then
-      echo "a prebuilt barretenberg binary survived the strip" >&2
-      exit 1
-    fi
+    # NO NATIVE CODE: remove every .node addon and every file with ELF or Mach-O magic, clear every
+    # exec bit, then scan again and fail if anything native or executable survives.
+    node ${./strip-native.mjs} "$out/node_modules" strip
+    node ${./strip-native.mjs} "$out/node_modules" check
     # What the recomputation needs, asserted so a lock change that drops it fails here.
     for pkg in @aztec/stdlib @aztec/foundation @aztec/bb.js; do
       test -f "$out/node_modules/$pkg/package.json"
