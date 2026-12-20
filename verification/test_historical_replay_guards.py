@@ -16,6 +16,11 @@ ARMS
   2. safe_rmtree refuses, and leaves intact, a path outside the root, the root itself, a symlink,
      a file, and a directory without the stamp; it deletes a stamped directory and a `.tmp`; an
      absent path is a no-op.
+  2b. A PARENT SWAPPED FOR A SYMLINK between the check and the delete does not redirect the delete:
+     with the path check passed (as it was before the swap), a parent component that is now a
+     symlink to a stamped directory outside the root is refused, and that directory is intact. The
+     control runs the old path-based delete on the same layout and shows it deletes through the
+     symlink, so the arm is measuring the race and not a refusal for some other reason.
   3. The install record is outside the cache directory and inside this checkout's git directory.
   4. verify trusts the RECORD, not the cache's own stamp: no record is `unrecorded`; a record that
      matches is `yes` even when the in-cache stamp lies; a stale record is `no` even when the
@@ -117,6 +122,38 @@ try:
     report(not os.path.exists(tmpd), "2. control: this tool's own .tmp is deleted")
     hr.safe_rmtree(os.path.join(root, "absent"))
     report(True, "2. control: an absent path is a no-op")
+
+    # 2b. the parent-swap race
+    def swapped_layout(tag):
+        victim_parent = os.path.join(outside, f"victim-{tag}")
+        victim = os.path.join(victim_parent, "rt")
+        os.makedirs(victim)
+        open(os.path.join(victim, hr.STAMP), "w").write("{}")
+        open(os.path.join(victim, "precious"), "w").write("x")
+        swapped = os.path.join(root, f"swapped-{tag}")
+        os.symlink(victim_parent, swapped)  # the parent component, swapped for a symlink
+        return os.path.join(swapped, "rt"), victim
+
+    def path_based_rmtree(path):  # the previous implementation, for the control
+        if os.path.islink(path) or not os.path.exists(path) or not os.path.isdir(path):
+            return
+        if path.endswith(".tmp") or os.path.isfile(os.path.join(path, hr.STAMP)):
+            shutil.rmtree(path)
+
+    real_check = hr.is_strictly_under
+    hr.is_strictly_under = lambda p, r: True  # the check ran before the swap and passed
+    try:
+        target, victim = swapped_layout("fd")
+        msg = fatal(lambda: hr.safe_rmtree(target))
+        report(msg is not None and os.path.exists(os.path.join(victim, "precious")),
+               "2b. a parent swapped for a symlink is refused, and what it points at is intact",
+               msg or "deleted")
+        target2, victim2 = swapped_layout("path")
+        path_based_rmtree(target2)
+        report(not os.path.exists(victim2),
+               "2b. control: the old path-based delete follows the swapped parent and deletes outside")
+    finally:
+        hr.is_strictly_under = real_check
 
     # 3. the record's location
     d = os.path.join(root, "replay_v5-test-guards-%d" % os.getpid())

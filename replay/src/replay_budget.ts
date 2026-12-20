@@ -19,9 +19,12 @@
  * checkpoints: before a round starts, after the round's simulation, and after its asynchronous
  * steps (answering queries, discovering callees, confirming L1->L2 reads). Over budget, the check
  * throws `ReplayBudgetExceeded`, and no outcome exists. `simulate()` is SYNCHRONOUS, so nothing in
- * this process can stop a round that is already executing: the overrun past the budget is at most
- * one round. A caller that must bound that too runs the replay as a child process and kills it at
- * budget + grace.
+ * this process can stop a step that is already executing: the overrun past the budget is at most
+ * the ONE STEP IN FLIGHT between two checkpoints, which is either one simulation (6–30 s measured;
+ * the recording pass's simulation included) or one round's asynchronous steps, a sequence of node
+ * calls each bounded by the client's 60 s timeout (`bounded_rpc_fetch.ts`), so not by a fixed
+ * total. It is NOT "at most one round": a round spans three checkpoints. A caller that must bound
+ * that too runs the replay as a child process and kills it at budget + grace.
  *
  * BROWSER-SAFE. Time comes from `performance.now()`, which browsers and Node both have; CPU time is
  * read from `process.cpuUsage` only where it exists, and is otherwise reported as unknown.

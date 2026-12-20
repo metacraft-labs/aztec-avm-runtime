@@ -45,6 +45,13 @@ THE DIGEST IS KEPT OUTSIDE THE CACHE, in this checkout's git directory
 rewritten together with the install it vouches for. A cache with no record here (made before
 this, or by another checkout) is refused by `verify` and replaced by `materialize`.
 
+ACCEPTED RESIDUAL, STATED: the record is a file the same user can write, like everything else in
+the checkout. It is out of reach of the cache (a process that can rewrite the cache cannot reach
+it through the cache) and of every other user, which is what it is for. A process running as this
+user with write access to the checkout could rewrite it, but such a process can equally rewrite
+this tool, the floors and the checks that read them, so moving the record further would not
+change who can subvert the result. Anything stronger is a signed record, which this does not do.
+
 THE DIRECTORY IS ALWAYS UNDER ~/.cache/aztec-historical-replay. `AZTEC_HISTORICAL_REPLAY_DIR` may
 name another directory there and nowhere else, and nothing is deleted unless it is under that
 root, is not a symlink, and is this tool's own (it carries the stamp, or is its `.tmp`).
@@ -74,6 +81,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -163,20 +171,61 @@ def target_dir(decl: dict) -> str:
 def safe_rmtree(path: str) -> None:
     """Delete `path` only if it is strictly under CACHE_ROOT, is not a symlink, and is either
     absent, this tool's own scratch (`*.tmp`), or a directory carrying this tool's stamp. Anything
-    else is refused, never deleted: an unvalidated path is not `rm -rf`ed."""
+    else is refused, never deleted: an unvalidated path is not `rm -rf`ed.
+
+    THROUGH FILE DESCRIPTORS, NOT PATHS, so the check and the delete are about the same directory.
+    A path checked and then deleted by name can be redirected in between: swap a parent component
+    for a symlink and the delete lands wherever it points. So the walk opens each component under
+    the root with O_NOFOLLOW relative to its parent's descriptor, refuses a symlink anywhere on the
+    way, checks the target's identity (st_dev, st_ino) against the descriptor it opened and again
+    just before deleting, and deletes with `shutil.rmtree(name, dir_fd=parent)`, which walks by
+    descriptor and does not follow symlinks either."""
     if not is_strictly_under(path, CACHE_ROOT):
         raise Fatal("refusing to delete %s: it is not strictly under %s" % (path, CACHE_ROOT))
-    if os.path.islink(path):
-        raise Fatal("refusing to delete %s: it is a symlink" % path)
-    if not os.path.exists(path):
-        return
-    if not os.path.isdir(path):
-        raise Fatal("refusing to delete %s: it is not a directory" % path)
-    if not (path.endswith(".tmp") or os.path.isfile(os.path.join(path, STAMP))):
-        raise Fatal("refusing to delete %s: it carries no %s, so it is not a runtime this tool "
-                    "materialised. Remove it by hand if it should go." % (path, STAMP))
-    shutil.rmtree(path)
-
+    parts = os.path.relpath(os.path.abspath(path), os.path.abspath(CACHE_ROOT)).split(os.sep)
+    if not parts or any(p in ("", ".", "..") for p in parts):
+        raise Fatal("refusing to delete %s: it is not a plain path under %s" % (path, CACHE_ROOT))
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    fds = []
+    try:
+        fds.append(os.open(CACHE_ROOT, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)))
+        for comp in parts[:-1]:
+            try:
+                fds.append(os.open(comp, flags, dir_fd=fds[-1]))
+            except FileNotFoundError:
+                return  # an absent parent: nothing to delete
+            except (NotADirectoryError, OSError) as err:
+                raise Fatal("refusing to delete %s: its component %s is not a plain directory (%s)"
+                            % (path, comp, err.strerror or err))
+        parent, name = fds[-1], parts[-1]
+        try:
+            st = os.lstat(name, dir_fd=parent)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(st.st_mode):
+            raise Fatal("refusing to delete %s: it is a symlink" % path)
+        if not stat.S_ISDIR(st.st_mode):
+            raise Fatal("refusing to delete %s: it is not a directory" % path)
+        target = os.open(name, flags, dir_fd=parent)
+        fds.append(target)
+        opened = os.fstat(target)
+        if (opened.st_dev, opened.st_ino) != (st.st_dev, st.st_ino):
+            raise Fatal("refusing to delete %s: it changed while it was being checked" % path)
+        stamped = False
+        try:
+            stamped = stat.S_ISREG(os.stat(STAMP, dir_fd=target, follow_symlinks=False).st_mode)
+        except FileNotFoundError:
+            pass
+        if not (name.endswith(".tmp") or stamped):
+            raise Fatal("refusing to delete %s: it carries no %s, so it is not a runtime this tool "
+                        "materialised. Remove it by hand if it should go." % (path, STAMP))
+        again = os.lstat(name, dir_fd=parent)
+        if (again.st_dev, again.st_ino) != (opened.st_dev, opened.st_ino):
+            raise Fatal("refusing to delete %s: it was replaced while it was being checked" % path)
+        shutil.rmtree(name, dir_fd=parent)
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
 
 def install_record_path(d: str) -> str:
     """THE INSTALL DIGEST LIVES OUTSIDE THE CACHE IT PROTECTS: in this checkout's own git

@@ -608,7 +608,7 @@ async function hydrateAndReplay(
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS;
   const inputBytes = encodeInputs(settled);
   // THE BUDGET'S CHECKPOINTS. Three per round: before it starts, after the synchronous simulation
-  // (which nothing can interrupt, so the overrun is at most one round), and after the round's
+  // (which nothing can interrupt, so the overrun is at most that one step), and after the round's
   // asynchronous steps, which wait on the node and are where an unbounded wait would hide.
   const budget = options.budget ?? startReplayBudget();
   const spent = (rounds: number, phase: string) => checkReplayBudget(budget, settled.txHash, rounds, phase);

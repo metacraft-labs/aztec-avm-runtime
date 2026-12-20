@@ -17,7 +17,8 @@
 //   1. a run that needs 22 rounds, with a budget that runs out during round 5, is refused as
 //      ReplayBudgetExceeded and reports NO outcome;
 //   2. control: the SAME run under the default budget converges in 22 rounds and is reported;
-//   3. the overrun past the budget is at most one round (simulate() cannot be interrupted);
+//   3. the overrun past the budget is at most the step in flight, here one instance's simulation
+//      (simulate() cannot be interrupted, and this fake host's only slow step is the instance);
 //   4. a slow NODE, not a slow module, is caught by the checkpoint after the round's queries;
 //   5. one budget passed to two replays bounds them together;
 //   6. with no budget given, the default still applies (a run that never converges, at 100 s a
@@ -134,7 +135,7 @@ await arm('2. control: the same run under the default budget converges in 22 rou
   assert.equal(clock, 22 * ROUND_MS, 'the fake clock did not advance as the arm assumes');
 });
 
-await arm('3. the overrun past the budget is at most one round', async () => {
+await arm('3. the overrun past the budget is at most the step in flight (here one simulation)', async () => {
   for (const budgetMs of [1, 29_999, 30_000, 30_001, 140_000, 150_000, 599_999]) {
     clock = 0;
     const budget = startReplayBudget(budgetMs, fakeClock);

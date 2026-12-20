@@ -278,7 +278,8 @@ export class HydrationDidNotConverge extends Error {
  *
  * `phase` is the checkpoint that noticed (`replay_budget.ts`). The AVM's `simulate()` is synchronous
  * and cannot be interrupted from inside the process, so a round that started in budget runs to its
- * end, and `elapsedMs` may exceed `budgetMs` by at most one round. A caller that must bound that
+ * end, and `elapsedMs` may exceed `budgetMs` by at most the step in flight between two checkpoints
+ * (one simulation, or one round's node calls; see `replay_budget.ts`). A caller that must bound that
  * too kills the process (blocktracer's `tools/chain/lib/replay.mjs` does, at budget + grace).
  */
 export class ReplayBudgetExceeded extends Error {
