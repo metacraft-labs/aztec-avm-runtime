@@ -195,14 +195,15 @@ M12_EXPECTED_WASI_IMPORT_COUNT=11
 # ---------------------------------------------------------------------------
 # The size budget.
 #
-# MEASURED: 1,565,773 bytes raw and 350,104 gzipped, stripped, with the observation hook compiled
-# in. The milestone's stated 1,259,737 / 272,661 predates the hook AND this artefact's msgpack ABI
+# MEASURED: 1,568,960 bytes raw and 351,193 gzipped, stripped, with the observation hook compiled
+# in, on the published module ce867cfb (the v6 tree 677e5417 with the L1-to-L2 overlay; two
+# independent cold builds agree). The M12 module of the V2 tree was 1,565,773 / 350,104. The milestone's stated 1,259,737 / 272,661 predates the hook AND this artefact's msgpack ABI
 # and resident-DB surface, so the budget is re-derived here rather than inherited.
 #
 # The budget is deliberately NOT the measurement — a budget equal to the measurement fails on any
 # change at all and therefore gets raised rather than read — and it is deliberately not a round
 # number pulled out of the air either. It is chosen so that THE UNPRUNED CONTROL FAILS IT: the same
-# objects linked with `--export-dynamic` and without `--gc-sections` are 1,917,464 / 418,853, above
+# objects linked with `--export-dynamic` and without `--gc-sections` are 1,920,653 / 420,613, above
 # both budgets. A budget that the control passes would be a budget that does not notice the link
 # options going away.
 M12_SIZE_BUDGET_RAW="${M12_SIZE_BUDGET_RAW:-1800000}"
@@ -211,13 +212,13 @@ M12_SIZE_BUDGET_GZ="${M12_SIZE_BUDGET_GZ:-400000}"
 # The measurements themselves, recorded so a drift toward the budget is visible before it is a
 # failure. Not asserted as identities: -Oz output moves with a toolchain bump and pinning it would
 # make this check fail on a correct build.
-M12_MEASURED_RAW=1565773
-M12_MEASURED_GZ=350104
-M12_MEASURED_UNPRUNED_RAW=1917464
-M12_MEASURED_UNPRUNED_GZ=418853
+M12_MEASURED_RAW=1568960
+M12_MEASURED_GZ=351193
+M12_MEASURED_UNPRUNED_RAW=1920653
+M12_MEASURED_UNPRUNED_GZ=420613
 # CONTROL 2 — the collector genuinely off. Measured on this host.
-M12_MEASURED_NOGC_RAW=2716029
-M12_MEASURED_NOGC_GZ=617489
+M12_MEASURED_NOGC_RAW=2721990
+M12_MEASURED_NOGC_GZ=620254
 M12_MEASURED_NOGC_WASI_IMPORTS=45
 
 # The proving stack, for the size comparison. It is recorded with a TOLERANCE and never asserted as
