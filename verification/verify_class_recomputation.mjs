@@ -68,6 +68,10 @@
 //       LD_LIBRARY_PATH, DYLD_*, NODE_OPTIONS, NODE_PATH, NODE_PRESERVE_SYMLINKS and
 //       NODE_COMPILE_CACHE do not reach it (this host's own command tracer re-injects itself into
 //       every exec and is reported, by name, rather than counted);
+//   R24b the clean-environment leg proper, run OUTSIDE this session in a transient unit
+//       (`systemd-run --user`): node maps no `libah_command_trace_shim` (its /proc/self/maps) and
+//       receives nothing but the allowlist, with every hostile variable injected. Without
+//       systemd-run --user the check SKIPS, exit 77, naming why; it never passes;
 //   R25 no code outside verification/ calls the test entry point.
 //
 // Every arm but R21 reaches the checks through `classRecomputersForTests`, the test entry point,
@@ -81,7 +85,8 @@
 // removed (R18); the resolution walk skipped (R19); a release build honouring a pin from the
 // environment (R21: the forged pair is no longer refused as such); a launcher without `env -i` (R22:
 // NODE_OPTIONS reaches node); a launcher accepting any option (R22); a planted call to the test
-// entry point (R25: the guard names it); the lockfile-closure walk skipped (R23); `nodeAnswerIsTheClass` always true (R11: another class is
+// entry point (R25: the guard names it); the maps check removed (R24b: a real process carrying the
+// shim, its environment scrubbed, would pass); the lockfile-closure walk skipped (R23); `nodeAnswerIsTheClass` always true (R11: another class is
 // used); the report defaulting to `node` (R12); the container's class-source token dropped (R13).
 //
 // MOCKS, JUSTIFIED. The node is a function answering `null` or the captured class: the real
@@ -492,6 +497,40 @@ const trackedTexts = () => spawnSync('git', ['-C', root, 'ls-files'], { encoding
   .filter((f) => /\.(m?js|ts|mts|cjs|sh|nix)$/.test(f))
   .map((f) => { try { return [f, readFileSync(join(root, f), 'utf8')]; } catch { return [f, '']; } });
 
+// R24b: THE CLEAN-ENVIRONMENT LEG RUNS OUTSIDE THIS SESSION. A transient user unit is forked by the
+// user's service manager, not by this session, so the session's command-trace shim cannot follow it.
+// The probe reports node's whole environment and whether the shim is mapped into the process.
+const SHIM = /libah_command_trace_shim/;
+const mapsProbe = () => {
+  const p = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-maps-')), 'maps.mjs');
+  writeFileSync(p, "import { readFileSync } from 'node:fs';\n"
+    + "console.log(JSON.stringify({ env: process.env, maps: readFileSync('/proc/self/maps', 'utf8') }));");
+  return p;
+};
+const SYSTEMD_RUN = ['--user', '--wait', '--pipe', '--quiet', '--collect'];
+// Why systemd-run --user cannot start a unit here, or null.
+const outsideSessionUnavailable = () => {
+  const r = spawnSync('systemd-run', [...SYSTEMD_RUN, '--', '/bin/sh', '-c', 'true'], { encoding: 'utf8', timeout: 60000 });
+  if (r.error) return `systemd-run is not runnable (${r.error.code ?? r.error.message})`;
+  return r.status === 0 ? null : `systemd-run --user exited ${r.status}: ${String(r.stderr).trim().slice(0, 200)}`;
+};
+const outsideSession = (launcher, args, setenv) => {
+  const r = spawnSync('systemd-run', [...SYSTEMD_RUN,
+    ...Object.entries(setenv).map(([k, v]) => `--setenv=${k}=${v}`), '--', launcher, ...args],
+  { encoding: 'utf8', timeout: 120000 });
+  return { status: r.status, out: r.stdout.trim(), err: r.stderr.trim() };
+};
+// Every way a probe's process is not clean, given the allowlist and the hostile values injected.
+const cleanProcessProblems = (probe, hostile, { checkMaps = true } = {}) => {
+  const problems = [];
+  if (checkMaps && SHIM.test(probe.maps)) problems.push('the command-trace shim is mapped into node');
+  const extra = Object.keys(probe.env).filter((k) => !LAUNCHER_ALLOWLIST.has(k));
+  if (extra.length > 0) problems.push(`node received more than the allowlist: ${extra.join(',')}`);
+  for (const [k, v] of Object.entries(hostile)) if (k !== 'TZ' && probe.env[k] === v) problems.push(`${k} reached node`);
+  return problems;
+};
+let SKIPPED = null;
+
 // A mutant copy of one module: replay/src/<f> goes to replay/.g3-mutant-src/<f> with its './'
 // imports pointed back at replay/src/; replay/tools/<f> goes beside it as .g3m-<f>.
 const mutantPaths = [];
@@ -591,6 +630,18 @@ if (MUTATE) {
       const r = launcherSees(join(d, 'recompute-node'), {}, ['--max-old-space-size=200', '--no-deprecation']);
       A.equal(r.status, 0, `an option outside the allowlist was still refused under the mutation: ${r.err}`);
       rmSync(d, { recursive: true, force: true });
+    });
+    await arm('mutation: with the maps check removed, a process carrying the shim passes R24b (so the check is what makes it RED)', async () => {
+      // A real process WITH the shim: the same probe through the launcher, in this session.
+      const r = spawnSync(join(RELEASE, 'bin', 'recompute-node'), [mapsProbe()], { encoding: 'utf8', env: { ...cleanEnv() } });
+      const inSession = JSON.parse(r.stdout.trim());
+      A.ok(SHIM.test(inSession.maps), 'precondition: the in-session process does not carry the shim');
+      // Its environment scrubbed to the allowlist: a shim that hid its variables would look like this.
+      const scrubbed = { maps: inSession.maps, env: Object.fromEntries(Object.entries(inSession.env).filter(([k]) => LAUNCHER_ALLOWLIST.has(k))) };
+      A.deepEqual(cleanProcessProblems(scrubbed, HOSTILE_ENV), ['the command-trace shim is mapped into node'],
+        'with the maps check, the shim is not what is reported');
+      A.deepEqual(cleanProcessProblems(scrubbed, HOSTILE_ENV, { checkMaps: false }), [],
+        'without the maps check the process would still be refused, so the mutation proves nothing');
     });
     await arm('mutation: a call to the test entry point outside verification/, R25 goes RED (the guard names it)', async () => {
       const planted = [...trackedTexts(), ['replay/tools/planted.mjs', 'import { classRecomputersForTests } from "./artifact_sources.mjs";\nclassRecomputersForTests({});']];
@@ -838,7 +889,7 @@ await arm('R23 the whole lockfile closure must be installed inside the store pat
 const HARNESS = Object.fromEntries(['LD_PRELOAD', 'AH_CMDTRACE_SOCKET']
   .filter((k) => k !== 'LD_PRELOAD' || /libah_command_trace_shim/.test(process.env.LD_PRELOAD ?? ''))
   .filter((k) => (process.env[k] ?? '') !== '').map((k) => [k, process.env[k]]));
-await arm('R24 the launcher runs node under env -i: only TZ, LANG and LC_ALL cross; LD_*, DYLD_*, NODE_* are dropped', async () => {
+await arm('R24 IN THIS SESSION, the launcher runs node under env -i: no hostile variable crosses; only this host\'s tracer is extra, and named', async () => {
   const p = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), 'g3-env-')), 'env.mjs');
   writeFileSync(p, 'console.log(JSON.stringify(process.env));');
   const r = spawnSync(join(RELEASE, 'bin', 'recompute-node'), [p], { encoding: 'utf8', env: { ...cleanEnv(), ...HOSTILE_ENV } });
@@ -860,5 +911,27 @@ await arm('R25 nothing outside verification/ calls the test entry point', async 
   A.ok(files.length > 100, `the scan covered ${files.length} files`);
   A.deepEqual(testEntryCallers(files), []);
 });
+
+const unavailable = outsideSessionUnavailable();
+if (unavailable !== null) {
+  // NOT run as an arm, so nothing prints `ok` for a leg that did not run.
+  SKIPPED = `R24b: ${unavailable}`;
+  console.log(`SKIP R24b OUTSIDE THE SESSION (systemd-run --user): NOT RUN, NOT PASSED: ${unavailable}`);
+} else await arm('R24b OUTSIDE THE SESSION (systemd-run --user): node maps no command-trace shim, and only the allowlist crosses', async () => {
+  const r = outsideSession(join(RELEASE, 'bin', 'recompute-node'), [mapsProbe()], HOSTILE_ENV);
+  A.equal(r.status, 0, r.err.slice(0, 300));
+  const probe = JSON.parse(r.out.split('\n').at(-1));
+  A.deepEqual(cleanProcessProblems(probe, HOSTILE_ENV), [], 'the process started outside the session is not clean');
+  A.equal(probe.env.TZ, 'UTC', 'an allowlisted variable did not cross');
+});
+
+if (SKIPPED !== null) {
+  // A SKIP IS NOT A PASS: the clean-environment security leg did not run, so the check cannot say
+  // the launcher is sound. Exit 77, the conventional "skipped", never 0.
+  console.log(`verify_class_recomputation: SKIPPED, NOT PASSED: ${SKIPPED}`);
+  // The harness's exit hook would turn any early exit into 1; a skip is 77, so it is removed first.
+  process.removeAllListeners('exit');
+  process.exit(77);
+}
 
 done();
