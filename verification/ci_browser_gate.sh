@@ -197,8 +197,12 @@ assert_true "…and on push too, so a merge is gated as well as a proposal" \
 # The schedule exists for the OTHER jobs; what matters is that this job is not restricted to it.
 assert_true "the workflow also has a schedule, which is what this job must NOT be limited to" \
   str_has_line "$TRIGGERS" "  schedule:"
-assert_eq "the browser-gate job carries no event filter, so it runs on every trigger including PRs" \
-  "0" "$(printf '%s\n' "$JOB" | grep -cE "^    if:" || true)"
+# Its ONE condition is the fork guard (SEC-996): every trigger still runs it, including a pull
+# request from a branch of this repository; only a pull request from a FORK is kept off the
+# self-hosted runner. Anything else in its `if:` would be an event filter.
+assert_eq "the browser-gate job's only condition is the fork guard, so it runs on every trigger including this repository's PRs" \
+  "    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository" \
+  "$(printf '%s\n' "$JOB" | grep -E "^    if:" || true)"
 
 # NOT SKIPPABLE.
 gate_escapes() { # <text> -> one line per escape hatch found
@@ -372,14 +376,39 @@ assert_eq "…every one of them asks for the nix dev shell" "$JOB_COUNT" \
 # THE RESIDUE, NOT THE COUNT: the failing rows are printed, so a failure names the job.
 assert_eq "…and every one of them is handed the CI token, which env-flavor: nix requires" "" \
   "$(printf '%s\n' "$STEP_TOKENS" | awk '$4 != "yes" { print $1 " (line " $2 ")" }' | tr '\n' ' ' | sed 's/ *$//')"
-# AND NONE OF THEM IS HANDED THE CI APP'S CREDENTIALS (SEC-996). The fifth field used to be
-# REQUIRED: the App installation token behind `gh-token` expired an hour after it was minted, and
-# `app-id` plus `app-private-key` started setup-dev-env's credential broker to re-mint it (run
-# 45111948416 failed a Nix fetch 69 minutes after the mint without them). Every job now runs on its
-# own GITHUB_TOKEN, which lives as long as the job, so the broker is not needed and the App key is
-# not handed to any job. The residue names any job that is handed it again.
-assert_eq "…and none of them is handed the CI App's id or key (app-id / app-private-key)" "" \
-  "$(printf '%s\n' "$STEP_TOKENS" | awk '$5 == "yes" { print $1 " (line " $2 ")" }' | tr '\n' ' ' | sed 's/ *$//')"
+# AND NO JOB ANYWHERE IS HANDED A GITHUB APP'S CREDENTIALS, AND NO FORK REACHES A SELF-HOSTED
+# RUNNER (SEC-996). This used to be the fifth field above, which needed BOTH app-id and
+# app-private-key on a setup-dev-env step of this one workflow before it said anything: the key alone
+# passed, and so did a quoted key, an inline `with: {...}`, an anchor, carry.yml, any other step and
+# any new workflow. `ci_app_credential_scan.py` PARSES every workflow and local action and flags any
+# App input on any step, and any self-hosted job a fork's pull_request can reach without the fork
+# guard. Its residue is printed, so a failure names the file and the YAML path.
+CRED_SCAN="$(python3 "$VERIFY_DIR/ci_app_credential_scan.py" "$REPO_ROOT" 2>&1)"
+CRED_RC=$?
+assert_eq "no workflow or local action hands a job an App credential, and every self-hosted job a fork's pull_request reaches is guarded" \
+  "0" "$CRED_RC$(printf '%s\n' "$CRED_SCAN" | grep -E '^(FOUND|UNPARSED)|NOTHING SCANNED' | sed 's/^/ /' | tr -d '\n')"
+# THE SCANNER'S OWN INSTRUMENT CHECK: every form it must catch, injected one at a time into a copy
+# of this tree, turns it red; the tree as it is stays green; an empty scan is red.
+CRED_TEST="$(python3 "$VERIFY_DIR/test_ci_app_credential_scan.py" "$REPO_ROOT" 2>&1)"
+CRED_TEST_RC=$?
+assert_eq "…and the scanner is red on every injected form and green on this tree (its own test)" \
+  "0" "$CRED_TEST_RC$(printf '%s\n' "$CRED_TEST" | grep -E '^  FAIL' | tr -d '\n')"
+# THE WORKFLOW TOKEN'S DEFAULT (SEC-996 F4): both workflows grant nothing at the top level, and every
+# job states its own `permissions:`, so a job added without one gets no scope rather than the
+# repository's default.
+PERMS="$(python3 - "$REPO_ROOT" <<'PY'
+import sys, yaml
+for wf in ("avm-wasm.yml", "carry.yml"):
+    d = yaml.safe_load(open(f"{sys.argv[1]}/.github/workflows/{wf}", encoding="utf-8"))
+    if d.get("permissions", "MISSING") != {}:
+        print(f"{wf}: top-level permissions is {d.get('permissions', 'MISSING')!r}, not {{}}")
+    for job, v in d["jobs"].items():
+        if "permissions" not in v:
+            print(f"{wf}: job {job} has no permissions:")
+PY
+)"
+assert_eq "both workflows grant nothing at the top level, and every job states its own permissions" "" \
+  "$(printf '%s' "$PERMS" | tr '\n' ' ' | sed 's/ *$//')"
 assert_true "the browser-gate job's own dev-shell step is among them" \
   str_has_sub "$STEP_TOKENS" "$M28_GATE_JOB "
 assert_eq "…and it is one of the rows that carries a token" "1" \
