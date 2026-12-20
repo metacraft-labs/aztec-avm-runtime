@@ -3347,6 +3347,11 @@ verify-l2-replay-budget:
 verify-historical-guards:
     @node verification/test_historical_replay_guards.mjs
 
+# releases/avm-wasm-ce867cfb.json is pins.json's anchors.cpp_v6_publish, and, given a module, the
+# module's bytes: `just verify-release-manifest path/to/avm.wasm`.
+verify-release-manifest module='':
+    @python3 verification/test_release_manifest_matches_pins.py {{ if module != '' { '--module ' + module } else { '' } }}
+
 # A tree leaf index becomes a number only when that is exact; otherwise it is refused by name. Working
 # tree.
 verify-l2-leaf-index:
