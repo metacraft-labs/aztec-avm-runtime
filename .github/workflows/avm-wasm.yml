@@ -1513,7 +1513,11 @@ jobs:
       # there, this step lists the build directory it looked in AND every `*.wasm` anywhere under
       # the work directory, so the red distinguishes "the build never ran" from "the build ran and
       # produced nothing" from "it landed somewhere else".
+      #
+      # ONLY FROM A PUSH TO A PROTECTED BRANCH (dev or main), and, like every step without a
+      # status function, only when every earlier step succeeded.
       - name: Stage avm.wasm and its provenance for publication
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
         shell: bash
         run: |
           set -uo pipefail
@@ -1661,7 +1665,9 @@ jobs:
       # `dev-exec node` — `node` is `nodejs_24` in the dev shell (flake.nix), and
       # `verify_devshell_provides_ci_commands` joins the set of commands the workflows hand to
       # `dev-exec` against that shell's PATH, so this spelling is covered by an existing check.
+      # Under the same condition as the staging above.
       - name: Assert the staged avm.wasm is a reactor that imports its memory and defines none
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
         working-directory: aztec-avm-runtime
         shell: bash
         run: |
@@ -1808,7 +1814,11 @@ jobs:
       # workflow has been in for all 131 of its runs. It runs only when every earlier step
       # succeeded: with `always()`, a failed build on a persistent runner could publish a module an
       # earlier run left in the work directory.
+      #
+      # HELD until the job builds the published module from a pinned toolchain; it is re-enabled
+      # together with that pin, under the staging condition above.
       - name: Publish avm.wasm
+        if: false
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm
