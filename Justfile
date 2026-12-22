@@ -3569,6 +3569,9 @@ verify-l6-note-hash-placement:
 
 # An Aztec class's debug information is shown at source level only when it is bound (pinned package
 # or rebuild); conflicts refuse, corroboration counts source types. Working tree, offline.
+# It also runs verify_source_display_commit_label_is_unread with its controls (--mutate): the
+# source-display list's `commit` provenance label is read by nothing and fetched by nothing; only
+# its sha256 is compared (T17). Both always run; the recipe exits with the first failing status.
 verify-l5-debug-binding:
     #!/usr/bin/env bash
     set -uo pipefail
@@ -3578,6 +3581,11 @@ verify-l5-debug-binding:
       exit 2
     fi
     node verification/verify_aztec_debug_info_binding.mjs
+    rc=$?
+    node verification/verify_source_display_commit_label_is_unread.mjs --mutate
+    guard=$?
+    if [ "$rc" -eq 0 ]; then rc=$guard; fi
+    exit "$rc"
 
 # A class the node no longer serves is bound by recomputation from a pinned artifact, with the
 # stdlib of the artifact's own release loaded only from a read-only Nix-built install, only when

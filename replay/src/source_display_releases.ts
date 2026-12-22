@@ -64,8 +64,8 @@ export const SOURCE_DISPLAY_RELEASES: readonly SourceDisplayRelease[] = Object.f
 export const SOURCE_DISPLAY_DERIVED_FROM = Object.freeze({
   repository: 'metacraft-labs/blocktracer',
   path: 'tools/chain/source-display.json',
-  commit: 'a05e22eb097360aba349e5594b4d542d50bda3a0',
-  sha256: 'cd6b9c41946a8a111af91f7c01e632acc20de7badc5be68371ba0e4b8ca0600e',
+  commit: '6c009afaa53010661980b884b89e92b3ecc87373',
+  sha256: '64029f2bfdca2091c545148983e3ceefce00f526ac8ef0a44da9c1b99d3e2fc7',
 });
 
 const PIN_KEYS = ['integrity', 'name', 'version'] as const;
