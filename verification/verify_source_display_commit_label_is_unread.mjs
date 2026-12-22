@@ -32,12 +32,7 @@
 // and `sourceDisplay.SOURCE_DISPLAY_DERIVED_FROM.commit` all count. Comments count too: a comment
 // that spells such a read is reported, and is rephrased rather than excluded.
 //
-// WHAT IT DOES NOT SEE. This is a STATIC TEXT SCAN. Dynamic or computed property access is out of
-// its scope: `X[key]` with `key` computed, `Object.values(X)`, `Object.entries(X)`,
-// `JSON.stringify(X)`, a spread into an object read later under another name, reflection, an
-// alias other than the two names above, and a destructuring pattern whose braces hold another
-// brace pair before `commit` (the patterns read one level of braces). It also does not see untracked files, nor code outside this
-// repository. A finding it reports is a textual match, not a proof of execution.
+// WHAT IT DOES NOT SEE. A static text scan; dynamic access is out of its scope.
 //
 // ANTI-VACUITY. It prints how many files it scanned and fails if that is zero, or if the definition
 // line it excludes was not found.
