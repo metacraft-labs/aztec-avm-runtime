@@ -1094,6 +1094,15 @@ test-runquota-bridge:
     @verification/test_runquota_bridge.sh
     @verification/test_runquota_bridge.sh --mutate
 
+# The prefix every cargo here runs under (lib_toolchain.sh's tc_rust_ensure) carries Reprobuild's
+# cargo shim in front of rustup's proxies on Linux when the shim ships beside `repro`, so builds
+# record their live sets for `repro cargo gc`; then two mutated copies of the library must fail it.
+# Light: stubs, no toolchain install. The end-to-end part runs through a real shim from
+# REPRO_CARGO_SHIM_REAL or beside the `repro` on PATH, and says so when there is none.
+test-cargo-shim-path:
+    @verification/test_cargo_shim_on_toolchain_path.sh
+    @verification/test_cargo_shim_on_toolchain_path.sh --mutate
+
 # The gate that the step-stream check (and test_observer_disabled_is_free) consult before timing:
 # it must pass where this job is not starved of CPU and refuse (exit 3) where it is, judged by PSI
 # or schedstat rather than by the host's load average. Needs no build and no work directory; the
