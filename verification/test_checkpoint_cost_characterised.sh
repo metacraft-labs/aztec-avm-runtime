@@ -211,7 +211,7 @@ assert_file "and that program is there, built by this run" "$(m15_bench_bin)"
 [ -x "$(m15_bench_bin)" ] || { fail "the benchmark program was not built by this run, so nothing was measured"; finish; }
 
 # ---------------------------------------------------------------------------
-# 3. Run it once, and require that it ran.
+# 3. Run it five times, require that each ran, and read the median of every key.
 # ---------------------------------------------------------------------------
 # ONE PROCESS, BOTH TREES, ONE CORE, ALTERNATING BATCHES. The previous design ran four processes
 # (base, ext, ext, base) and compared them, and it asserted a ~1 us effect between processes that
@@ -231,19 +231,47 @@ assert_file "and that program is there, built by this run" "$(m15_bench_bin)"
 # asserted both databases are REBUILT in every round, so allocator placement is drawn again each
 # round instead of being one bias the whole run carries. A reason that survives is that the two
 # trees' symbols collide, which the arm objects' local symbols and dissolved COMDAT groups answer.
+#
+# FIVE RUNS, AND THE MEDIAN OF EACH KEY (M15 amendment, 2026-12-25). One run of this program crossed
+# the floors on shared runners while the same tree passed elsewhere: `dev` run 43804430103 read 570 ns
+# against the 1 us floor, and promotion PR #29's job 149001189787 read lower-decade ratios of 3.04x and
+# 3.21x against 4x. The floors and the design are kept exactly as they were; the assertions below now
+# read, for every key, the median over M15_BENCH_RUNS whole runs of the program (five unless more are
+# asked for; an even number or fewer than five is refused, so the median is always one of the runs).
+# A run's design keys must equal every other run's (m15_median_runs), or the runs were not repetitions
+# of one measurement and the check fails. Each run's own exit status, completion and stderr are
+# checked as before. The median moves the probability of a noise crossing down; it does not make it
+# zero, and it does not touch what is asserted.
 REPS="${M15_BENCH_REPS:-96}"
+RUNS="${M15_BENCH_RUNS:-5}"
 BENCH_OUT="$M15_WORK/checkpoint-pair.txt"
-m15_run_bench "$BENCH_OUT" "$REPS"
-assert_eq "the one-process benchmark exited 0" "0" "$?"
-assert_eq "it ran to the end" "1" "$(m15_bkey "$BENCH_OUT" bench_complete)"
-assert_ge "and produced its key=value lines" 100 "$(grep -c '=' "$BENCH_OUT" || true)"
+# Refused before anything runs: a count that is not a number, even, or under five.
+case "$RUNS" in ''|*[!0123456789]*) RUNS_OK=0 ;; *) RUNS_OK=1 ;; esac
+[ "$RUNS_OK" = 1 ] && { [ "$((RUNS % 2))" -eq 1 ] && [ "$RUNS" -ge 5 ] || RUNS_OK=0; }
+[ "$RUNS_OK" = 1 ] || { fail "M15_BENCH_RUNS must be an odd number, at least five, so the median is one of the runs; refusing"; finish; }
+RUN_FILES=()
+for run in $(seq 1 "$RUNS"); do
+  RUN_OUT="$BENCH_OUT.run$run"
+  m15_run_bench "$RUN_OUT" "$REPS"
+  assert_eq "run $run of $RUNS: the one-process benchmark exited 0" "0" "$?"
+  assert_eq "run $run: it ran to the end" "1" "$(m15_bkey "$RUN_OUT" bench_complete)"
+  assert_ge "run $run: and produced its key=value lines" 100 "$(grep -c '=' "$RUN_OUT" || true)"
+  # See the next comment for why this needle and not an empty file.
+  assert_eq "run $run: the benchmark itself reported nothing on stderr" "0" \
+    "$(grep -c '^world_state_checkpoint_bench:' "$RUN_OUT.err" || true)"
+  RUN_FILES+=("$RUN_OUT")
+done
+m15_median_runs "$BENCH_OUT" "${RUN_FILES[@]}"
+assert_eq "the per-key medians were computed" "0" "$?"
+assert_eq "every run reported the same keys and the same design (mismatched keys: $(tr '\n' ' ' < "$BENCH_OUT.mismatch-keys" 2>/dev/null))" \
+  "0" "$(cat "$BENCH_OUT.mismatch" 2>/dev/null || echo missing)"
+assert_ge "and the median file has the key=value lines" 100 "$(grep -c '=' "$BENCH_OUT" || true)"
 # The BENCHMARK's own stderr, not the shell's. `nix develop` writes its own chatter there — an
 # eval-cache "error (ignored): SQLite database ... is busy" turned up on one run — and a check
 # that required an empty file would be asserting something about nix. The benchmark writes
 # exactly one shape of line, `world_state_checkpoint_bench: <what>`, and only on failure, so that
-# is the needle and it comes from the program rather than from the environment around it.
-assert_eq "the benchmark itself reported nothing on stderr" "0" \
-  "$(grep -c '^world_state_checkpoint_bench:' "$BENCH_OUT.err" || true)"
+# is the needle and it comes from the program rather than from the environment around it. (It is
+# checked per run, above.)
 # Both arms are in the one file, under their own prefix. The accessors are named for what they read,
 # so an arm cannot be confused for the other at a call site.
 base_key() { m15_bkey "$BENCH_OUT" "base.$1"; }

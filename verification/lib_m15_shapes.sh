@@ -439,6 +439,43 @@ m15_run_bench() { # <out-file> [rounds]
   ' "$bin" "$rounds" >"$out" 2>"$out.err"
 }
 
+# m15_median_runs <out-file> <run-file>...: one key=value file whose every value is the MEDIAN over
+# the runs (M15 amendment of 2026-12-25: the limits and the ABBA design are unchanged; what changed
+# is how many measurements the assertions read). Every run must report the same keys. An integer
+# key takes the median of its values; the runs are an odd number, so the median is one of them
+# rather than an average of two. The design keys listed in M15_DESIGN_KEYS must be IDENTICAL in every
+# run, as must every key whose value is not an integer: a run whose design differs is not a
+# repetition of the same measurement. The number of keys that broke either rule is written to
+# <out-file>.mismatch (0 when none) and the keys themselves to <out-file>.mismatch-keys.
+M15_DESIGN_KEYS="bench_complete bench.rounds bench.batch_ns_min bench.design \
+base.bench.archive_present ext.bench.archive_present base.bench.nullifier_prefill ext.bench.nullifier_prefill \
+base.final.note_hash_tree.size ext.final.note_hash_tree.size base.final.nullifier_tree.size ext.final.nullifier_tree.size \
+pair.cp.0.fresh_dbs_per_round pair.cp.100.fresh_dbs_per_round"
+m15_median_runs() { # <out-file> <run-file>...
+  local out="$1"; shift
+  rm -f -- "$out" "$out.mismatch" "$out.mismatch-keys" "$out.mismatch-keys.count"
+  awk -v nruns="$#" -v design="$M15_DESIGN_KEYS" -v mm="$out.mismatch-keys" '
+    BEGIN { n = split(design, d, /[ \t\n]+/); for (i = 1; i <= n; i++) if (d[i] != "") isdesign[d[i]] = 1 }
+    FNR == 1 { run++ }
+    { p = index($0, "="); if (p == 0) next; k = substr($0, 1, p - 1); v = substr($0, p + 1)
+      if (!(k in seen)) { seen[k] = 1; order[++nk] = k }
+      cnt[k]++; val[k, cnt[k]] = v }
+    END {
+      bad = 0; printf "" > mm
+      for (i = 1; i <= nk; i++) { k = order[i]; c = cnt[k]
+        if (c != nruns) { print k > mm; bad++; continue }
+        same = 1; num = 1
+        for (j = 1; j <= c; j++) { if (val[k, j] != val[k, 1]) same = 0; if (val[k, j] !~ /^-?[0-9]+$/) num = 0 }
+        if (same) { print k "=" val[k, 1]; continue }
+        if (isdesign[k] || !num) { print k > mm; bad++; print k "=" val[k, 1]; continue }
+        for (j = 1; j <= c; j++) a[j] = val[k, j] + 0
+        for (x = 2; x <= c; x++) { t = a[x]; y = x - 1; while (y >= 1 && a[y] > t) { a[y + 1] = a[y]; y-- } a[y + 1] = t }
+        print k "=" a[(c + 1) / 2] }
+      print bad > (mm ".count") }' "$@" > "$out"
+  local rc=$?
+  mv -f -- "$out.mismatch-keys.count" "$out.mismatch"
+  return "$rc"
+}
 # m15_bkey <file> <key> — the benchmark prints `key=value`, not `key value`, because it is a C++
 # program whose sibling (M14's probe) established that shape. Anchored the same way.
 m15_bkey() { # <file> <key>
