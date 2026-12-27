@@ -57,6 +57,8 @@ import {
   type HistoricalStateSource,
   type HydrationRound,
   type ResidentSeed,
+  type SeededLeaf,
+  type SkippedQuery,
   type WorldStateQuery,
 } from './historical_state.ts';
 import { checkReplayBudget, startReplayBudget, type ReplayBudget } from './replay_budget.ts';
@@ -690,7 +692,7 @@ async function hydrateAndReplay(
     // round 5 could seed the slot. So on a round that made other progress an unconfirmable read is
     // DEFERRED to the next round, which re-runs it with that state; on a round that made none, it
     // refuses by name exactly as before.
-    const otherProgress = answered.added + discovered.added + placedNoteHashes + updateRecords
+    const otherProgress = answered.added + discovered.added + placedNoteHashes + updateRecords.added
       + (round === 1 ? seedSize(seed).nullifiers + seedSize(seed).publicData : 0);
     const deferredL1ToL2: L1ToL2MessageNotConfirmed[] = [];
     const confirmedL1ToL2 = outcome === undefined || options.skipL1ToL2SeedForControl === true
@@ -701,7 +703,7 @@ async function hydrateAndReplay(
 
     const record: HydrationRound = {
       round, queries: queries.length, added: answered.added,
-      seeded: answered.seeded, skipped: answered.skipped,
+      seeded: [...answered.seeded, ...updateRecords.seeded], skipped: [...answered.skipped, ...updateRecords.skipped],
       ...(discovered.added === 0 ? {} : { discoveredContracts: discovered.addresses }),
       ...(discovered.unreachable === undefined ? {} : { discoveryUnreachable: discovered.unreachable }),
       ...(deferredL1ToL2.length === 0 ? {} : {
@@ -1322,10 +1324,19 @@ async function seedOpeningPosition(
  * `answerQueries` skips a leaf the seed already holds, so calling this every round is free after
  * the first.
  *
+ * WHERE THE INSTANCE WAS RESOLVED MATTERS. The test "current differs from original" reads the
+ * node's instance, so it is right when that instance was resolved at the settling block, which every
+ * live path does (`pinToSettlingBlock`; discovery at the declared contracts' `resolvedAsOf`). An
+ * instance resolved at `latest` — only recordings made before the pin — can name a later class:
+ * a contract upgraded for this block and back to its original class by the tip would read as never
+ * upgraded, and run its original code. Seeding every contract for such a recording would make it
+ * unplayable (its node conversation holds no update leaves), so it is left as it is.
+ *
  * THE VALUES, NOT THE DECISION. Which class is in effect is the AVM's to compute from these values
  * and the block's timestamp (before the change's timestamp the class before, from it on the class
  * after); nothing here decides it. The leaves are read at the parent through the overlay, as the
- * write set is, so a predecessor in the block that changed the record is seen.
+ * write set is, so a predecessor in the block that changed the record is seen. What was seeded
+ * and skipped goes into the round's record with the round's own answers.
  */
 export async function seedContractUpdateRecords(
   source: HistoricalStateSource,
@@ -1333,7 +1344,7 @@ export async function seedContractUpdateRecords(
   settled: SettledTransaction,
   seed: ResidentSeed,
   view: PrestateView | undefined,
-): Promise<number> {
+): Promise<{ added: number; seeded: SeededLeaf[]; skipped: SkippedQuery[] }> {
   const queries: WorldStateQuery[] = [];
   for (const contract of [...settled.contracts, ...seed.contracts.values()]) {
     const instance = contract.instance;
@@ -1347,11 +1358,10 @@ export async function seedContractUpdateRecords(
       queries.push({ treeId: MerkleTreeId.PUBLIC_DATA_TREE, value: leaf.toString().toLowerCase(), alreadyPresent: false });
     }
   }
-  if (queries.length === 0) return 0;
+  if (queries.length === 0) return { added: 0, seeded: [], skipped: [] };
   // An EMPTY exclusion set, as for the write set: this is the parent's state, which is input.
-  const { added } = await answerQueries(source, parent, queries, seed,
+  return answerQueries(source, parent, queries, seed,
     { nullifiers: new Set<string>(), slots: new Set<string>() }, view);
-  return added;
 }
 
 // The upstream helpers this module needs, imported at the bottom so the header above reads as

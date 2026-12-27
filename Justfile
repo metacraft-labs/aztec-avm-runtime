@@ -3355,8 +3355,9 @@ verify-discovery-bytecode-constants:
 # replays: its update record in the ContractInstanceRegistry is seeded and the AVM takes the class in
 # effect from it at the block's timestamp, an upgrade taking effect exactly at the block and one
 # scheduled after it included (each with a control that refuses); a discovered upgraded contract
-# is covered as a declared one is; a contract never upgraded costs no node question. The second
-# line runs three mutants, each of which must fail its own arm. Needs a module:
+# is covered as a declared one is; the record is read at the parent, through the block's overlay;
+# a contract never upgraded costs no node question. The second line runs five mutants, each of
+# which must fail its own arm. Needs a module:
 # AVM_WASM_PATH=<avm.wasm> just verify-upgraded-contract-class. Working tree.
 verify-upgraded-contract-class:
     #!/usr/bin/env bash
