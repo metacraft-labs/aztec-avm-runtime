@@ -1085,6 +1085,16 @@ export async function recordingPass(
  */
 export const MAX_DISCOVERED_PER_ROUND = 8;
 
+/**
+ * PER REPLAY, keyed by its seed: the candidates already asked about that did NOT resolve, and the
+ * deployment nullifier of every candidate hashed so far. The first is what makes the bound safe:
+ * `asked` holds every nullifier the AVM queried, present or ABSENT, so a constant naming an address
+ * the code checks but nobody deployed matches every round. Without this it would take a slot of
+ * the bound every round and be asked about again, and eight of them sorting before a real callee
+ * would keep that callee from ever being asked about. Asked once, it is never asked again.
+ */
+const DISCOVERY_STATE = new WeakMap<ResidentSeed, { unresolved: Set<string>; nullifiers: Map<string, string> }>();
+
 /** The `Opcode.SET_FF` byte and the `TypeTag.FIELD` byte; see `bytecodeFieldConstants`. */
 const SET_FF_OPCODE = 0x2c;
 const FIELD_TAG = 0x00;
@@ -1158,13 +1168,23 @@ export async function discoverContractsFromSeed(
     if (code !== undefined) for (const constant of bytecodeFieldConstants(code)) offer(constant);
   }
 
+  let state = DISCOVERY_STATE.get(seed);
+  if (state === undefined) {
+    state = { unresolved: new Set(), nullifiers: new Map() };
+    DISCOVERY_STATE.set(seed, state);
+  }
   const already = new Set<string>(settled.contracts.map((c) => c.address.toLowerCase()));
   for (const key of seed.contracts.keys()) already.add(key);
+  for (const key of state.unresolved) already.add(key);
 
   const matched: string[] = [];
   for (const candidate of candidates) {
     if (already.has(candidate)) continue;
-    const nullifier = (await deploymentNullifier(candidate)).toString().toLowerCase();
+    let nullifier = state.nullifiers.get(candidate);
+    if (nullifier === undefined) {
+      nullifier = (await deploymentNullifier(candidate)).toString().toLowerCase();
+      state.nullifiers.set(candidate, nullifier);
+    }
     if (asked.has(nullifier)) matched.push(candidate);
   }
   if (matched.length === 0) return { added: 0, addresses: [] };
@@ -1221,7 +1241,10 @@ export async function discoverContractsFromSeed(
 
   const addresses: string[] = [];
   for (const resolution of resolutions) {
-    if (!resolution.resolved) continue;
+    if (!resolution.resolved) {
+      state.unresolved.add(resolution.address.toLowerCase());
+      continue;
+    }
     seed.contracts.set(resolution.address.toLowerCase(), resolution);
     addresses.push(resolution.address);
   }

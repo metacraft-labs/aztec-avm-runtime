@@ -14,15 +14,20 @@
 //   A. a constant that IS an undeclared contract the AVM asked about: discovered, and the node is
 //      asked about exactly that one address (getContract + getContractClass);
 //   B. a constant that is NO contract the AVM asked about: nothing discovered, ZERO node questions;
-//   C. 40 constants, all asked about: one round asks about at most MAX_DISCOVERED_PER_ROUND, the
-//      rest are discovered by the following rounds, and no address is asked twice;
+//   C. 40 constants, all asked about, offered in DESCENDING order: one round asks about at most
+//      MAX_DISCOVERED_PER_ROUND, the lowest addresses first, the rest are discovered by the
+//      following rounds, and no address is asked twice;
 //   D. the scan reads SET_FF immediates only: the same 32 bytes not after `2c ?? ?? ?? 00`, zero,
 //      or at/above the field modulus are no candidate;
-//   E. the real subject replays from its recording and discovers 0x120bf1fe….
+//   E. the real subject replays from its recording and discovers 0x120bf1fe…;
+//   F. 9 constants whose nullifiers were asked about but which nobody deployed, all sorting before
+//      1 deployed callee: the callee is still discovered, by round 3, and none of the 10 is asked
+//      about twice (an undeployed match is remembered, so it does not take the bound every round).
 //
 // MUTATION (--mutate): three copies of replay/src, each with one piece removed, under replay/ so
 // imports resolve, removed afterwards. Each must fail the arm that names it:
-//   no-bytecode-source -> A and E; no-bound -> C; every-window -> D.
+//   no-bytecode-source -> A and E; no-bound -> C; no-sort -> C; every-window -> D;
+//   no-unresolved-memory -> F.
 //
 // Usage: test_discovery_reads_bytecode_constants.mjs [--mutate]
 import { spawnSync } from 'node:child_process';
@@ -54,6 +59,16 @@ const MUTANTS = {
     from: '  matched.length = Math.min(matched.length, MAX_DISCOVERED_PER_ROUND);\n',
     to: '',
     mustFail: ['C'],
+  },
+  'no-sort': {
+    from: '  matched.sort();\n',
+    to: '',
+    mustFail: ['C'],
+  },
+  'no-unresolved-memory': {
+    from: '  for (const key of state.unresolved) already.add(key);\n',
+    to: '',
+    mustFail: ['F'],
   },
   'every-window': {
     from: '    if (packedBytecode[i - 5] !== SET_FF_OPCODE || packedBytecode[i - 1] !== FIELD_TAG) continue;\n',
@@ -162,7 +177,9 @@ async function offlineArms(srcDir) {
   {
     const many = Array.from({ length: 40 }, (_, i) => address(100 + i));
     const node = stubNode(new Set(many.map((a) => `0x${hex32(a)}`)));
-    const settled = settledWith(Buffer.concat(many.map((a, i) => setFF(a, i))));
+    const descending = [...many].sort((x, y) => (x < y ? 1 : x > y ? -1 : 0));
+    const settled = settledWith(Buffer.concat(descending.map((a, i) => setFF(a, i))));
+    const lowest = [...many].sort((x, y) => (x < y ? -1 : x > y ? 1 : 0)).slice(0, bound).map((a) => `0x${hex32(a)}`);
     const seed = emptySeed();
     const queries = await askAbout(many);
     const perRound = [];
@@ -173,9 +190,28 @@ async function offlineArms(srcDir) {
       if (r.added === 0) break;
     }
     const contractsAsked = node.asked.filter(([m]) => m === 'getContract').map(([, a]) => a);
+    const firstRound = contractsAsked.slice(0, bound);
+    const lowestFirst = firstRound.length === lowest.length && firstRound.every((a, i) => a === lowest[i]);
     results.C = perRound.every((n) => n <= 2 * bound) && seed.contracts.size === 40
-      && new Set(contractsAsked).size === contractsAsked.length;
-    results.Cdetail = `bound ${bound}; node questions per round ${perRound.join('/')}; discovered ${seed.contracts.size}`;
+      && new Set(contractsAsked).size === contractsAsked.length && lowestFirst;
+    results.Cdetail = `bound ${bound}; node questions per round ${perRound.join('/')}; discovered ${seed.contracts.size}; round 1 the lowest ${bound}: ${lowestFirst}`;
+  }
+  // F
+  {
+    const all = Array.from({ length: 10 }, (_, i) => address(300 + i)).sort((x, y) => (x < y ? -1 : x > y ? 1 : 0));
+    const callee = all[9];
+    const node = stubNode(new Set([`0x${hex32(callee)}`]));
+    const settled = settledWith(Buffer.concat(all.map((a, i) => setFF(a, i))));
+    const seed = emptySeed();
+    const queries = await askAbout(all);
+    let foundIn = null;
+    for (let round = 1; round <= 6 && foundIn === null; round++) {
+      await ex.discoverContractsFromSeed(node.client, settled, seed, queries);
+      if (seed.contracts.has(`0x${hex32(callee)}`)) foundIn = round;
+    }
+    const contractsAsked = node.asked.filter(([m]) => m === 'getContract').map(([, a]) => a);
+    results.F = foundIn !== null && foundIn <= 3 && new Set(contractsAsked).size === contractsAsked.length;
+    results.Fdetail = `callee found in round ${foundIn}; getContract asked ${contractsAsked.length}, distinct ${new Set(contractsAsked).size}`;
   }
   // D
   {
@@ -224,10 +260,12 @@ if (!mutate) {
   line(a.D, 'D: only SET_FF field immediates, non-zero and below the modulus, are candidates', a.Ddetail);
   const e = armE(copy.tool);
   line(e.ok, 'E: testnet 0x0b18421d replays from its recording and discovers 0x120bf1fe', e.detail);
+  line(a.F, 'F: 9 asked-about but undeployed constants before a deployed callee: it is found by round 3, nothing asked twice', a.Fdetail);
 } else {
   for (const [mutation, { mustFail }] of Object.entries(MUTANTS)) {
-    const copy = makeCopy(mutation);
+    let copy = null;
     try {
+      copy = makeCopy(mutation);
       const a = await offlineArms(copy.srcDir);
       for (const arm of mustFail) {
         if (arm === 'E') {
@@ -238,7 +276,11 @@ if (!mutate) {
         }
       }
     } finally {
-      copy.cleanup();
+      // The copy's directories are removed even when making it failed half-way.
+      (copy ?? { cleanup() {
+        rmSync(join(root, `replay/.mutant-${mutation}-src`), { recursive: true, force: true });
+        rmSync(join(root, `replay/.mutant-${mutation}-tools`), { recursive: true, force: true });
+      } }).cleanup();
     }
   }
 }
