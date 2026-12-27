@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test_m16_workflow_admits_canonical_milestone — the M16 job's input check admits the milestone
-# file where the job's own clone puts it, and refuses the path the file moved away from.
+# file where the job itself puts it, and refuses the path the file once moved away from.
 #
 # WHAT WENT WRONG. The Aztec-AVM-Runtime milestone file moved from `Planned-Work/` to
 # `milestones/` when the specs repository was renamed (`codetracer-specs` lives on as an alias of
@@ -10,37 +10,39 @@
 #
 #     ##[error]missing M16 input: codetracer-specs/Planned-Work/Aztec-AVM-Runtime.milestones.org
 #
-# and the check the step guards never ran. a377df6 replaced that one field and nothing else.
+# and the check the step guards never ran. a377df6 replaced that one field and nothing else. The job
+# then cloned that repository. It now writes the file itself, to milestones/ beside this checkout,
+# from patches/fallback-triggers.org.
 #
 # WHAT THIS ASSERTS
 #
 #   1. The workflow parses with no key repeated in any mapping, read by a parser that is first
 #      shown able to see a repeated key: a second `run:` would make the text read here differ from
 #      the text that runs. The M16 job has one input-check step, with no working-directory and no
-#      ${{ }} expression, so the text extracted here is what the runner executes, where the clones
-#      land.
-#   2. The step admits exactly one milestone path, codetracer-specs/milestones/…, and no executable
+#      ${{ }} expression, so the text extracted here is what the runner executes, in the workspace.
+#   2. The step admits exactly one milestone path, milestones/…, and no executable
 #      line anywhere in the workflow names the retired Planned-Work/ path. A comment that quotes the
 #      hosted failure may.
-#   3. The input check agrees with what it guards: the admitted directory is the one the job's
-#      codetracer-specs clone step writes, the admitted path is one of the trigger check's own
-#      locator candidates, and the input check runs before the step that runs `just verify-m16`.
+#   3. The input check agrees with what it guards: the job's one step that reads
+#      patches/fallback-triggers.org writes the admitted path and runs before the input check, the
+#      admitted path is one of the trigger check's own locator candidates, and the input check runs
+#      before the step that runs `just verify-m16`.
 #   4. The step itself, extracted and run with `bash -e` as the runner runs it, in scratch layouts:
 #        the canonical path only                        passes
-#        codetracer-specs a symlink to codetracer-pm    passes (one file under two names)
 #        the retired path only                          refused, naming the canonical path
 #        no milestone at all                            refused, naming the canonical path
 #        each other input removed in turn               refused, naming that input
-#      CONTROL: a9b8dac's own step, run the same way, refuses the canonical-only layout and names
-#      the retired path. That is the hosted failure reproduced, so the harness can see the defect.
-#   5. The commit that introduced the canonical field changed nothing else in the workflow: its
-#      parent lacks the field, it carries it once, both parse with unique keys, the only key path
+#      CONTROL: a9b8dac's own step, run the same way, refuses a layout holding only the path the file
+#      had moved to, and names the retired path. That is the hosted failure reproduced, so the harness
+#      can see the defect.
+#   5. The commit that made the step follow the move (a377df6) changed nothing else in the workflow:
+#      its parent lacks the field, it carries it once, both parse with unique keys, the only key path
 #      whose value differs is that step's `run`, and putting the old path back gives the parent's
 #      bytes exactly. So the six other inputs, the clone step, the check's argv and the job's
 #      budget were all kept. That is asserted at that commit rather than at HEAD, so a later,
 #      deliberate edit to the job does not trip it.
 #
-# Red at a9b8dac (= a377df6^), green from a377df6 on.
+# A REV from before the job wrote the file itself is red in arms 2 to 4.
 #
 # Run: just test-m16-workflow-admission                                  the working tree
 #      verification/test_m16_workflow_admits_canonical_milestone.sh REV   the workflow at REV
@@ -65,8 +67,9 @@ CHECKER_PATH="verification/verify_fallback_triggers_recorded_and_evaluated.sh"
 JOB="fallback-triggers"
 STEP_NAME="Assert M16's own inputs are present"
 RETIRED="codetracer-specs/Planned-Work/Aztec-AVM-Runtime.milestones.org"
-CANONICAL="codetracer-specs/milestones/Aztec-AVM-Runtime.milestones.org"
-CLONE_REPO="metacraft-labs/codetracer-specs"
+MOVED_TO="codetracer-specs/milestones/Aztec-AVM-Runtime.milestones.org"   # what a377df6 put in its place
+CANONICAL="milestones/Aztec-AVM-Runtime.milestones.org"
+VALUES="aztec-avm-runtime/patches/fallback-triggers.org"
 
 command -v python3 >/dev/null 2>&1 || die "python3 is not available"
 git -C "$REPO_ROOT" rev-parse --verify --quiet "$BASE_REV^{commit}" >/dev/null \
@@ -188,9 +191,10 @@ elif cmd == "field":                # JOB NAME KEY JSON — the raw string
     sys.stdout.write(str(one(named(args[3], args[0], args[1]), f"step named {args[1]!r}").get(args[2], "")))
 elif cmd == "keys":                 # JOB NAME JSON
     print(" ".join(sorted(one(named(args[2], args[0], args[1]), f"step named {args[1]!r}"))))
-elif cmd == "clone-path":           # JOB REPO JSON — where the one clone step for REPO writes
-    found = [s for s in steps(args[2], args[0]) if (s.get("with") or {}).get("repo") == args[1]]
-    print(one(found, f"clone step for {args[1]}")["with"]["path"])
+elif cmd == "copies-to":            # JOB SOURCE JSON — where the one step reading SOURCE copies it
+    found = [s for s in steps(args[2], args[0]) if args[1] in str(s.get("run", ""))]
+    run = one(found, f"step reading {args[1]}")["run"].replace("\\\n", " ")
+    print(one(re.findall(r"^\s*cp\s+" + re.escape(args[1]) + r"\s+(\S+)\s*$", run, re.M), f"cp of {args[1]}"))
 elif cmd == "items":                # STEPFILE — the input check's list, one per line
     m = re.search(r"\bfor p in(.*?);\s*do\b", read(args[0]), re.S)
     if not m:
@@ -249,7 +253,7 @@ assert_eq "the $JOB job has exactly one '$STEP_NAME' step" "1" "$STEPS_NAMED"
 STEP="$SCRATCH/step.sh"
 wf field "$JOB" "$STEP_NAME" run "$WF.json" >"$STEP" || die "the input-check step has no run text"
 RUN="$(cat "$STEP")"
-assert_eq "the step is a name and a run: no working-directory, so it runs where the clones land" \
+assert_eq "the step is a name and a run: no working-directory, so it runs in the workspace" \
   "name run" "$(wf keys "$JOB" "$STEP_NAME" "$WF.json")"
 assert_not_contains "the step has no \${{ }} expression, so the text extracted is the text that runs" \
   "\${{" "$RUN"
@@ -276,14 +280,17 @@ EXECUTABLE_RETIRED="$(grep -n -F 'Planned-Work/Aztec-AVM-Runtime.milestones.org'
 assert_eq "no line of the workflow but a comment names the retired path" "" "$EXECUTABLE_RETIRED"
 
 # ---------------------------------------------------------------------------
-echo "== 3. the input check agrees with the clone it reads and with the check it guards"
+echo "== 3. the input check agrees with the step that writes its file and with the check it guards"
 # ---------------------------------------------------------------------------
-assert_eq "the admitted directory is the one the $CLONE_REPO clone step writes" \
-  "${CANONICAL%%/*}" "$(wf clone-path "$JOB" "$CLONE_REPO" "$WF.json")"
+assert_eq "the admitted path is the one the step reading $VALUES writes" \
+  "$CANONICAL" "$(wf copies-to "$JOB" "$VALUES" "$WF.json")"
 assert_contains "the admitted path is one of the trigger check's own locator candidates" \
   "\$WORKSPACE_ROOT/$CANONICAL" "$(at_rev "$CHECKER_PATH" 2>/dev/null)"
+PUT_AT="$(wf run-index "$JOB" "$VALUES" "$WF.json")"
 ADMIT_AT="$(wf index "$JOB" "$STEP_NAME" "$WF.json")"
 CHECKS_AT="$(wf run-index "$JOB" "just verify-m16" "$WF.json")"
+assert_true "the step that writes the file (step ${PUT_AT:-?}) runs before the input check (step ${ADMIT_AT:-?})" \
+  test "${PUT_AT:-x}" -lt "${ADMIT_AT:-x}"
 assert_true "the input check (step ${ADMIT_AT:-?}) runs before the step running just verify-m16 (step ${CHECKS_AT:-?})" \
   test "${ADMIT_AT:-x}" -lt "${CHECKS_AT:-x}"
 
@@ -341,9 +348,9 @@ while IFS= read -r p; do
 done < <(wf items "$BASE_STEP")
 L="$SCRATCH/layout-control"
 make_layout "$L" "$BASE_REV" "${BASE_OTHERS[@]+"${BASE_OTHERS[@]}"}"
-place_milestone "$L" "$CANONICAL"
+place_milestone "$L" "$MOVED_TO"
 run_step "$BASE_STEP" "$L"
-assert_eq "control: a9b8dac's step refuses a layout holding only the canonical milestone" "1" "$STEP_RC"
+assert_eq "control: a9b8dac's step refuses a layout holding only the path the file had moved to" "1" "$STEP_RC"
 assert_contains "control: …and names the retired path, as hosted job 113631882034 did" \
   "::error::missing M16 input: $RETIRED" "$STEP_OUT"
 
@@ -353,15 +360,6 @@ place_milestone "$L" "$CANONICAL"
 run_step "$STEP" "$L"
 assert_eq "the canonical milestones/ path only: the step passes" "0" "$STEP_RC"
 assert_not_contains "…and reports no missing input" "::error::" "$STEP_OUT"
-
-L="$SCRATCH/layout-alias"
-make_layout "$L" "$REV_SHA" "${OTHERS[@]+"${OTHERS[@]}"}"
-place_milestone "$L" "codetracer-pm/milestones/Aztec-AVM-Runtime.milestones.org"
-ln -s codetracer-pm "$L/codetracer-specs"
-assert_true "the alias layout is one physical file under both names (-ef)" \
-  test "$L/$CANONICAL" -ef "$L/codetracer-pm/milestones/Aztec-AVM-Runtime.milestones.org"
-run_step "$STEP" "$L"
-assert_eq "codetracer-specs a symlink to codetracer-pm: the step passes" "0" "$STEP_RC"
 
 L="$SCRATCH/layout-retired"
 make_layout "$L" "$REV_SHA" "${OTHERS[@]+"${OTHERS[@]}"}"
@@ -388,31 +386,31 @@ for p in "${OTHERS[@]+"${OTHERS[@]}"}"; do
 done
 
 # ---------------------------------------------------------------------------
-echo "== 5. the commit that introduced the canonical field changed nothing else"
+echo "== 5. the commit that made the step follow the move changed nothing else"
 # ---------------------------------------------------------------------------
 if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$BASE_REV" "$HISTORY_TIP"; then
   fail "a9b8dac is not an ancestor of $HISTORY_TIP, so the change from it cannot be traced"
 else
-  FIX="$(git -C "$REPO_ROOT" log --format=%H -S"$CANONICAL" "$BASE_REV..$HISTORY_TIP" -- "$WF_PATH" | tail -n1)"
+  FIX="$(git -C "$REPO_ROOT" log --format=%H -S"$MOVED_TO" "$BASE_REV..$HISTORY_TIP" -- "$WF_PATH" | tail -n1)"
   if [ -z "$FIX" ]; then
-    fail "no commit after a9b8dac, up to $HISTORY_TIP, introduces the canonical field"
+    fail "no commit after a9b8dac, up to $HISTORY_TIP, introduces that path"
   else
     note "introduced by $(git -C "$REPO_ROOT" log -1 --format='%h %s' "$FIX")"
     NEW="$SCRATCH/introduced.yml"
     OLD="$SCRATCH/introduced-parent.yml"
     git -C "$REPO_ROOT" show "$FIX:$WF_PATH" >"$NEW"
     git -C "$REPO_ROOT" show "$FIX^:$WF_PATH" >"$OLD"
-    assert_eq "…its parent's workflow does not carry the canonical field" \
-      "0" "$(wf occurrences "$OLD" "$CANONICAL")"
+    assert_eq "…its parent's workflow does not carry that path" \
+      "0" "$(wf occurrences "$OLD" "$MOVED_TO")"
     assert_eq "…its workflow carries it exactly once, so putting the old path back is well defined" \
-      "1" "$(wf occurrences "$NEW" "$CANONICAL")"
+      "1" "$(wf occurrences "$NEW" "$MOVED_TO")"
     { to_json "$OLD" && to_json "$NEW"; } || die "the workflows at ${FIX:0:10} and its parent do not parse"
     assert_eq "…both workflows parse with unique keys" "" "$(cat "$OLD.dups" "$NEW.dups")"
     assert_eq "…the only key path whose value differs is the input-check step's run" \
       "DIFF /jobs/$JOB/steps[$(wf index "$JOB" "$STEP_NAME" "$NEW.json")]/run" \
       "$(wf path-diff "$OLD.json" "$NEW.json")"
     assert_eq "…and putting the old path back gives the parent's workflow byte for byte" \
-      "identical" "$(wf inverse "$NEW" "$OLD" "$CANONICAL" "$RETIRED")"
+      "identical" "$(wf inverse "$NEW" "$OLD" "$MOVED_TO" "$RETIRED")"
   fi
 fi
 

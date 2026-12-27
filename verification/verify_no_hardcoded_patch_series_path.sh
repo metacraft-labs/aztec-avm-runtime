@@ -9,12 +9,11 @@
 # WHAT IS FLAGGED: a non-comment line in a tracked *.sh, *.bash, *.py, *.mjs, *.js, *.ts, *.nix
 # or Justfile in which a path component is joined onto the old name (`$X/<old>`, `ROOT / "<old>"`).
 # Comments that mention the old name for history are not flagged, nor is prose that names it
-# without joining a path. .github/ is not scanned: its workflows clone the repository under the
-# old name, and a change there goes through the repository's workflow-change review.
+# without joining a path. .github/ is not scanned: a change there goes through the repository's
+# workflow-change review.
 #
-# ALLOWED, each an exact line that must still exist (so the list cannot outlive what it excuses):
-# the M16 test, which mirrors the workflow's clone step and tests the old name as a symlink, and
-# the fallback-trigger locator, which deliberately searches under both names.
+# ALLOWED, an exact line that must still exist (so the list cannot outlive what it excuses): the
+# fallback-trigger locator, which deliberately searches under both names.
 #
 # ARMS
 #   1. the tree has no flagged line outside the allowed ones, and every allowed line is present;
@@ -47,10 +46,6 @@ JOINED = re.compile(r"[A-Za-z0-9_}\)\]]\s*/\s*[\"']?" + re.escape(OLD) + r"\b")
 COMMENT = re.compile(r"^\s*(#|//|\*|/\*)")
 EXTS = (".sh", ".bash", ".py", ".mjs", ".js", ".ts", ".nix")
 ALLOWED = {
-    "verification/test_m16_workflow_admits_canonical_milestone.sh": [
-        'CLONE_REPO="metacraft-labs/' + OLD + '"',
-        'ln -s codetracer-pm "$L/' + OLD + '"',
-    ],
     "verification/verify_fallback_triggers_recorded_and_evaluated.sh": [
         '"$WORKSPACE_ROOT/' + OLD + '/milestones/Aztec-AVM-Runtime.milestones.org"',
     ],
