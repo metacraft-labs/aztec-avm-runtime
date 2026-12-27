@@ -274,15 +274,20 @@ assert_contains "and says plainly that it is not filed" "not filed" "$(cat "$M14
 # the carry set", and the carry set is `carry/series.json`'s `patches`, not the contents of a
 # directory that also holds candidates nobody carries. Read from the manifest, which is the single
 # source `verify_carry_set_complete` holds the directory to.
-assert_eq "the carry set still has exactly five patches, so M11 is untouched" "5" \
-  "$(python3 -c 'import json,sys;print(len(json.load(open(sys.argv[1]))["patches"]))' "$REPO_ROOT/carry/series.json")"
-# …and the entries on disk that are NOT in it are declared, one reason each, rather than merely
-# uncounted — so "six directories, five patches" is a stated difference and not a discrepancy.
-assert_eq "every on-disk entry outside the carry set is declared not-carried" \
-  "$(cd "$M6_UPSTREAM_BUGS" && ls -d aztec-*/ 2>/dev/null | wc -l)" \
+# The expected entries are the prepared patches the publish anchor pins (pins.json), by name.
+CARRIED="$(python3 -c 'import json,sys;print(*sorted(p["entry"] for p in json.load(open(sys.argv[1]))["patches"]))' \
+  "$REPO_ROOT/carry/series.json")"
+assert_eq "the carry set is exactly the prepared patches the publish anchor pins, so M11 is untouched" \
   "$(python3 -c 'import json,sys
-d = json.load(open(sys.argv[1]))
-print(len(d["patches"]) + len([k for k in d.get("not_carried", {}) if not k.startswith("_")]))' \
+ps = json.load(open(sys.argv[1]))["anchors"]["cpp_v6_publish"]["patches"]
+print(*sorted(p["path"].split("/")[1] for p in ps if p["path"].startswith("upstream-bugs/")))' "$REPO_ROOT/pins.json")" \
+  "$CARRIED"
+# …and the entries on disk are that set, once the ones declared not-carried (one reason each) are
+# taken out. A not-carried entry need not be on disk: patches/ holds only the series.
+assert_eq "the entries on disk, less those declared not-carried, are the carry set" "$CARRIED" \
+  "$(cd "$M6_UPSTREAM_BUGS" && ls -d aztec-*/ 2>/dev/null | python3 -c 'import json,sys
+known = json.load(open(sys.argv[1])).get("not_carried", {})
+print(*sorted(e for e in (l.strip().rstrip("/") for l in sys.stdin) if e not in known))' \
      "$REPO_ROOT/carry/series.json")"
 assert_false "and this contribution is NOT among them" \
   test -e "$M6_UPSTREAM_BUGS/aztec-world-state-reference-block-coverage"

@@ -1,0 +1,503 @@
+From aa30d31d71701ad5f8c7c745490285a97aee1f6e Mon Sep 17 00:00:00 2001
+From: Zahary Karadjov <zahary@agent-harbor.com>
+Date: Fri, 21 Aug 2026 16:50:24 +0300
+Subject: [PATCH] build(wasm): optional AVM_WASM, and separate the AVM modules
+ from the server modules
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`src/CMakeLists.txt` excludes ten modules from wasm behind one condition:
+
+    if(NOT FUZZING AND NOT WASM AND NOT BB_LITE)
+        add_subdirectory(barretenberg/aztec)
+        add_subdirectory(barretenberg/world_state_reference)
+        add_subdirectory(barretenberg/world_state)
+        # NOTE: Do not conditionally base this on the AVM flag as it defines a necessary vm2_sim library.
+        add_subdirectory(barretenberg/vm2)
+        add_subdirectory(barretenberg/ipc)
+        ...
+
+The comment on the guard explains why *world_state* is there ("Fuzzing preset
+cannot be built with world_state as world_state cannot compile with
+MULTITHREADING=OFF"), and `ipc`, `wsdb`, `cdb` and `nodejs_module` need sockets,
+LMDB or node. But `aztec`, `world_state_reference` and `vm2` are none of those
+things: `world_state_reference`'s own comment describes it as "vm2-free and
+single-threaded (no thread_pool) so it also builds under the fuzzing preset".
+Their exclusion from wasm is inherited from their neighbours rather than
+required.
+
+The `FUZZING_AVM` block eighty lines further down is the existing evidence for
+that, and it is worth stating precisely rather than generously. It builds
+`aztec`, `world_state_reference`, `vm2` **and `world_state`** — four modules,
+not three, because the `fuzzing-avm` preset sets `MULTITHREADING=ON` and
+`MULTITHREADING=OFF` is exactly the reason the guard's own comment gives for
+excluding `world_state` from a fuzzing build. What that block demonstrates,
+then, is the AVM modules standing without `ipc`, `wsdb`, `cdb`, `avm` or
+`nodejs_module`, which is the separation this change makes; it does not
+demonstrate the three-module group on its own.
+
+Split the block along that line — AVM modules, then server modules — and add an
+`AVM_WASM` option, default OFF, that adds only the AVM set to a wasm build.
+Nothing is ever removed from any configuration: with `AVM_WASM=OFF`, which is
+every existing build, the resulting module set is byte-for-byte what it was.
+
+The pieces:
+
+* `AVM_WASM` option and a note beside the other platform guards in
+  `cpp/CMakeLists.txt`.
+* `src/CMakeLists.txt`: the AVM modules move to their own condition.
+* `crypto/CMakeLists.txt`: `crypto_merkle_tree` builds under wasm when
+  `AVM_WASM` is set. It carries no storage backend, so there is nothing
+  platform-specific left in it. (`crypto_merkle_tree_lmdb` stays native-only.)
+* `cmake/arch.cmake`: under `AVM_WASM`, compile with real C++ exceptions
+  (`-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false -lunwind`) instead of
+  `-fno-exceptions`. The AVM signals a reverted call by throwing and
+  `tx_execution` catches it; under `BB_NO_EXCEPTIONS` and the
+  `common/try_catch_shim.hpp` macros a revert becomes `std::abort()` on the
+  whole module. Every other wasm build keeps `-fno-exceptions` exactly as
+  before. `-mllvm -wasm-use-legacy-eh=false` selects the standardised
+  `try_table` encoding; LLVM still defaults to the legacy `try`/`catch` opcodes,
+  which V8 and current wasmtime reject.
+* `cmake/arch.cmake` again: a configure-time gate for that toolchain
+  requirement. wasi-sdk built its libc++abi `-fno-exceptions` and shipped no
+  unwinder until 33, and such a sysroot accepts `-fwasm-exceptions` on the
+  compile line without complaint — the failure appears only when the first
+  target is linked, and then once per target, as "unable to find library
+  -lunwind" or as a list of undefined `__cxa_*` symbols. `AVM_WASM` builds now
+  probe once, with `check_cxx_source_compiles` over a throw caught by type
+  across a `noinline` boundary, and stop at configure with a message naming
+  wasi-sdk 33.0 as the minimum, the compiler and sysroot that failed, and the
+  fact that leaving the option off costs the reader nothing. The probe runs only
+  under `AVM_WASM`; no other configuration gains a check.
+* A `wasm-avm` preset. It inherits `wasm` and declares no `environment` block of
+  its own, which is deliberate: a preset's `environment` *overrides* the ambient
+  variable rather than defaulting to it, so a child that restated the toolchain
+  prefix would silently ignore a wasi-sdk installed anywhere else. This change
+  adds and removes no `WASI_SDK_PREFIX` line at all.
+
+Three source changes make four narrowing conversions explicit. They are only
+diagnosed where `size_t` is 32-bit and the build is `-Werror`, and each of the
+four is a translation unit that will not otherwise compile:
+
+* `vm2/simulation/lib/indexed_memory_tree.hpp` declared `get_leaf_preimage()`
+  and `get_sibling_path()` as taking `size_t` while `get_low_indexed_leaf()`
+  returns an `index_t`, so every caller narrowed implicitly. They now take
+  `index_t`, matching the rest of the merkle-tree vocabulary, and narrow once
+  internally. This is where two of the four diagnostics come from —
+  `vm2/simulation/gadgets/retrieved_bytecodes_tree_check.cpp:20` and
+  `written_public_data_slots_tree_check.cpp:27`, both `-Wshorten-64-to-32` — and
+  fixing the declaration rather than casting at each call site is what makes
+  them go away together.
+* `world_state_reference/memory_merkle_db.hpp` indexes `leaves_` with `index_t`
+  (`memory_merkle_db.hpp:108`, `-Wshorten-64-to-32`). Added one documented
+  `as_vector_index()` narrowing point rather than a scatter of casts; every call
+  site already bounds-checks against `leaves_.size()`.
+* `vm2/simulation/gadgets/to_radix.cpp:53` added a `uint32_t` to a
+  `std::vector::iterator` (`-Wsign-conversion`); the addend is now cast to
+  `difference_type`.
+
+All four are explicit spellings of conversions the compiler was already
+performing on 64-bit, so no native behaviour changes. No warning is suppressed,
+no `-Wno-error` is added, and the build keeps `-Werror -Wall -Wextra
+-Wconversion -Wsign-conversion` on every one of its own translation units.
+
+What this is worth without a wasm AVM, stated separately from what it is worth
+to us, so the two can be weighed apart:
+
+* The guard is one condition doing two unrelated jobs, and its own comment only
+  explains one of them. Splitting it puts each module under the constraint that
+  actually applies to it, and the `FUZZING_AVM` block above is a case of the
+  same separation already being needed and open-coded.
+* Two parameter types stop being `size_t` in a class whose own accessor returns
+  `index_t`, and four implicit narrowing conversions become explicit or
+  disappear. That is worth having on 64-bit, where the compiler was performing
+  them silently, and nothing about it depends on wasm.
+* Everything else — the option, the preset, the exception flags and the probe —
+  is inert unless `AVM_WASM` is set, and is measured to be inert rather than
+  argued to be.
+
+And the honest half: nothing in that list is a reason on its own to take an
+`AVM_WASM` option. It exists so the AVM can be built for WebAssembly, and if you
+would rather not carry the flag, the two type corrections stand alone and the
+rest can be maintained downstream — it is five files of CMake, +90 / −8, and three
+C++ files at +24 / −17.
+
+Verified against `233d8e0993` with the wasi-sdk 33 bump and the
+`crypto_merkle_tree` split applied:
+
+* Native, `AVM_WASM` absent: `crypto_merkle_tree_tests` 36/36,
+  `crypto_merkle_tree_lmdb_tests` 96/96, `world_state_tests` 33/33, `vm2_sim`
+  builds — identical to without this change. Forcing `-DAVM_WASM=ON` on the
+  native `default` preset changes none of its 4,290 targets and none of its
+  compile commands, which is the option's `WASM AND AVM_WASM` guard measured
+  rather than read. That last figure is 1,012 commands with the test framework
+  pinned to the FetchContent'd gtest and 1,008 when a system gtest is found
+  instead — a property of the host and not of this change; the number that
+  DIFFER is zero either way.
+* The two suites that actually cover the three changed source files were built
+  and run from the `default` preset on a tree with and a tree without this
+  change. `world_state_tests`: 33 declared, 33 ran, 33 passed, exit 0 on both.
+  `vm2_tests`: 1,803 declared, 1,800 ran, 1,798 passed, 2 skipped, exit 0 on
+  both. The DECLARED, RAN and PASSED test NAME SETS are identical set for set,
+  not only in total — a rename or a drop-plus-addition survives equal counts.
+* The default wasm build is untouched: `barretenberg.wasm` built from the
+  unmodified `wasm` preset with and without this patch is byte-identical
+  (sha256 `fe9ea3c16566fcd0…`, 17,063,295 bytes), over an identical list of
+  3,384 targets.
+* One thing about that build does move, and it is stated rather than rounded to
+  "identical": rewriting `add_compile_options(-fno-exceptions
+  -fno-slp-vectorize)` as an if/else TRANSPOSES those two tokens on every
+  command line — all 539, one difference shape, nothing added, nothing removed,
+  every command's flag multiset equal. The byte-identical artefact is what says
+  it does not matter.
+* The `fuzzing`, `fuzzing-avm` and `fuzzing-avm-tooling` presets configure to the
+  same target graph and the same compile database before and after, and
+  `avm_fuzzer` builds from `fuzzing-avm` on both.
+* The module guard itself was checked exhaustively rather than by sampling
+  presets: its conditions reference five variables (`FUZZING`, `WASM`,
+  `BB_LITE`, `AVM_WASM`, `FUZZING_AVM`), and over all 32 assignments of them the
+  set of modules added is identical before and after this change on 30, and on
+  the other 2 — both `WASM=ON AVM_WASM=ON` — gains exactly `aztec`, `vm2` and
+  `world_state_reference` and loses nothing.
+* `cmake --preset wasm-avm && ninja vm2_sim world_state_reference` builds clean
+  for `wasm32-wasip1`. The AVM's own sources are unchanged apart from the two
+  narrowing corrections above: no throw or catch site is touched, in a directory
+  carrying 326 of them across 40 files.
+* The link closure is `vm2_sim`, `world_state_reference`, `aztec`,
+  `crypto_merkle_tree`, `ecc`, `common`, `numeric`, `crypto_poseidon2`,
+  `crypto_sha256`, `crypto_keccak`, `env` — no honk, no polynomials, no srs, no
+  flavor, no circuit builders, no LMDB, and no server module (`llvm-nm -u` over
+  `libvm2_sim.a` and `libworld_state_reference.a` reports zero `mdb_*`, zero
+  proving-stack symbols and zero `bb::wsdb`, `bb::cdb`, `bb::ipc` or
+  `bb::nodejs_module` symbols). All of those proving-stack modules are real
+  targets in the same build tree, since the preset inherits `wasm`; the AVM
+  simply does not reach them.
+* `bb::world_state::` is deliberately not on that list, because it is not a
+  discriminator. `world_state_reference`, which is in the AVM group, declares
+  `bb::world_state::MemoryMerkleDB` and the world-state vocabulary in that
+  namespace, so the server module and the in-memory reference module share it.
+  The statement that holds is the positive one and it is the stronger of the
+  two: `libvm2_sim.a` reaches 14 `bb::world_state::` symbols out of 3,338
+  undefined, every one of them a `MemoryMerkleDB` member, and every one is
+  defined by `libworld_state_reference.a` (378 defined symbols) in the same
+  build — so nothing in that namespace is left for a server module to supply.
+* The exceptions gate discriminates: wasi-sdk 33 configures and reports the
+  probe passing, wasi-sdk 27 stops at configure naming 33.0, and wasi-sdk 27 on
+  the plain `wasm` preset still configures exactly as before.
+
+Dependencies, separated because they are not the same kind of thing. It does not
+APPLY without the `crypto_merkle_tree`/LMDB split, which owns the
+`crypto/CMakeLists.txt` context it edits. It applies without, and does not BUILD
+without, the wasi-sdk 33 bump (the exception flags need a toolchain that has
+exceptions) and the `compute_public_bytecode_first_field` widening fix, without
+which the wasm build stops on `contract_crypto.cpp` under
+`-Wshift-count-overflow` — one translation unit, measured.
+---
+ barretenberg/cpp/CMakeLists.txt               |  4 ++
+ barretenberg/cpp/CMakePresets.json            | 13 +++++
+ barretenberg/cpp/cmake/arch.cmake             | 48 ++++++++++++++++++-
+ barretenberg/cpp/src/CMakeLists.txt           | 25 ++++++++--
+ .../src/barretenberg/crypto/CMakeLists.txt    |  8 ++--
+ .../vm2/simulation/gadgets/to_radix.cpp       |  2 +-
+ .../simulation/lib/indexed_memory_tree.hpp    | 28 ++++++-----
+ .../memory_merkle_db.hpp                      | 11 +++--
+ 8 files changed, 114 insertions(+), 25 deletions(-)
+
+diff --git a/barretenberg/cpp/CMakeLists.txt b/barretenberg/cpp/CMakeLists.txt
+index 9d49e5b395..dcd9588be3 100644
+--- a/barretenberg/cpp/CMakeLists.txt
++++ b/barretenberg/cpp/CMakeLists.txt
+@@ -29,6 +29,9 @@ endif()
+ # _WIN32    : Compiler-defined for Windows. Guards POSIX APIs (mmap, signals, IPC).
+ # BB_LITE   : CMake option. Excludes server-side subsystems (lmdb, world_state, ipc, nodejs_module).
+ #             Enabled for: iOS, Android, Windows cross-compiles.
++# AVM_WASM  : CMake option, default OFF. Adds the AVM simulator to a wasm build.
++#             Additive only: it never removes a module from any configuration, and it
++#             has no effect unless WASM is also set.
+ # WASM      : CMake variable mirroring __wasm__ for CMake-level logic.
+ 
+ # Add doxygen build command
+@@ -61,6 +64,7 @@ option(SYNTAX_ONLY "only check syntax (-fsyntax-only)" OFF)
+ option(ENABLE_WASM_BENCH "Enable BB_BENCH benchmarking support in WASM builds (dev only, not for releases)" OFF)
+ option(AVM "enable building of vm2 module and bb-avm" ON)
+ option(BB_LITE "Exclude server-side subsystems: lmdb, world_state, ipc, nodejs_module" OFF)
++option(AVM_WASM "Build the AVM simulator (vm2_sim) for wasm. Additive; implies real C++ exceptions." OFF)
+ 
+ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64" OR CMAKE_SYSTEM_PROCESSOR MATCHES "arm64")
+     message(STATUS "Compiling for ARM.")
+diff --git a/barretenberg/cpp/CMakePresets.json b/barretenberg/cpp/CMakePresets.json
+index d5a2387478..553c5bbd08 100644
+--- a/barretenberg/cpp/CMakePresets.json
++++ b/barretenberg/cpp/CMakePresets.json
+@@ -425,6 +425,19 @@
+         "CMAKE_CXX_FLAGS": "-DBB_NO_EXCEPTIONS"
+       }
+     },
++    {
++      "name": "wasm-avm",
++      "displayName": "Build for WASM including the AVM simulator",
++      "description": "wasm build with AVM_WASM=ON: adds vm2_sim, and real C++ exceptions (needs wasi-sdk 33)",
++      "inherits": "wasm",
++      "binaryDir": "build-wasm-avm",
++      "cacheVariables": {
++        "CMAKE_BUILD_TYPE": "Release",
++        "AVM_WASM": "ON",
++        "AVM": "OFF",
++        "CMAKE_CXX_FLAGS": ""
++      }
++    },
+     {
+       "name": "wasm-threads",
+       "displayName": "Build for pthread enabled WASM",
+diff --git a/barretenberg/cpp/cmake/arch.cmake b/barretenberg/cpp/cmake/arch.cmake
+index c8158dfb8c..57a3f99905 100644
+--- a/barretenberg/cpp/cmake/arch.cmake
++++ b/barretenberg/cpp/cmake/arch.cmake
+@@ -2,7 +2,53 @@ if(WASM)
+     # Disable SLP vectorization on WASM as it's brokenly slow. To give an idea, with this off it still takes
+     # 2m:18s to compile scalar_multiplication.cpp, and with it on I estimate it's 50-100 times longer. I never
+     # had the patience to wait it out...
+-    add_compile_options(-fno-exceptions -fno-slp-vectorize)
++    add_compile_options(-fno-slp-vectorize)
++    if(AVM_WASM)
++        # The AVM signals a reverted call by throwing, and tx_execution catches it. Under
++        # -fno-exceptions and the BB_NO_EXCEPTIONS shim (common/try_catch_shim.hpp) a revert
++        # becomes std::abort() on the whole module, so this build needs real exceptions.
++        # wasi-sdk 33 supports them; earlier versions do not.
++        set(BB_WASM_EH_OPTIONS -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false)
++        add_compile_options(${BB_WASM_EH_OPTIONS})
++        add_link_options(${BB_WASM_EH_OPTIONS} -lunwind)
++
++        # Gate the toolchain here rather than at link time. wasi-sdk built its libc++abi
++        # with -fno-exceptions and shipped no unwinder until 33, and such a sysroot
++        # accepts -fwasm-exceptions on the compile line without complaint -- the failure
++        # only appears when the first target is linked, and then once per target. Probing
++        # once, at configure time, turns that into a sentence that says what to install.
++        include(CheckCXXSourceCompiles)
++        set(CMAKE_REQUIRED_FLAGS "-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false")
++        set(CMAKE_REQUIRED_LINK_OPTIONS ${BB_WASM_EH_OPTIONS} -lunwind)
++        check_cxx_source_compiles("
++            struct Revert { int code; };
++            __attribute__((noinline)) void raise(int code) { throw Revert{ code }; }
++            int main() {
++                try { raise(7); } catch (const Revert& r) { return r.code == 7 ? 0 : 1; }
++                return 2;
++            }" BB_WASM_EXCEPTIONS_SUPPORTED)
++        unset(CMAKE_REQUIRED_FLAGS)
++        unset(CMAKE_REQUIRED_LINK_OPTIONS)
++        if(NOT BB_WASM_EXCEPTIONS_SUPPORTED)
++            message(FATAL_ERROR
++                "AVM_WASM is ON, but this wasm toolchain cannot compile and link C++ "
++                "exceptions: a throw/catch across a noinline boundary does not link.\n"
++                "  compiler: ${CMAKE_CXX_COMPILER}\n"
++                "  sysroot:  ${CMAKE_SYSROOT}\n"
++                "AVM_WASM needs wasi-sdk 33.0 or newer, whose sysroot ships an unwinder "
++                "and a libc++abi built with exceptions enabled. Older ones fail this "
++                "probe either as \"unable to find library -lunwind\" or as \"undefined "
++                "symbol: __cxa_throw\"; the exact line is in "
++                "${CMAKE_BINARY_DIR}/CMakeFiles/CMakeConfigureLog.yaml under "
++                "BB_WASM_EXCEPTIONS_SUPPORTED.\n"
++                "Point WASI_SDK_PREFIX at wasi-sdk 33.0 or newer, or leave AVM_WASM OFF "
++                "-- every other wasm configuration is built -fno-exceptions and is "
++                "unaffected.")
++        endif()
++        message(STATUS "AVM_WASM: wasm C++ exceptions probe passed (${CMAKE_CXX_COMPILER})")
++    else()
++        add_compile_options(-fno-exceptions)
++    endif()
+ endif()
+ 
+ # Target skylake on x86 for AVX2 etc. ARM is handled by the zig wrapper scripts
+diff --git a/barretenberg/cpp/src/CMakeLists.txt b/barretenberg/cpp/src/CMakeLists.txt
+index 1323c4e7ec..f931a1c4bd 100644
+--- a/barretenberg/cpp/src/CMakeLists.txt
++++ b/barretenberg/cpp/src/CMakeLists.txt
+@@ -120,14 +120,31 @@ if(NOT BB_LITE)
+     add_subdirectory(barretenberg/lmdblib)
+ endif()
+ 
++# The AVM simulator and the world state it runs against. These are single-threaded and
++# storage-free (world_state_reference is the in-memory reference world state), so unlike
++# the server modules below they are not intrinsically native-only. The FUZZING_AVM block
++# further down already builds these three plus world_state -- which it can have because the
++# fuzzing-avm preset sets MULTITHREADING=ON -- without ipc, wsdb, cdb, avm or nodejs_module.
++#
++# NOTE: Do not conditionally base vm2 on the AVM flag; it defines a necessary vm2_sim library.
++set(BB_BUILD_AVM_MODULES OFF)
+ if(NOT FUZZING AND NOT WASM AND NOT BB_LITE)
+-    # Fuzzing preset cannot be built with world_state as world_state cannot compile with MULTITHREADING=OFF
+-    # Mobile builds exclude these modules that require LMDB or aren't needed on mobile
++    set(BB_BUILD_AVM_MODULES ON)
++elseif(WASM AND AVM_WASM AND NOT FUZZING AND NOT BB_LITE)
++    set(BB_BUILD_AVM_MODULES ON)
++endif()
++
++if(BB_BUILD_AVM_MODULES)
+     add_subdirectory(barretenberg/aztec)
+     add_subdirectory(barretenberg/world_state_reference)
+-    add_subdirectory(barretenberg/world_state)
+-    # NOTE: Do not conditionally base this on the AVM flag as it defines a necessary vm2_sim library.
+     add_subdirectory(barretenberg/vm2)
++endif()
++
++# Server-side modules. world_state cannot compile with MULTITHREADING=OFF, so the fuzzing
++# preset cannot have it; ipc/wsdb/cdb/nodejs_module need sockets, LMDB or node. Mobile
++# builds (BB_LITE) exclude the same set.
++if(NOT FUZZING AND NOT WASM AND NOT BB_LITE)
++    add_subdirectory(barretenberg/world_state)
+     add_subdirectory(barretenberg/ipc)
+     add_subdirectory(barretenberg/wsdb)
+     add_subdirectory(barretenberg/vm2_wsdb)
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt
+index 1f3afe4f14..ece625fc5f 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt
++++ b/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt
+@@ -12,9 +12,11 @@ add_subdirectory(ecdsa)
+ add_subdirectory(aes128)
+ add_subdirectory(poseidon2)
+ 
+-if (NOT WASM)
+-    # NOTE: crypto_merkle_tree itself no longer depends on LMDB and could be built for wasm.
+-    # Enabling that is a separate change; this one only splits the module.
++# crypto_merkle_tree carries no storage backend, so it builds anywhere the AVM does.
++if (NOT WASM OR AVM_WASM)
+     add_subdirectory(merkle_tree)
++endif()
++
++if (NOT WASM)
+     add_subdirectory(merkle_tree_lmdb)
+ endif()
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/to_radix.cpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/to_radix.cpp
+index 232d7ebac5..1067078d5b 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/to_radix.cpp
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/to_radix.cpp
+@@ -50,7 +50,7 @@ std::pair<std::vector<uint8_t>, /* truncated */ bool> ToRadix::to_le_radix(const
+ 
+     bool truncated = num_limbs < limbs.size();
+     if (truncated) {
+-        limbs.erase(limbs.begin() + num_limbs, limbs.end());
++        limbs.erase(limbs.begin() + static_cast<std::vector<uint8_t>::difference_type>(num_limbs), limbs.end());
+     }
+ 
+     return { limbs, truncated };
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/indexed_memory_tree.hpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/indexed_memory_tree.hpp
+index 0bd01838ba..f3871d71a3 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/indexed_memory_tree.hpp
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/indexed_memory_tree.hpp
+@@ -17,9 +17,11 @@ template <typename LeafType, typename HashingPolicy> class IndexedMemoryTree {
+ 
+     GetLowIndexedLeafResponse get_low_indexed_leaf(const FF& key) const;
+ 
+-    IndexedLeaf<LeafType> get_leaf_preimage(size_t leaf_index) const;
++    // index_t, not size_t: this is what get_low_indexed_leaf() returns, and it is 64-bit
++    // even where size_t is 32-bit. The single narrowing happens inside.
++    IndexedLeaf<LeafType> get_leaf_preimage(index_t leaf_index) const;
+ 
+-    SiblingPath get_sibling_path(size_t leaf_index) const;
++    SiblingPath get_sibling_path(index_t leaf_index) const;
+ 
+     AppendOnlyTreeSnapshot get_snapshot() const;
+ 
+@@ -118,16 +120,16 @@ GetLowIndexedLeafResponse IndexedMemoryTree<LeafType, HashingPolicy>::get_low_in
+ }
+ 
+ template <typename LeafType, typename HashingPolicy>
+-IndexedLeaf<LeafType> IndexedMemoryTree<LeafType, HashingPolicy>::get_leaf_preimage(size_t leaf_index) const
++IndexedLeaf<LeafType> IndexedMemoryTree<LeafType, HashingPolicy>::get_leaf_preimage(index_t leaf_index) const
+ {
+     BB_ASSERT_DEBUG(leaf_index < leaves.size(), "Leaf index out of bounds");
+-    return leaves.at(leaf_index);
++    return leaves.at(static_cast<size_t>(leaf_index));
+ }
+ 
+ template <typename LeafType, typename HashingPolicy>
+-SiblingPath IndexedMemoryTree<LeafType, HashingPolicy>::get_sibling_path(size_t leaf_index) const
++SiblingPath IndexedMemoryTree<LeafType, HashingPolicy>::get_sibling_path(index_t leaf_index) const
+ {
+-    return tree.get_sibling_path(leaf_index);
++    return tree.get_sibling_path(static_cast<size_t>(leaf_index));
+ }
+ 
+ template <typename LeafType, typename HashingPolicy>
+@@ -150,10 +152,10 @@ SequentialInsertionResult<LeafType> IndexedMemoryTree<LeafType, HashingPolicy>::
+     for (const auto& leaf_to_insert : leaves_to_insert) {
+         FF key = leaf_to_insert.get_key();
+         GetLowIndexedLeafResponse find_low_leaf_result = get_low_indexed_leaf(key);
+-        IndexedLeaf<LeafType>& low_leaf = leaves.at(find_low_leaf_result.index);
++        IndexedLeaf<LeafType>& low_leaf = leaves.at(static_cast<size_t>(find_low_leaf_result.index));
+ 
+         result.low_leaf_witness_data.push_back(LeafUpdateWitnessData<LeafType>(
+-            low_leaf, find_low_leaf_result.index, tree.get_sibling_path(find_low_leaf_result.index)));
++            low_leaf, find_low_leaf_result.index, get_sibling_path(find_low_leaf_result.index)));
+ 
+         if (!find_low_leaf_result.is_already_present) {
+             // If the leaf is not already present, we point the low leaf to the new leaf and then insert the new leaf.
+@@ -163,20 +165,20 @@ SequentialInsertionResult<LeafType> IndexedMemoryTree<LeafType, HashingPolicy>::
+             low_leaf.nextIndex = insertion_index;
+             low_leaf.nextKey = key;
+             FF low_leaf_hash = HashingPolicy::hash(low_leaf.get_hash_inputs());
+-            tree.update_element(find_low_leaf_result.index, low_leaf_hash);
++            tree.update_element(static_cast<size_t>(find_low_leaf_result.index), low_leaf_hash);
+ 
+             append_leaf(new_indexed_leaf);
+             FF new_leaf_hash = HashingPolicy::hash(new_indexed_leaf.get_hash_inputs());
+-            tree.update_element(insertion_index, new_leaf_hash);
++            tree.update_element(static_cast<size_t>(insertion_index), new_leaf_hash);
+ 
+-            result.insertion_witness_data.push_back(LeafUpdateWitnessData<LeafType>(
+-                new_indexed_leaf, insertion_index, tree.get_sibling_path(insertion_index)));
++            result.insertion_witness_data.push_back(
++                LeafUpdateWitnessData<LeafType>(new_indexed_leaf, insertion_index, get_sibling_path(insertion_index)));
+ 
+         } else if (LeafType::is_updateable()) {
+             // Update the current leaf's value, don't change it's link
+             low_leaf = IndexedLeaf<LeafType>(leaf_to_insert, low_leaf.nextIndex, low_leaf.nextKey);
+             FF low_leaf_hash = HashingPolicy::hash(low_leaf.get_hash_inputs());
+-            tree.update_element(find_low_leaf_result.index, low_leaf_hash);
++            tree.update_element(static_cast<size_t>(find_low_leaf_result.index), low_leaf_hash);
+ 
+             // Push an empty insertion witness
+             result.insertion_witness_data.push_back(
+diff --git a/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp b/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp
+index 7178d6a3bf..7dae42bc6f 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp
++++ b/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp
+@@ -105,7 +105,7 @@ template <typename LeafType, typename HashingPolicy> class MemoryIndexedTree {
+         for (size_t i = 0; i < initial_size; ++i) {
+             index_t next_index = i == (initial_size - 1) ? 0 : i + 1;
+             leaves_[i].nextIndex = next_index;
+-            leaves_[i].nextKey = leaves_[next_index].leaf.get_key();
++            leaves_[i].nextKey = leaves_[as_vector_index(next_index)].leaf.get_key();
+             tree_.update_element(i, HashingPolicy::hash(leaves_[i].get_hash_inputs()));
+         }
+     }
+@@ -128,10 +128,15 @@ template <typename LeafType, typename HashingPolicy> class MemoryIndexedTree {
+         return GetLowIndexedLeafResponse(false, low_index);
+     }
+ 
++    // leaves_ is addressed by index_t, which is 64-bit even where size_t is 32-bit. Every
++    // call site bounds-checks against leaves_.size() first, so the narrowing is safe; this
++    // makes it explicit in one place rather than relying on an implicit conversion.
++    static size_t as_vector_index(index_t i) { return static_cast<size_t>(i); }
++
+     Leaf get_leaf_preimage(index_t leaf_index) const
+     {
+         BB_ASSERT_LT(leaf_index, leaves_.size(), "Leaf index out of bounds");
+-        return leaves_[leaf_index];
++        return leaves_[as_vector_index(leaf_index)];
+     }
+ 
+     FF get_leaf_value(index_t leaf_index) const { return tree_.get_node(0, leaf_index); }
+@@ -149,7 +154,7 @@ template <typename LeafType, typename HashingPolicy> class MemoryIndexedTree {
+ 
+         FF key = leaf_to_insert.get_key();
+         GetLowIndexedLeafResponse find_low_leaf_result = get_low_indexed_leaf(key);
+-        Leaf& low_leaf = leaves_[find_low_leaf_result.index];
++        Leaf& low_leaf = leaves_[as_vector_index(find_low_leaf_result.index)];
+ 
+         result.low_leaf_witness_data.emplace_back(
+             low_leaf, find_low_leaf_result.index, tree_.get_sibling_path(find_low_leaf_result.index));
+-- 
+2.50.1
+

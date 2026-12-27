@@ -18,6 +18,7 @@ on:
     branches: [dev, main]
     paths:
       - "carry/**"
+      - "patches/**"
       - "tools/make_fork_branches.py"
       - "tools/rebase_upstream_patches.py"
       - "tools/measure_carry_exposure.py"
@@ -54,6 +55,9 @@ env:
   GIT_AUTHOR_EMAIL: ci@aztec-avm-runtime.invalid
   GIT_COMMITTER_NAME: aztec-avm-runtime CI
   GIT_COMMITTER_EMAIL: ci@aztec-avm-runtime.invalid
+  # Where the checks and tools read the prepared patch series: the directory that holds
+  # upstream-bugs/. verification/lib_patch_series.sh and tools/patch_series.py both honour it.
+  PATCH_SERIES_ROOT: ${{ github.workspace }}/aztec-avm-runtime/patches
 
 # THE WORKFLOW'S TOKEN GETS NOTHING BY DEFAULT (SEC-996). Each job states the one scope it needs
 # (`contents: read`); a job added without a `permissions:` block gets none, rather than the
@@ -72,8 +76,8 @@ jobs:
     # No build: this replays patches and reads git history. Minutes, not hours.
     timeout-minutes: 45
     steps:
-      # The workspace layout the checks assume: aztec-packages and
-      # codetracer-specs are SIBLINGS of this repository.
+      # The workspace layout the checks assume: aztec-packages is a
+      # SIBLING of this repository.
       - name: Checkout aztec-avm-runtime
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -85,18 +89,6 @@ jobs:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ github.token }}
-
-      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
-      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
-      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
-      # this job, delivered without a long-lived App key in this repository's secrets.
-      - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
-        with:
-          repo: metacraft-labs/codetracer-specs
-          ref: latest
-          path: codetracer-specs
           gh-token: ${{ github.token }}
 
       # A shallow clone has neither the base commit nor the twelve months of
@@ -128,13 +120,28 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: dev-exec just rebase-upstream-patches 2>&1 | tee rebase.log
 
-      - name: The carry set, the branches, the ledger and the exposure
+      # Four of the seven checks `just verify-m11` runs. The other three compare the series with
+      # each patch's pull request text, which is not in this repository; they run where it is.
+      - name: The published branches, the replay, the accepted patches and the exposure
         working-directory: aztec-avm-runtime
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           M11_WORK: ${{ github.workspace }}/m11-work
-        run: dev-exec just verify-m11 2>&1 | tee verify-m11.log
+        run: |
+          {
+            rc=0
+            for check in \
+              verify_pr_branches_match_patches \
+              verify_carry_set_applies_to_upstream_head \
+              verify_accepted_patches_dropped_from_carry \
+              verify_carry_exposure_measured
+            do
+              echo "=== $check"
+              dev-exec bash verification/"$check".sh || rc=1
+            done
+            exit "$rc"
+          } 2>&1 | tee verify-m11.log
 
       - name: Collect the reports
         if: always()

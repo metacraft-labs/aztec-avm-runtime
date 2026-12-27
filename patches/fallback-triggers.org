@@ -1,0 +1,24 @@
+# The values verify_fallback_triggers_recorded_and_evaluated compares FALLBACK.md
+# with: the seven conjuncts of the three triggers, word for word, and the status
+# of the three milestones the check names. Values only. A trigger or a status
+# changes here and in FALLBACK.md in the same commit.
+
+* Statuses
+** M7:
+   :status: completed
+** M8:
+   :status: completed
+** M11:
+   :status: partially_completed
+
+* The conjuncts of the triggers
+** Trigger 1
+   - the resident shape is incompatible with the tracing or facade requirements
+   - the chatty shape's crossing cost is unacceptable at developer scale
+** Trigger 2
+   - M14 finds block-level coverage insufficient
+   - upstream declines the extension
+   - the downstream carry proves too expensive to maintain
+** Trigger 3
+   - the O(state) checkpoints unacceptable at developer scale
+   - no upstream optimisation is available

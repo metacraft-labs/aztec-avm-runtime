@@ -1,0 +1,186 @@
+From 747121f94a64eff1aeb6355f77b3e4b014aa5f9a Mon Sep 17 00:00:00 2001
+From: Zahary Karadjov <zahary@agent-harbor.com>
+Date: Fri, 21 Aug 2026 16:39:16 +0300
+Subject: [PATCH] build: move the wasm toolchain from wasi-sdk 27 to 33
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+wasi-sdk 27 ships a sysroot whose libc++abi is built `-fno-exceptions`:
+
+    $ llvm-ar t share/wasi-sysroot/lib/wasm32-wasi/libc++abi.a
+    ... cxa_exception_storage.cpp.o ... cxa_noexception.cpp.o ...
+        # cxa_exception.cpp.o and cxa_personality.cpp.o are ABSENT
+
+So a wasm build that throws cannot link, with or without `-fwasm-exceptions`:
+
+    wasm-ld: error: undefined symbol: __cxa_allocate_exception
+    wasm-ld: error: undefined symbol: __cxa_throw
+    wasm-ld: error: undefined symbol: _Unwind_CallPersonality
+
+That is why `cmake/arch.cmake` forces `-fno-exceptions` on every wasm build and
+why `common/try_catch_shim.hpp` exists, with
+
+    #define try if (true)
+    #define catch(...) if (false)
+
+under `BB_NO_EXCEPTIONS`. Those macros are a workaround for a toolchain
+limitation, not a design choice, and they carry a latent hazard that has nothing
+to do with any particular consumer: in a wasm build, *any* code that reaches a
+`throw` — including third-party header-only libraries that were never audited
+for it — runs `std::abort()` on the whole module, and any `catch` block written
+to recover from it is compiled to `if (false)` and silently never runs.
+
+wasi-sdk 33 (2026-04-30) builds "a sysroot that supports C++ exceptions by
+default" (WebAssembly/wasi-sdk#606). The sysroot gains `eh/` and `noeh/`
+multilib variants, and clang selects `eh/` when `-fwasm-exceptions` is passed.
+This commit only moves the pin; it does not turn exceptions on anywhere. Nothing
+about the shipped wasm build changes: `-fno-exceptions` and `BB_NO_EXCEPTIONS`
+stay exactly as they are, so the artefact is built the same way. What changes is
+that removing them becomes possible at all — a decision worth taking separately,
+on its own cost/benefit.
+
+Three things this needed beyond the version number:
+
+* `cmake/threading.cmake` used `--target=wasm32-wasi-threads`. Clang has
+  deprecated that spelling, and `-Werror` makes the deprecation warning fatal,
+  so under wasi-sdk 33 every barretenberg translation unit in the `wasm-threads`
+  build fails on it and the build stops; the only units that get through are the
+  four FetchContent'd gtest/gmock ones, which are not compiled with `-Werror`.
+  Fixed to `wasm32-wasip1-threads`. Both spellings resolve to the same sysroot
+  directory, and `wasm32-wasip1-threads` exists in wasi-sdk 27's sysroot too, so
+  this is safe before and after the bump.
+* `CMakePresets.json` set `"WASI_SDK_PREFIX": "/opt/wasi-sdk"` in the preset's
+  `environment` block, which *shadows* the ambient variable rather than
+  defaulting to it — the preset could only ever use `/opt/wasi-sdk`. It now uses
+  `$penv{WASI_SDK_PREFIX}`, and `/opt/wasi-sdk` is established as the default
+  where the SDK is installed (the build image, `bootstrap.sh`, and
+  `setup-container.sh`), so the no-argument behaviour is unchanged while a
+  toolchain installed elsewhere now works.
+* `bootstrap.sh`'s toolchain check greps `/opt/wasi-sdk/VERSION` for
+  `$expected_abs_wasi_version`, so bumping that one variable is what makes CI
+  demand the new image.
+
+Verified against `233d8e0993`:
+
+* No native source, header, script or preset is touched, so native builds
+  cannot be affected. `git show --stat` is five files, all of them wasm
+  toolchain or container setup.
+* The `wasm` preset builds to completion with wasi-sdk 33, sources unmodified:
+  200/200 targets, producing `barretenberg.wasm` and `ecc_tests`.
+* The `wasm-threads` preset builds to completion with wasi-sdk 33 after the
+  triple fix. Without it, every barretenberg translation unit the build reaches
+  fails fatally on the deprecated triple and nothing fails for any other reason.
+* `build-wasm-threads/bin/ecc_tests` — the binary CI runs — was built and run
+  with wasi-sdk 27 (unpatched triple) and with wasi-sdk 33 (patched):
+  1104 tests from 78 test suites, 1010 passed, exit 0 on both, with the two
+  transcripts identical line for line.
+* An isolated probe confirms the exception situation in both directions:
+  wasi-sdk 27 fails to link a `throw`/`catch` for wasm32 with the three
+  undefined symbols above; wasi-sdk 33 links it and it runs correctly, on
+  wasmtime and on V8.
+---
+ barretenberg/cpp/CMakePresets.json     |  2 +-
+ barretenberg/cpp/cmake/threading.cmake |  7 +++++--
+ bootstrap.sh                           |  4 +++-
+ build-images/src/Dockerfile            | 11 +++++++----
+ scripts/setup-container.sh             | 12 +++++++-----
+ 5 files changed, 23 insertions(+), 13 deletions(-)
+
+diff --git a/barretenberg/cpp/CMakePresets.json b/barretenberg/cpp/CMakePresets.json
+index 0eb8e651f7..d5a2387478 100644
+--- a/barretenberg/cpp/CMakePresets.json
++++ b/barretenberg/cpp/CMakePresets.json
+@@ -405,7 +405,7 @@
+       "generator": "Ninja",
+       "toolchainFile": "cmake/toolchains/wasm32-wasi.cmake",
+       "environment": {
+-        "WASI_SDK_PREFIX": "/opt/wasi-sdk",
++        "WASI_SDK_PREFIX": "$penv{WASI_SDK_PREFIX}",
+         "CC": "$env{WASI_SDK_PREFIX}/bin/clang",
+         "CXX": "$env{WASI_SDK_PREFIX}/bin/clang++",
+         "CXXFLAGS": "-DBB_VERBOSE -fvisibility=hidden",
+diff --git a/barretenberg/cpp/cmake/threading.cmake b/barretenberg/cpp/cmake/threading.cmake
+index 5092e8064c..0ad55efc1b 100644
+--- a/barretenberg/cpp/cmake/threading.cmake
++++ b/barretenberg/cpp/cmake/threading.cmake
+@@ -3,8 +3,11 @@ if(MULTITHREADING)
+     add_compile_options(-pthread)
+     add_link_options(-pthread)
+     if(WASM)
+-        add_compile_options(--target=wasm32-wasi-threads)
+-        add_link_options(--target=wasm32-wasi-threads -Wl,--shared-memory)
++        # wasm32-wasip1-threads, not wasm32-wasi-threads: clang has deprecated the
++        # latter spelling, and with -Werror the deprecation warning is fatal. Both
++        # triples resolve to the same sysroot directory.
++        add_compile_options(--target=wasm32-wasip1-threads)
++        add_link_options(--target=wasm32-wasip1-threads -Wl,--shared-memory)
+         # Prevent indirect call type mismatch errors in thread_local destructors
+         # (without this the benchmark flow fails at destruction point for WASM)
+         add_compile_options(-fno-c++-static-destructors)
+diff --git a/bootstrap.sh b/bootstrap.sh
+index 15c88c779d..1ff1f8ebdc 100755
+--- a/bootstrap.sh
++++ b/bootstrap.sh
+@@ -15,7 +15,9 @@ export expected_min_cmake_version=3.24
+ export expected_min_node_version=24.12.0
+ export expected_min_zig_version=0.15.1
+ export expected_abs_rust_version=1.89.0
+-export expected_abs_wasi_version=27.0
++export expected_abs_wasi_version=33.0
++# Read by the `wasm` CMake preset. Overridable for a toolchain installed elsewhere.
++export WASI_SDK_PREFIX=${WASI_SDK_PREFIX:-/opt/wasi-sdk}
+ export expected_abs_foundry_version=1.4.1
+ export expected_abs_yarn_version=4.13.0
+ 
+diff --git a/build-images/src/Dockerfile b/build-images/src/Dockerfile
+index f8fe7b302d..16fb8054bf 100644
+--- a/build-images/src/Dockerfile
++++ b/build-images/src/Dockerfile
+@@ -122,10 +122,13 @@ RUN wget https://apt.llvm.org/llvm.sh && \
+ # Install wasi-sdk.
+ RUN arch=$(uname -m) && \
+     if [ "$arch" = "aarch64" ]; then arch="arm64"; fi && \
+-    wget https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-27/wasi-sdk-27.0-${arch}-linux.tar.gz && \
+-    tar xvf wasi-sdk-27.0-${arch}-linux.tar.gz && \
+-    mv wasi-sdk-27.0-${arch}-linux /opt/wasi-sdk && \
+-    rm wasi-sdk-27.0-${arch}-linux.tar.gz
++    wget https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-33.0-${arch}-linux.tar.gz && \
++    tar xvf wasi-sdk-33.0-${arch}-linux.tar.gz && \
++    mv wasi-sdk-33.0-${arch}-linux /opt/wasi-sdk && \
++    rm wasi-sdk-33.0-${arch}-linux.tar.gz
++# The `wasm` CMake preset reads this. Set here so the preset keeps working with no
++# arguments, while still being overridable for a toolchain installed elsewhere.
++ENV WASI_SDK_PREFIX=/opt/wasi-sdk
+ 
+ # Install foundry.
+ COPY --from=foundry /opt/foundry /opt/foundry
+diff --git a/scripts/setup-container.sh b/scripts/setup-container.sh
+index 21674696a8..1db3a95fc4 100644
+--- a/scripts/setup-container.sh
++++ b/scripts/setup-container.sh
+@@ -141,14 +141,16 @@ chmod +x /etc/profile.d/rust.sh
+ # =============================================================================
+ # SECTION 5: wasi-sdk
+ # =============================================================================
+-log_info "Installing wasi-sdk 27..."
++log_info "Installing wasi-sdk 33..."
+ 
+ arch=$(uname -m)
+ if [ "$arch" = "aarch64" ]; then arch="arm64"; fi
+-wget https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-27/wasi-sdk-27.0-${arch}-linux.tar.gz
+-tar xvf wasi-sdk-27.0-${arch}-linux.tar.gz
+-mv wasi-sdk-27.0-${arch}-linux /opt/wasi-sdk
+-rm wasi-sdk-27.0-${arch}-linux.tar.gz
++wget https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-33/wasi-sdk-33.0-${arch}-linux.tar.gz
++tar xvf wasi-sdk-33.0-${arch}-linux.tar.gz
++mv wasi-sdk-33.0-${arch}-linux /opt/wasi-sdk
++rm wasi-sdk-33.0-${arch}-linux.tar.gz
++# Read by the `wasm` CMake preset.
++echo 'export WASI_SDK_PREFIX=${WASI_SDK_PREFIX:-/opt/wasi-sdk}' >> /etc/profile.d/wasi-sdk.sh
+ 
+ # =============================================================================
+ # SECTION 6: Foundry
+-- 
+2.50.1
+

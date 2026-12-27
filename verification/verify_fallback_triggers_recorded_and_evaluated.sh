@@ -54,12 +54,14 @@ command -v python3 >/dev/null 2>&1 || die "python3 is not available"
 # summary however it exits.
 SCRATCH=""
 trap '_rc=$?; [ -n "$SCRATCH" ] && rm -rf "$SCRATCH"; ( exit $_rc ); _abnormal_exit_summary' EXIT
-# The specs repository is `codetracer-pm` in this workspace, but CI clones it under its former name
-# `codetracer-specs` (see the clone steps in .github/workflows/avm-wasm.yml), and a workspace may carry
-# both names as one directory. Accept either name at the current `milestones/` path; two names for
-# one directory (`-ef`) count once, and two distinct files are refused rather than picked between.
+# CI puts the recorded values at `milestones/` beside this repository (the `fallback-triggers` job of
+# .github/workflows/avm-wasm.yml). In a workspace the file is in the specs repository,
+# `codetracer-pm` or its former name `codetracer-specs`, which may be one directory. Accept any of the
+# three; two names for one file (`-ef`) count once, and two distinct files are refused rather than
+# picked between.
 milestone_candidates=()
 for candidate in \
+  "$WORKSPACE_ROOT/milestones/Aztec-AVM-Runtime.milestones.org" \
   "$WORKSPACE_ROOT/codetracer-pm/milestones/Aztec-AVM-Runtime.milestones.org" \
   "$WORKSPACE_ROOT/codetracer-specs/milestones/Aztec-AVM-Runtime.milestones.org"
 do
@@ -71,7 +73,7 @@ do
   [ "$same_authority" -eq 1 ] || milestone_candidates+=("$candidate")
 done
 [ "${#milestone_candidates[@]}" -eq 1 ] \
-  || die "expected exactly one Aztec-AVM-Runtime milestone file under codetracer-pm/ or codetracer-specs/ milestones/; found ${#milestone_candidates[@]}"
+  || die "expected exactly one Aztec-AVM-Runtime milestone file under milestones/, codetracer-pm/milestones/ or codetracer-specs/milestones/; found ${#milestone_candidates[@]}"
 MILESTONES="${milestone_candidates[0]}"
 
 SCRATCH="$(mktemp -d)"

@@ -1,0 +1,1146 @@
+From d15ada03646a7af28ab4a275901909d41877f381 Mon Sep 17 00:00:00 2001
+From: Zahary Karadjov <zahary@agent-harbor.com>
+Date: Fri, 21 Aug 2026 16:05:35 +0300
+Subject: [PATCH] refactor(crypto): split crypto_merkle_tree from its LMDB
+ backend
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+`barretenberg_module(crypto_merkle_tree lmdblib)` makes every consumer of the
+merkle-tree vocabulary link — and compile — against LMDB. The reason is not
+algorithmic: nothing the tree code executes calls LMDB. It is that
+`crypto/merkle_tree/types.hpp` includes `lmdblib/types.hpp` and `lmdb.h` so
+that `TreeDBStats` can embed `bb::lmdblib::DBStats`, and `DBStats` needs
+`lmdb.h` for exactly one constructor, `DBStats(std::string, MDB_stat&)`.
+A statistics struct, in other words, drags a database into the link line of
+`aztec`, `world_state_reference` and `vm2_sim`, none of which store anything.
+
+Split the module along the boundary that already exists in the code:
+
+* `crypto_merkle_tree` — the tree vocabulary and the in-memory trees. Header
+  only, hash-function agnostic, storage agnostic. Depends on `ecc`.
+* `crypto_merkle_tree_lmdb` — `LMDBTreeStore` and the content-addressed trees
+  built on it, in `crypto/merkle_tree_lmdb/`. Depends on `crypto_merkle_tree`
+  and `lmdblib`.
+
+The supporting header hygiene, all of it mechanical:
+
+* `DBStats` moves to a new `lmdblib/db_stats.hpp` that does not include
+  `lmdb.h`. The `MDB_stat` conversion becomes `lmdblib::make_db_stats()` in
+  `lmdblib/types.hpp`, beside the one caller that has an `MDB_stat` to offer.
+* `BlockPayload`, `NodePayload` and `BlockIndexPayload` move out of
+  `lmdb_store/lmdb_tree_store.hpp` into
+  `crypto/merkle_tree/node_store/tree_store_payloads.hpp`. They are plain
+  serialisable records — what is stored, not where — and four headers wanted
+  only them.
+* `crypto/merkle_tree/response.hpp` included `lmdb_store/lmdb_tree_store.hpp`
+  and named nothing from it. Removed.
+* `print_store_data()` in `crypto/merkle_tree/fixtures.hpp` has no callers
+  anywhere in the tree and was the only reason that header needed an LMDB
+  store. Moved next to the other LMDB test helpers in
+  `merkle_tree_lmdb/test_fixtures.hpp`.
+* `get_value()` was declared in `fixtures.hpp` and defined in
+  `fixtures.test.cpp`, so it could only be linked by tests in that one module.
+  It is now `inline` in the header and `fixtures.test.cpp` is gone.
+* `vm2/common/avm_io.cpp` reached `serialize/msgpack_impl.hpp` transitively
+  through `response.hpp`'s unused LMDB include. It now includes it directly.
+
+No behaviour changes and no change to which platforms build what: both modules
+stay behind the existing `if (NOT WASM)` guard in `crypto/CMakeLists.txt`.
+`crypto_merkle_tree` could now be built for wasm; enabling that is left to a
+separate change.
+
+Verified against a Release build (clang 21, `-DAVM=OFF`):
+
+* `crypto_merkle_tree_tests` 36/36 and `crypto_merkle_tree_lmdb_tests` 96/96 —
+  132 tests, the same 132 that `crypto_merkle_tree_tests` ran before, split
+  between the two modules with no test lost or renamed.
+* `world_state_tests` 33/33, unchanged.
+* `vm2_sim`, `world_state_reference` and `aztec` build unchanged.
+* A translation unit including every `crypto/merkle_tree` header that
+  `vm2_sim`/`world_state_reference` use compiles with the LMDB include
+  directory removed from the command line. Before this change the same
+  translation unit fails with `'lmdb.h' file not found`.
+
+`scripts/merkle_tree_tests.sh` and the merkle_tree audit scope are updated for
+the new paths and the second test binary. `bootstrap.sh` discovers test targets
+by globbing, so it picks up `crypto_merkle_tree_lmdb_tests` with no change.
+---
+ .../audit_scopes/merkle_tree_audit_scope.md   |  25 ++-
+ barretenberg/cpp/scripts/merkle_tree_tests.sh |   5 +-
+ barretenberg/cpp/src/CMakeLists.txt           |   2 +-
+ .../append_only_tree_bench/CMakeLists.txt     |   2 +-
+ .../append_only_tree.bench.cpp                |   6 +-
+ .../indexed_tree_bench/CMakeLists.txt         |   2 +-
+ .../indexed_tree_bench/indexed_tree.bench.cpp |   6 +-
+ .../src/barretenberg/crypto/CMakeLists.txt    |   3 +
+ .../crypto/merkle_tree/CMakeLists.txt         |   9 +-
+ .../crypto/merkle_tree/fixtures.hpp           |  16 +-
+ .../crypto/merkle_tree/fixtures.test.cpp      |  11 --
+ .../node_store/content_addressed_cache.hpp    |   2 +-
+ .../node_store/tree_store_payloads.hpp        | 142 ++++++++++++++++++
+ .../crypto/merkle_tree/response.hpp           |   1 -
+ .../barretenberg/crypto/merkle_tree/types.hpp |   8 +-
+ .../crypto/merkle_tree_lmdb/CMakeLists.txt    |  15 ++
+ .../content_addressed_append_only_tree.hpp    |   3 +-
+ ...ontent_addressed_append_only_tree.test.cpp |  12 +-
+ .../content_addressed_indexed_tree.hpp        |   7 +-
+ .../content_addressed_indexed_tree.test.cpp   |  14 +-
+ .../lmdb_store/lmdb_tree_store.cpp            |   2 +-
+ .../lmdb_store/lmdb_tree_store.hpp            | 117 +--------------
+ .../lmdb_store/lmdb_tree_store.test.cpp       |   0
+ .../cached_content_addressed_tree_store.hpp   |   5 +-
+ .../test_fixtures.hpp                         |  16 +-
+ .../cpp/src/barretenberg/lmdblib/db_stats.hpp |  60 ++++++++
+ .../barretenberg/lmdblib/lmdb_database.cpp    |   2 +-
+ .../cpp/src/barretenberg/lmdblib/types.hpp    |  61 ++------
+ .../src/barretenberg/vm2/common/avm_io.cpp    |   1 +
+ .../barretenberg/world_state/CMakeLists.txt   |   2 +-
+ .../cpp/src/barretenberg/world_state/fork.hpp |   6 +-
+ .../src/barretenberg/world_state/types.hpp    |   2 +-
+ .../barretenberg/world_state/world_state.cpp  |   4 +-
+ .../barretenberg/world_state/world_state.hpp  |   6 +-
+ .../world_state/world_state_stores.hpp        |   2 +-
+ 35 files changed, 325 insertions(+), 252 deletions(-)
+ delete mode 100644 barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.test.cpp
+ create mode 100644 barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp
+ create mode 100644 barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/CMakeLists.txt
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/append_only_tree/content_addressed_append_only_tree.hpp (99%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/append_only_tree/content_addressed_append_only_tree.test.cpp (99%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/indexed_tree/content_addressed_indexed_tree.hpp (99%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/indexed_tree/content_addressed_indexed_tree.test.cpp (99%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/lmdb_store/lmdb_tree_store.cpp (99%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/lmdb_store/lmdb_tree_store.hpp (57%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/lmdb_store/lmdb_tree_store.test.cpp (100%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/node_store/cached_content_addressed_tree_store.hpp (99%)
+ rename barretenberg/cpp/src/barretenberg/crypto/{merkle_tree => merkle_tree_lmdb}/test_fixtures.hpp (96%)
+ create mode 100644 barretenberg/cpp/src/barretenberg/lmdblib/db_stats.hpp
+
+diff --git a/barretenberg/cpp/scripts/audit/audit_scopes/merkle_tree_audit_scope.md b/barretenberg/cpp/scripts/audit/audit_scopes/merkle_tree_audit_scope.md
+index 6e4f0e9f5e..639a719e39 100644
+--- a/barretenberg/cpp/scripts/audit/audit_scopes/merkle_tree_audit_scope.md
++++ b/barretenberg/cpp/scripts/audit/audit_scopes/merkle_tree_audit_scope.md
+@@ -13,20 +13,20 @@ Note: Paths relative to `aztec-packages/barretenberg/cpp/src/barretenberg`
+ 4. `crypto/merkle_tree/response.hpp`
+ 5. `crypto/merkle_tree/signal.hpp`
+ 
+-### Storage Layer
+-6. `crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp`
+-7. `crypto/merkle_tree/lmdb_store/lmdb_tree_store.cpp`
++### Storage Layer (module `crypto_merkle_tree_lmdb`)
++6. `crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp`
++7. `crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.cpp`
+ 
+ ### Node Store (Cache + Metadata)
+-8. `crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp`
++8. `crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp`
+ 9. `crypto/merkle_tree/node_store/content_addressed_cache.hpp`
+ 10. `crypto/merkle_tree/node_store/tree_meta.hpp`
+ 
+ ### Append-Only Tree
+-11. `crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp`
++11. `crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp`
+ 
+ ### Indexed Tree
+-12. `crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.hpp`
++12. `crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.hpp`
+ 13. `crypto/merkle_tree/indexed_tree/indexed_leaf.hpp`
+ 
+ ## Summary of Module
+@@ -37,19 +37,18 @@ The storage architecture is two-layered: `ContentAddressedCachedTreeStore` wraps
+ 
+ ## Test Files
+ 1. `crypto/merkle_tree/memory_tree.test.cpp`
+-2. `crypto/merkle_tree/fixtures.test.cpp`
+-3. `crypto/merkle_tree/lmdb_store/lmdb_tree_store.test.cpp`
+-4. `crypto/merkle_tree/node_store/content_addressed_cache.test.cpp`
+-5. `crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.test.cpp`
+-6. `crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.test.cpp`
+-7. `crypto/merkle_tree/nullifier_tree/nullifier_memory_tree.test.cpp`
++2. `crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.test.cpp`
++3. `crypto/merkle_tree/node_store/content_addressed_cache.test.cpp`
++4. `crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.test.cpp`
++5. `crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.test.cpp`
++6. `crypto/merkle_tree/nullifier_tree/nullifier_memory_tree.test.cpp`
+ 
+ ### Test Infrastructure
+ Non-production code used for testing and benchmarking the production files above:
+ 
+ - `crypto/merkle_tree/memory_tree.hpp` — Simple in-memory tree. Also used by vm2/simulation as a lightweight tree for AVM transaction execution.
+ - `crypto/merkle_tree/fixtures.hpp` — Test utility functions (random directories, values, thread pools).
+-- `crypto/merkle_tree/test_fixtures.hpp` — GTest assertion wrappers for tree state verification.
++- `crypto/merkle_tree_lmdb/test_fixtures.hpp` — GTest assertion wrappers for tree state verification.
+ - `crypto/merkle_tree/node_store/array_store.hpp` — Lightweight in-memory store substitute for LMDB in tests/benchmarks.
+ - `crypto/merkle_tree/nullifier_tree/nullifier_memory_tree.hpp` — Reference implementation of an indexed nullifier tree, used for differential testing of `ContentAddressedIndexedTree`.
+ - `crypto/merkle_tree/nullifier_tree/nullifier_leaf.hpp` — Leaf types used by `nullifier_memory_tree.hpp`.
+diff --git a/barretenberg/cpp/scripts/merkle_tree_tests.sh b/barretenberg/cpp/scripts/merkle_tree_tests.sh
+index 38479fb652..eaf1127eb4 100755
+--- a/barretenberg/cpp/scripts/merkle_tree_tests.sh
++++ b/barretenberg/cpp/scripts/merkle_tree_tests.sh
+@@ -5,9 +5,12 @@ set -e
+ # run commands relative to parent directory
+ cd $(dirname $0)/..
+ 
++# ContentAddressedCacheTest lives in crypto_merkle_tree; everything that needs a persisted
++# (LMDB) store lives in crypto_merkle_tree_lmdb.
+ DEFAULT_TESTS=PersistedIndexedTreeTest.*:PersistedAppendOnlyTreeTest.*:LMDBTreeStoreTest.*:PersistedContentAddressedIndexedTreeTest.*:PersistedContentAddressedAppendOnlyTreeTest.*:ContentAddressedCacheTest.*
+ TEST=${1:-$DEFAULT_TESTS}
+ PRESET=${PRESET:-clang20}
+ 
+-cmake --build --preset $PRESET --target crypto_merkle_tree_tests
++cmake --build --preset $PRESET --target crypto_merkle_tree_tests crypto_merkle_tree_lmdb_tests
+ ./build/bin/crypto_merkle_tree_tests --gtest_filter=$TEST
++./build/bin/crypto_merkle_tree_lmdb_tests --gtest_filter=$TEST
+diff --git a/barretenberg/cpp/src/CMakeLists.txt b/barretenberg/cpp/src/CMakeLists.txt
+index 2a3fb4ae09..1323c4e7ec 100644
+--- a/barretenberg/cpp/src/CMakeLists.txt
++++ b/barretenberg/cpp/src/CMakeLists.txt
+@@ -220,7 +220,7 @@ set(BB_EXTERNAL_TARGET_OBJECTS ${BARRETENBERG_TARGET_OBJECTS})
+ if(NOT WASM AND NOT FUZZING AND NOT BB_LITE)
+     # enable merkle trees and lmdb (not for mobile builds). world_state_reference carries the world-state
+     # vocabulary (getMerkleTreeName etc.) that world_state links against.
+-    list(APPEND BARRETENBERG_TARGET_OBJECTS $<TARGET_OBJECTS:crypto_merkle_tree_objects>)
++    list(APPEND BARRETENBERG_TARGET_OBJECTS $<TARGET_OBJECTS:crypto_merkle_tree_lmdb_objects>)
+     list(APPEND BARRETENBERG_TARGET_OBJECTS $<TARGET_OBJECTS:world_state_reference_objects>)
+     list(APPEND BARRETENBERG_TARGET_OBJECTS $<TARGET_OBJECTS:lmdblib_objects>)
+     list(APPEND BARRETENBERG_TARGET_OBJECTS $<TARGET_OBJECTS:api_objects>)
+diff --git a/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/CMakeLists.txt
+index 7182d4b4be..8a6b190a67 100644
+--- a/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/CMakeLists.txt
++++ b/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/CMakeLists.txt
+@@ -1 +1 @@
+-barretenberg_module(append_only_tree_bench crypto_poseidon2 ext_starknet_crypto_poseidon crypto_pedersen_hash crypto_merkle_tree)
++barretenberg_module(append_only_tree_bench crypto_poseidon2 ext_starknet_crypto_poseidon crypto_pedersen_hash crypto_merkle_tree crypto_merkle_tree_lmdb)
+diff --git a/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/append_only_tree.bench.cpp b/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/append_only_tree.bench.cpp
+index ed54fd5deb..e50b1cab62 100644
+--- a/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/append_only_tree.bench.cpp
++++ b/barretenberg/cpp/src/barretenberg/benchmark/append_only_tree_bench/append_only_tree.bench.cpp
+@@ -1,11 +1,11 @@
+ #include "barretenberg/common/thread_pool.hpp"
+-#include "barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp"
+ #include "barretenberg/crypto/merkle_tree/fixtures.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/array_store.hpp"
+-#include "barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/signal.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/CMakeLists.txt
+index 37ac8e31a8..f949abbf1c 100644
+--- a/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/CMakeLists.txt
++++ b/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/CMakeLists.txt
+@@ -1 +1 @@
+-barretenberg_module(indexed_tree_bench crypto_poseidon2 ext_starknet_crypto_poseidon crypto_pedersen_hash crypto_merkle_tree)
++barretenberg_module(indexed_tree_bench crypto_poseidon2 ext_starknet_crypto_poseidon crypto_pedersen_hash crypto_merkle_tree crypto_merkle_tree_lmdb)
+diff --git a/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/indexed_tree.bench.cpp b/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/indexed_tree.bench.cpp
+index ec64965188..a2b710c9a3 100644
+--- a/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/indexed_tree.bench.cpp
++++ b/barretenberg/cpp/src/barretenberg/benchmark/indexed_tree_bench/indexed_tree.bench.cpp
+@@ -1,10 +1,10 @@
+ #include "barretenberg/common/thread_pool.hpp"
+ #include "barretenberg/crypto/merkle_tree/fixtures.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash.hpp"
+-#include "barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
+-#include "barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/numeric/random/engine.hpp"
+ #include <benchmark/benchmark.h>
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt
+index a2911b6b68..1f3afe4f14 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt
++++ b/barretenberg/cpp/src/barretenberg/crypto/CMakeLists.txt
+@@ -13,5 +13,8 @@ add_subdirectory(aes128)
+ add_subdirectory(poseidon2)
+ 
+ if (NOT WASM)
++    # NOTE: crypto_merkle_tree itself no longer depends on LMDB and could be built for wasm.
++    # Enabling that is a separate change; this one only splits the module.
+     add_subdirectory(merkle_tree)
++    add_subdirectory(merkle_tree_lmdb)
+ endif()
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/CMakeLists.txt
+index 55272c0b51..5c5630bea1 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/CMakeLists.txt
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/CMakeLists.txt
+@@ -1,13 +1,12 @@
+-# merkle tree is agnostic to hash function
++# Merkle tree vocabulary and in-memory trees. Header-only, hash-function agnostic, and — as of
++# the lmdb_store split — free of any storage backend. The LMDB-backed content-addressed stores
++# live in ../merkle_tree_lmdb.
+ barretenberg_module(
+     crypto_merkle_tree
+-    lmdblib
++    ecc
+ )
+-# Need -fPIC because it's linked into the nodejs_module shared library
+-set_target_properties(crypto_merkle_tree_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+ 
+ if (NOT FUZZING)
+     # but the tests use poseidon
+     target_link_libraries(crypto_merkle_tree_tests PRIVATE stdlib_poseidon2)
+ endif()
+-
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.hpp
+index b29045166e..5d10dd137c 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.hpp
+@@ -7,7 +7,6 @@
+ #include <vector>
+ 
+ #include "barretenberg/common/thread_pool.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+ #include "barretenberg/numeric/random/engine.hpp"
+ 
+@@ -25,7 +24,11 @@ static auto create_values = [](uint32_t num_values = NUM_VALUES) {
+     return values;
+ };
+ 
+-const fr& get_value(size_t index);
++inline const fr& get_value(size_t index)
++{
++    static std::vector<fr> VALUES = create_values();
++    return VALUES[index];
++}
+ 
+ inline std::string random_string()
+ {
+@@ -62,13 +65,4 @@ inline ThreadPoolPtr make_thread_pool(uint64_t numThreads)
+     return std::make_shared<ThreadPool>(numThreads);
+ }
+ 
+-void inline print_store_data(LMDBTreeStore::SharedPtr db, std::ostream& os)
+-{
+-    LMDBTreeStore::ReadTransaction::Ptr tx = db->create_read_transaction();
+-    TreeDBStats stats;
+-    db->get_stats(stats, *tx);
+-
+-    os << stats;
+-}
+-
+ } // namespace bb::crypto::merkle_tree
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.test.cpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.test.cpp
+deleted file mode 100644
+index cf12fa1a4b..0000000000
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/fixtures.test.cpp
++++ /dev/null
+@@ -1,11 +0,0 @@
+-#include "fixtures.hpp"
+-
+-namespace bb::crypto::merkle_tree {
+-
+-const fr& get_value(size_t index)
+-{
+-    static std::vector<fr> VALUES = create_values();
+-    return VALUES[index];
+-}
+-
+-} // namespace bb::crypto::merkle_tree
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/content_addressed_cache.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/content_addressed_cache.hpp
+index 40ef06125e..22d08c6879 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/content_addressed_cache.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/content_addressed_cache.hpp
+@@ -7,7 +7,7 @@
+ #pragma once
+ #include "./tree_meta.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+ #include "barretenberg/numeric/uint256/uint256.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp
+new file mode 100644
+index 0000000000..534593a048
+--- /dev/null
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp
+@@ -0,0 +1,142 @@
++// === AUDIT STATUS ===
++// internal:    { status: Complete, auditors: [Nishat], commit: 22d6fc368da0fbe5412f4f7b2890a052aa48d803 }
++// external_1:  { status: not started, auditors: [], commit: }
++// external_2:  { status: not started, auditors: [], commit: }
++// =====================
++
++#pragma once
++
++// The records a content-addressed tree store persists. These are plain serialisable
++// structs: they describe *what* is stored, not *where*. They were previously declared in
++// lmdb_store/lmdb_tree_store.hpp, which forced every consumer of the tree vocabulary to
++// compile against lmdb.h even though none of them touch a database.
++
++#include "barretenberg/common/log.hpp"
++#include "barretenberg/crypto/merkle_tree/types.hpp"
++#include "barretenberg/ecc/curves/bn254/fr.hpp"
++#include "barretenberg/serialize/msgpack.hpp"
++#include <optional>
++#include <ostream>
++#include <stdexcept>
++#include <vector>
++
++namespace bb::crypto::merkle_tree {
++
++struct BlockPayload {
++
++    index_t size;
++    block_number_t blockNumber;
++    fr root;
++
++    SERIALIZATION_FIELDS(size, blockNumber, root)
++
++    bool operator==(const BlockPayload& other) const
++    {
++        return size == other.size && blockNumber == other.blockNumber && root == other.root;
++    }
++};
++
++inline std::ostream& operator<<(std::ostream& os, const BlockPayload& block)
++{
++    os << "BlockPayload{size: " << std::dec << block.size << ", blockNumber: " << std::dec << block.blockNumber
++       << ", root: " << block.root << "}";
++    return os;
++}
++
++struct NodePayload {
++    std::optional<fr> left;
++    std::optional<fr> right;
++    uint64_t ref;
++
++    SERIALIZATION_FIELDS(left, right, ref)
++
++    bool operator==(const NodePayload& other) const
++    {
++        return left == other.left && right == other.right && ref == other.ref;
++    }
++};
++
++struct BlockIndexPayload {
++    std::vector<block_number_t> blockNumbers;
++
++    SERIALIZATION_FIELDS(blockNumbers)
++
++    bool operator==(const BlockIndexPayload& other) const { return blockNumbers == other.blockNumbers; }
++
++    bool is_empty() const { return blockNumbers.empty(); }
++
++    block_number_t get_min_block_number() { return blockNumbers[0]; }
++
++    void delete_block(const block_number_t& blockNumber)
++    {
++        // Shouldn't be possible, but no need to do anything here
++        if (blockNumbers.empty()) {
++            return;
++        }
++
++        // If the size is 1, the blocknumber must match that in index 0, if it does remove it
++        if (blockNumbers.size() == 1) {
++            if (blockNumbers[0] == blockNumber) {
++                blockNumbers.pop_back();
++            }
++            return;
++        }
++
++        // we have 2 entries, we must verify that the block number is equal to the item in index 1
++        if (blockNumbers[1] != blockNumber) {
++            throw std::runtime_error(format("Unable to delete block number ",
++                                            blockNumber,
++                                            " for retrieval by index, current max block number at that index: ",
++                                            blockNumbers[1]));
++        }
++        // It is equal, decrement it, we know that the new block number must have been added previously
++        --blockNumbers[1];
++
++        // We have modified the high block. If it is now equal to the low block then pop it
++        if (blockNumbers[0] == blockNumbers[1]) {
++            blockNumbers.pop_back();
++        }
++    }
++
++    void add_block(const block_number_t& blockNumber)
++    {
++        // If empty, just add the block number
++        if (blockNumbers.empty()) {
++            blockNumbers.emplace_back(blockNumber);
++            return;
++        }
++
++        // If the size is 1, then we must be adding the block 1 larger than that in index 0
++        if (blockNumbers.size() == 1) {
++            if (blockNumber != blockNumbers[0] + 1) {
++                // We can't accept a block number for this index that does not immediately follow the block before
++                throw std::runtime_error(format("Unable to store block number ",
++                                                blockNumber,
++                                                " for retrieval by index, current max block number at that index: ",
++                                                blockNumbers[0]));
++            }
++            blockNumbers.emplace_back(blockNumber);
++            return;
++        }
++
++        // Size must be 2 here, if larger, this is an error
++        if (blockNumbers.size() != 2) {
++            throw std::runtime_error(format("Unable to store block number ",
++                                            blockNumber,
++                                            " for retrieval by index, block numbers is of invalid size: ",
++                                            blockNumbers.size()));
++        }
++
++        // If the size is 2, then we must be adding the block 1 larger than that in index 1
++        if (blockNumber != blockNumbers[1] + 1) {
++            // We can't accept a block number for this index that does not immediately follow the block before
++            throw std::runtime_error(format("Unable to store block number ",
++                                            blockNumber,
++                                            " for retrieval by index, current max block number at that index: ",
++                                            blockNumbers[1]));
++        }
++        blockNumbers[1] = blockNumber;
++    }
++};
++
++} // namespace bb::crypto::merkle_tree
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/response.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/response.hpp
+index 420d92f163..23274c1da0 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/response.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/response.hpp
+@@ -8,7 +8,6 @@
+ 
+ #include "barretenberg/crypto/merkle_tree/hash_path.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/types.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/types.hpp
+index 2af3fb57c2..5ee3312a9c 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/types.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/types.hpp
+@@ -7,13 +7,15 @@
+ #pragma once
+ 
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+-#include "barretenberg/lmdblib/types.hpp"
+-#include "lmdb.h"
++// DBStats only. Deliberately NOT lmdblib/types.hpp, which pulls in <lmdb.h>: TreeDBStats
++// embeds DBStats to *report* database statistics, and the merkle tree code neither calls
++// nor links LMDB.
++#include "barretenberg/lmdblib/db_stats.hpp"
+ #include <cstdint>
+ #include <optional>
+ namespace bb::crypto::merkle_tree {
+ 
+-using namespace bb::lmdblib;
++using bb::lmdblib::DBStats;
+ 
+ using index_t = uint64_t;
+ using block_number_t = uint32_t;
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/CMakeLists.txt
+new file mode 100644
+index 0000000000..43b8241faa
+--- /dev/null
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/CMakeLists.txt
+@@ -0,0 +1,15 @@
++# The LMDB-backed half of crypto_merkle_tree: the persistent tree store and the
++# content-addressed trees built on it. Split out so that consumers which only need the tree
++# vocabulary (world_state_reference, vm2_sim, aztec) do not link — or compile against — LMDB.
++barretenberg_module(
++    crypto_merkle_tree_lmdb
++    crypto_merkle_tree
++    lmdblib
++)
++# Need -fPIC because it's linked into the nodejs_module shared library
++set_target_properties(crypto_merkle_tree_lmdb_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
++
++if (NOT FUZZING)
++    # but the tests use poseidon
++    target_link_libraries(crypto_merkle_tree_lmdb_tests PRIVATE stdlib_poseidon2)
++endif()
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp
+similarity index 99%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp
+index e119ae1606..02b31df64f 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp
+@@ -23,7 +23,8 @@
+ #include "barretenberg/common/thread_pool.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash_path.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/signal.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.test.cpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.test.cpp
+similarity index 99%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.test.cpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.test.cpp
+index ef5f713561..616a43c5ef 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.test.cpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.test.cpp
+@@ -1,15 +1,15 @@
+-#include "barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp"
+-#include "../fixtures.hpp"
+-#include "../memory_tree.hpp"
+-#include "../test_fixtures.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp"
++#include "barretenberg/crypto/merkle_tree/fixtures.hpp"
++#include "barretenberg/crypto/merkle_tree/memory_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/test_fixtures.hpp"
+ #include "barretenberg/common/streams.hpp"
+ #include "barretenberg/common/test.hpp"
+ #include "barretenberg/common/thread_pool.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash_path.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/array_store.hpp"
+-#include "barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/signal.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.hpp
+similarity index 99%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.hpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.hpp
+index 5874c88ec4..4e7b14ed17 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.hpp
+@@ -26,12 +26,13 @@
+ #include "barretenberg/common/assert.hpp"
+ #include "barretenberg/common/thread_pool.hpp"
+ #include "barretenberg/common/utils.hpp"
+-#include "barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash_path.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
+-#include "barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/signal.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.test.cpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.test.cpp
+similarity index 99%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.test.cpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.test.cpp
+index 902924f5ce..65c6e35a08 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.test.cpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.test.cpp
+@@ -1,16 +1,16 @@
+ #include "./content_addressed_indexed_tree.hpp"
+-#include "../fixtures.hpp"
+-#include "../hash.hpp"
+-#include "../node_store/array_store.hpp"
+-#include "../nullifier_tree/nullifier_memory_tree.hpp"
+-#include "../test_fixtures.hpp"
++#include "barretenberg/crypto/merkle_tree/fixtures.hpp"
++#include "barretenberg/crypto/merkle_tree/hash.hpp"
++#include "barretenberg/crypto/merkle_tree/node_store/array_store.hpp"
++#include "barretenberg/crypto/merkle_tree/nullifier_tree/nullifier_memory_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/test_fixtures.hpp"
+ #include "barretenberg/common/streams.hpp"
+ #include "barretenberg/common/test.hpp"
+ #include "barretenberg/common/thread_pool.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash_path.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
+-#include "barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+ #include "barretenberg/numeric/random/engine.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.cpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.cpp
+similarity index 99%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.cpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.cpp
+index 0ce2bf5b47..d54e836e2e 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.cpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.cpp
+@@ -4,7 +4,7 @@
+ // external_2:  { status: not started, auditors: [], commit: }
+ // =====================
+ 
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/common/serialize.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp
+similarity index 57%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp
+index c916924f4e..5729ded9e2 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp
+@@ -9,6 +9,7 @@
+ #include "barretenberg/common/serialize.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
++#include "barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+ #include "barretenberg/lmdblib/lmdb_database.hpp"
+@@ -32,122 +33,6 @@ namespace bb::crypto::merkle_tree {
+ 
+ using namespace bb::lmdblib;
+ 
+-struct BlockPayload {
+-
+-    index_t size;
+-    block_number_t blockNumber;
+-    fr root;
+-
+-    SERIALIZATION_FIELDS(size, blockNumber, root)
+-
+-    bool operator==(const BlockPayload& other) const
+-    {
+-        return size == other.size && blockNumber == other.blockNumber && root == other.root;
+-    }
+-};
+-
+-inline std::ostream& operator<<(std::ostream& os, const BlockPayload& block)
+-{
+-    os << "BlockPayload{size: " << std::dec << block.size << ", blockNumber: " << std::dec << block.blockNumber
+-       << ", root: " << block.root << "}";
+-    return os;
+-}
+-
+-struct NodePayload {
+-    std::optional<fr> left;
+-    std::optional<fr> right;
+-    uint64_t ref;
+-
+-    SERIALIZATION_FIELDS(left, right, ref)
+-
+-    bool operator==(const NodePayload& other) const
+-    {
+-        return left == other.left && right == other.right && ref == other.ref;
+-    }
+-};
+-
+-struct BlockIndexPayload {
+-    std::vector<block_number_t> blockNumbers;
+-
+-    SERIALIZATION_FIELDS(blockNumbers)
+-
+-    bool operator==(const BlockIndexPayload& other) const { return blockNumbers == other.blockNumbers; }
+-
+-    bool is_empty() const { return blockNumbers.empty(); }
+-
+-    block_number_t get_min_block_number() { return blockNumbers[0]; }
+-
+-    void delete_block(const block_number_t& blockNumber)
+-    {
+-        // Shouldn't be possible, but no need to do anything here
+-        if (blockNumbers.empty()) {
+-            return;
+-        }
+-
+-        // If the size is 1, the blocknumber must match that in index 0, if it does remove it
+-        if (blockNumbers.size() == 1) {
+-            if (blockNumbers[0] == blockNumber) {
+-                blockNumbers.pop_back();
+-            }
+-            return;
+-        }
+-
+-        // we have 2 entries, we must verify that the block number is equal to the item in index 1
+-        if (blockNumbers[1] != blockNumber) {
+-            throw std::runtime_error(format("Unable to delete block number ",
+-                                            blockNumber,
+-                                            " for retrieval by index, current max block number at that index: ",
+-                                            blockNumbers[1]));
+-        }
+-        // It is equal, decrement it, we know that the new block number must have been added previously
+-        --blockNumbers[1];
+-
+-        // We have modified the high block. If it is now equal to the low block then pop it
+-        if (blockNumbers[0] == blockNumbers[1]) {
+-            blockNumbers.pop_back();
+-        }
+-    }
+-
+-    void add_block(const block_number_t& blockNumber)
+-    {
+-        // If empty, just add the block number
+-        if (blockNumbers.empty()) {
+-            blockNumbers.emplace_back(blockNumber);
+-            return;
+-        }
+-
+-        // If the size is 1, then we must be adding the block 1 larger than that in index 0
+-        if (blockNumbers.size() == 1) {
+-            if (blockNumber != blockNumbers[0] + 1) {
+-                // We can't accept a block number for this index that does not immediately follow the block before
+-                throw std::runtime_error(format("Unable to store block number ",
+-                                                blockNumber,
+-                                                " for retrieval by index, current max block number at that index: ",
+-                                                blockNumbers[0]));
+-            }
+-            blockNumbers.emplace_back(blockNumber);
+-            return;
+-        }
+-
+-        // Size must be 2 here, if larger, this is an error
+-        if (blockNumbers.size() != 2) {
+-            throw std::runtime_error(format("Unable to store block number ",
+-                                            blockNumber,
+-                                            " for retrieval by index, block numbers is of invalid size: ",
+-                                            blockNumbers.size()));
+-        }
+-
+-        // If the size is 2, then we must be adding the block 1 larger than that in index 1
+-        if (blockNumber != blockNumbers[1] + 1) {
+-            // We can't accept a block number for this index that does not immediately follow the block before
+-            throw std::runtime_error(format("Unable to store block number ",
+-                                            blockNumber,
+-                                            " for retrieval by index, current max block number at that index: ",
+-                                            blockNumbers[1]));
+-        }
+-        blockNumbers[1] = blockNumber;
+-    }
+-};
+ /**
+  * Creates an abstraction against a collection of LMDB databases within a single environment used to store merkle tree
+  * data
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.test.cpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.test.cpp
+similarity index 100%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.test.cpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.test.cpp
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp
+similarity index 99%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp
+index 0c075e838f..74991f0e54 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp
+@@ -5,10 +5,11 @@
+ // =====================
+ 
+ #pragma once
+-#include "./tree_meta.hpp"
++#include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
+ #include "barretenberg/common/log.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree/node_store/tree_store_payloads.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/content_addressed_cache.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/test_fixtures.hpp b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/test_fixtures.hpp
+similarity index 96%
+rename from barretenberg/cpp/src/barretenberg/crypto/merkle_tree/test_fixtures.hpp
+rename to barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/test_fixtures.hpp
+index e7a56a5284..5806ef8fa9 100644
+--- a/barretenberg/cpp/src/barretenberg/crypto/merkle_tree/test_fixtures.hpp
++++ b/barretenberg/cpp/src/barretenberg/crypto/merkle_tree_lmdb/test_fixtures.hpp
+@@ -1,7 +1,9 @@
+ #pragma once
+ 
++#include <ostream>
++
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/signal.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+@@ -308,4 +310,16 @@ template <typename TreeType> void revert_tree_to_depth(TreeType& tree, uint32_t
+     auto completion = [&](auto completion) { tree.revert_to_depth(depth, completion); };
+     call_operation(completion, expected_success);
+ }
++
++// Debug helper: dump a tree store's database statistics. Lives here rather than in
++// crypto/merkle_tree/fixtures.hpp because it is the one fixture that needs an LMDB store.
++void inline print_store_data(LMDBTreeStore::SharedPtr db, std::ostream& os)
++{
++    LMDBTreeStore::ReadTransaction::Ptr tx = db->create_read_transaction();
++    TreeDBStats stats;
++    db->get_stats(stats, *tx);
++
++    os << stats;
++}
++
+ } // namespace bb::crypto::merkle_tree
+diff --git a/barretenberg/cpp/src/barretenberg/lmdblib/db_stats.hpp b/barretenberg/cpp/src/barretenberg/lmdblib/db_stats.hpp
+new file mode 100644
+index 0000000000..4d98a8537e
+--- /dev/null
++++ b/barretenberg/cpp/src/barretenberg/lmdblib/db_stats.hpp
+@@ -0,0 +1,60 @@
++#pragma once
++
++// Reported statistics for a single database. Deliberately free of <lmdb.h>: DBStats is
++// embedded in structs that are reported all the way up to the world-state and AVM layers,
++// and none of those need the LMDB API to describe how many items a database holds.
++//
++// The MDB_stat-based construction lives in lmdblib/types.hpp, next to the code that has an
++// MDB_stat to offer.
++
++#include "barretenberg/serialize/msgpack.hpp"
++#include <cstdint>
++#include <iostream>
++#include <string>
++#include <utility>
++
++namespace bb::lmdblib {
++
++struct DBStats {
++    std::string name;
++    uint64_t numDataItems;
++    uint64_t totalUsedSize;
++
++    DBStats() = default;
++    DBStats(const DBStats& other) = default;
++    DBStats(DBStats&& other) noexcept { *this = std::move(other); }
++    ~DBStats() = default;
++    DBStats(std::string name, uint64_t numDataItems, uint64_t totalUsedSize)
++        : name(std::move(name))
++        , numDataItems(numDataItems)
++        , totalUsedSize(totalUsedSize)
++    {}
++
++    SERIALIZATION_FIELDS(name, numDataItems, totalUsedSize)
++
++    bool operator==(const DBStats& other) const
++    {
++        return name == other.name && numDataItems == other.numDataItems && totalUsedSize == other.totalUsedSize;
++    }
++
++    DBStats& operator=(const DBStats& other) = default;
++
++    DBStats& operator=(DBStats&& other) noexcept
++    {
++        if (this != &other) {
++            name = std::move(other.name);
++            numDataItems = other.numDataItems;
++            totalUsedSize = other.totalUsedSize;
++        }
++        return *this;
++    }
++
++    friend std::ostream& operator<<(std::ostream& os, const DBStats& stats)
++    {
++        os << "DB " << stats.name << ", num items: " << stats.numDataItems
++           << ", total used size: " << stats.totalUsedSize;
++        return os;
++    }
++};
++
++} // namespace bb::lmdblib
+diff --git a/barretenberg/cpp/src/barretenberg/lmdblib/lmdb_database.cpp b/barretenberg/cpp/src/barretenberg/lmdblib/lmdb_database.cpp
+index 27c910aad7..1a8cc13947 100644
+--- a/barretenberg/cpp/src/barretenberg/lmdblib/lmdb_database.cpp
++++ b/barretenberg/cpp/src/barretenberg/lmdblib/lmdb_database.cpp
+@@ -59,7 +59,7 @@ DBStats LMDBDatabase::get_stats(LMDBReadTransaction& tx)
+ {
+     MDB_stat stat;
+     call_lmdb_func(mdb_stat, tx.underlying(), underlying(), &stat);
+-    return DBStats(name(), stat);
++    return make_db_stats(name(), stat);
+ }
+ 
+ } // namespace bb::lmdblib
+diff --git a/barretenberg/cpp/src/barretenberg/lmdblib/types.hpp b/barretenberg/cpp/src/barretenberg/lmdblib/types.hpp
+index 68b48091f2..bee4635ee7 100644
+--- a/barretenberg/cpp/src/barretenberg/lmdblib/types.hpp
++++ b/barretenberg/cpp/src/barretenberg/lmdblib/types.hpp
+@@ -1,11 +1,13 @@
+ #pragma once
+ 
++#include "barretenberg/lmdblib/db_stats.hpp"
+ #include "barretenberg/serialize/msgpack.hpp"
+ #include "lmdb.h"
+ #include <cstdint>
+ #include <iostream>
+ #include <optional>
+ #include <string>
++#include <utility>
+ #include <vector>
+ namespace bb::lmdblib {
+ using Key = std::vector<uint8_t>;
+@@ -19,51 +21,14 @@ using KeyDupValuesVector = std::vector<KeyValuesPair>;
+ using KeyOptionalValuesPair = std::pair<Key, OptionalValues>;
+ using KeyOptionalValuesVector = std::vector<KeyOptionalValuesPair>;
+ 
+-struct DBStats {
+-    std::string name;
+-    uint64_t numDataItems;
+-    uint64_t totalUsedSize;
+-
+-    DBStats() = default;
+-    DBStats(const DBStats& other) = default;
+-    DBStats(DBStats&& other) noexcept { *this = std::move(other); }
+-    ~DBStats() = default;
+-    DBStats(std::string name, MDB_stat& stat)
+-        : name(std::move(name))
+-        , numDataItems(stat.ms_entries)
+-        , totalUsedSize(stat.ms_psize * (stat.ms_branch_pages + stat.ms_leaf_pages + stat.ms_overflow_pages))
+-    {}
+-    DBStats(const std::string& name, uint64_t numDataItems, uint64_t totalUsedSize)
+-        : name(name)
+-        , numDataItems(numDataItems)
+-        , totalUsedSize(totalUsedSize)
+-    {}
+-
+-    SERIALIZATION_FIELDS(name, numDataItems, totalUsedSize)
+-
+-    bool operator==(const DBStats& other) const
+-    {
+-        return name == other.name && numDataItems == other.numDataItems && totalUsedSize == other.totalUsedSize;
+-    }
+-
+-    DBStats& operator=(const DBStats& other) = default;
+-
+-    DBStats& operator=(DBStats&& other) noexcept
+-    {
+-        if (this != &other) {
+-            name = std::move(other.name);
+-            numDataItems = other.numDataItems;
+-            totalUsedSize = other.totalUsedSize;
+-        }
+-        return *this;
+-    }
+-
+-    friend std::ostream& operator<<(std::ostream& os, const DBStats& stats)
+-    {
+-        os << "DB " << stats.name << ", num items: " << stats.numDataItems
+-           << ", total used size: " << stats.totalUsedSize;
+-        return os;
+-    }
+-};
+-
+-} // namespace bb::lmdblib
+\ No newline at end of file
++// DBStats itself is declared in db_stats.hpp, free of <lmdb.h>, so that consumers which only
++// report statistics do not have to compile against the LMDB API. This is the one construction
++// that genuinely needs it.
++inline DBStats make_db_stats(std::string name, const MDB_stat& stat)
++{
++    return { std::move(name),
++             stat.ms_entries,
++             stat.ms_psize * (stat.ms_branch_pages + stat.ms_leaf_pages + stat.ms_overflow_pages) };
++}
++
++} // namespace bb::lmdblib
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/common/avm_io.cpp b/barretenberg/cpp/src/barretenberg/vm2/common/avm_io.cpp
+index 0baaa53fbd..d9494019da 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/common/avm_io.cpp
++++ b/barretenberg/cpp/src/barretenberg/vm2/common/avm_io.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "barretenberg/aztec/aztec_constants.hpp"
+ #include "barretenberg/serialize/msgpack.hpp"
++#include "barretenberg/serialize/msgpack_impl.hpp"
+ 
+ namespace bb::avm2 {
+ namespace {
+diff --git a/barretenberg/cpp/src/barretenberg/world_state/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/world_state/CMakeLists.txt
+index c0b8945975..eefe1ad25d 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state/CMakeLists.txt
++++ b/barretenberg/cpp/src/barretenberg/world_state/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-barretenberg_module(world_state crypto_merkle_tree crypto_poseidon2 world_state_reference)
++barretenberg_module(world_state crypto_merkle_tree crypto_merkle_tree_lmdb crypto_poseidon2 world_state_reference)
+ 
+ # world_state needs -fPIC because it's linked into the nodejs_module shared library
+ set_target_properties(world_state_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
+diff --git a/barretenberg/cpp/src/barretenberg/world_state/fork.hpp b/barretenberg/cpp/src/barretenberg/world_state/fork.hpp
+index 63134bb2b8..7de85bdd55 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state/fork.hpp
++++ b/barretenberg/cpp/src/barretenberg/world_state/fork.hpp
+@@ -1,9 +1,9 @@
+ #pragma once
+ 
+ #include "barretenberg/aztec/aztec_hash_policy.hpp"
+-#include "barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp"
+-#include "barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.hpp"
+-#include "barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp"
+ #include "barretenberg/world_state/tree_with_store.hpp"
+ #include "barretenberg/world_state/types.hpp"
+ #include <memory>
+diff --git a/barretenberg/cpp/src/barretenberg/world_state/types.hpp b/barretenberg/cpp/src/barretenberg/world_state/types.hpp
+index c6deb6cca8..ac83a1c79d 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state/types.hpp
++++ b/barretenberg/cpp/src/barretenberg/world_state/types.hpp
+@@ -6,7 +6,7 @@
+ #include <variant>
+ 
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
+ #include "barretenberg/crypto/merkle_tree/types.hpp"
+ #include "barretenberg/ecc/curves/bn254/fr.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/world_state/world_state.cpp b/barretenberg/cpp/src/barretenberg/world_state/world_state.cpp
+index e95a73a414..a0eee68590 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state/world_state.cpp
++++ b/barretenberg/cpp/src/barretenberg/world_state/world_state.cpp
+@@ -1,10 +1,10 @@
+ #include "barretenberg/world_state/world_state.hpp"
+ #include "barretenberg/aztec/aztec_constants.hpp"
+-#include "barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash_path.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/signal.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/world_state/world_state.hpp b/barretenberg/cpp/src/barretenberg/world_state/world_state.hpp
+index f6578788e1..74678a2223 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state/world_state.hpp
++++ b/barretenberg/cpp/src/barretenberg/world_state/world_state.hpp
+@@ -1,12 +1,12 @@
+ #pragma once
+ 
+ #include "barretenberg/common/thread_pool.hpp"
+-#include "barretenberg/crypto/merkle_tree/append_only_tree/content_addressed_append_only_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/append_only_tree/content_addressed_append_only_tree.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash.hpp"
+ #include "barretenberg/crypto/merkle_tree/hash_path.hpp"
+-#include "barretenberg/crypto/merkle_tree/indexed_tree/content_addressed_indexed_tree.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/indexed_tree/content_addressed_indexed_tree.hpp"
+ #include "barretenberg/crypto/merkle_tree/indexed_tree/indexed_leaf.hpp"
+-#include "barretenberg/crypto/merkle_tree/node_store/cached_content_addressed_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/node_store/cached_content_addressed_tree_store.hpp"
+ #include "barretenberg/crypto/merkle_tree/node_store/tree_meta.hpp"
+ #include "barretenberg/crypto/merkle_tree/response.hpp"
+ #include "barretenberg/crypto/merkle_tree/signal.hpp"
+diff --git a/barretenberg/cpp/src/barretenberg/world_state/world_state_stores.hpp b/barretenberg/cpp/src/barretenberg/world_state/world_state_stores.hpp
+index 31c924d0a0..da245d02b8 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state/world_state_stores.hpp
++++ b/barretenberg/cpp/src/barretenberg/world_state/world_state_stores.hpp
+@@ -1,6 +1,6 @@
+ #pragma once
+ 
+-#include "barretenberg/crypto/merkle_tree/lmdb_store/lmdb_tree_store.hpp"
++#include "barretenberg/crypto/merkle_tree_lmdb/lmdb_store/lmdb_tree_store.hpp"
+ #include <memory>
+ #include <utility>
+ 
+-- 
+2.50.1
+
