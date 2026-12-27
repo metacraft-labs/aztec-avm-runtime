@@ -2615,9 +2615,9 @@ jobs:
     # CHROMIUM COMES FROM NIXPKGS, NOT FROM THE RUNNER IMAGE. `lib_m27_browser.sh` takes chromium
     # from PATH and records the version it ran against rather than assuming one, which is right for
     # a developer's box and not enough for a runner whose image may have no browser at all. `nix
-    # shell nixpkgs#chromium` makes the provisioning explicit and reproducible. Demonstrated
-    # locally: `nix shell nixpkgs#chromium --command chromium --version` prints
-    # `Chromium 151.0.7922.137`, and the gate runs green under it.
+    # shell --inputs-from . nixpkgs#chromium` makes the provisioning explicit and reproducible:
+    # the version is the one of the nixpkgs in flake.lock. The gate runs green under
+    # `Chromium 151.0.7922.137`.
     #
     # STATUS, STATED PLAINLY (from the GitHub API, 2026-11-26): this job has run green in CI. It
     # first passed in run 43020850685 (2026-11-11, job 130753581055), and all thirteen jobs in this file passed
@@ -2777,7 +2777,8 @@ jobs:
           # Chromium from nixpkgs rather than from the runner image: the gate drives a REAL
           # browser over the DevTools protocol and there is no substitute for that which would be
           # evidence. `M27_CHROMIUM` is what `lib_m27_browser.sh` reads.
-          nix shell nixpkgs#chromium --command bash -c '
+          # `--inputs-from .` takes the nixpkgs that flake.lock pins, not the flake registry's.
+          nix shell --inputs-from . nixpkgs#chromium --command bash -c '
             export M27_CHROMIUM="$(command -v chromium)"
             dev-exec just ci-browser-gate' 2>&1 | tee ci-browser-gate.log
 
