@@ -1064,11 +1064,60 @@ export async function recordingPass(
  * `Contract 0x2820c620… is not deployed`. The hints record what the AVM found, not what it looked
  * for, so the instance that is missing is precisely the one the hints cannot name.
  *
+ * A THIRD SOURCE: AN ADDRESS THE BYTECODE CARRIES AS A CONSTANT. Measured on testnet 0x0b18421d…
+ * (block 111414): its one declared contract, 0x0b07eb97… (class 0x06ccac3d…), runs as teardown and
+ * calls 0x120bf1fe… — an address that is a `SET_FF` immediate in that class's own bytecode, and is
+ * in no seeded value and no calldata. The AVM asks for its deployment nullifier, the loop seeds it
+ * (the contract IS deployed), and the next round aborts on `maybe_instance.has_value()` exactly as
+ * above. Nineteen testnet and two mainnet rows were refused this way; with this source every one
+ * replays with all its published effects. See `bytecodeFieldConstants` for how a constant is read.
+ *
+ * WHAT IT COSTS. Candidates cost a hash each and NO node question: only a candidate whose
+ * deployment nullifier the AVM actually asked about goes to the node, and that is a contract the
+ * replay would otherwise abort on. A transaction that calls no such contract asks nothing more.
+ * Matched candidates are bounded per round by `MAX_DISCOVERED_PER_ROUND` (two node questions
+ * each); any beyond it are taken the next round, which the discovery itself counts as progress.
+ *
  * `refuseUnknown` is FALSE here, and that is deliberate. A declared target the node cannot serve is
  * a replay that must not proceed — that is what `MissingContractArtifact` is for. A *discovered*
  * candidate the node cannot serve is simply a field that was not a contract address after all, and
  * refusing on it would turn every coincidence into a dead replay.
  */
+export const MAX_DISCOVERED_PER_ROUND = 8;
+
+/** The `Opcode.SET_FF` byte and the `TypeTag.FIELD` byte; see `bytecodeFieldConstants`. */
+const SET_FF_OPCODE = 0x2c;
+const FIELD_TAG = 0x00;
+const FIELD_MODULUS = 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001n;
+
+/**
+ * The field constants a public bytecode sets with `SET_FF`, as lowercase 0x-hex, distinct.
+ *
+ * THE WIRE FORM, from the simulator this repository keeps (`diffsim/src/public/avm/opcodes/
+ * memory.ts`, `Set.wireFormatFF`): opcode `SET_FF` (44, `instruction_serialization.ts`), addressing
+ * mode u8, destination u16, tag u8 (`TypeTag.FIELD` = 0), then the value as 32 big-endian bytes.
+ * Confirmed on the chain's own bytecode: in class 0x06ccac3d… the 32 bytes of 0x120bf1fe… follow
+ * `2c 00 00 45 00`.
+ *
+ * NOT A DECODER, ON PURPOSE. It does not walk instructions, so it needs no opcode-size table that
+ * could drift from the AVM's. It reads every position where those five bytes could open a SET_FF.
+ * A position that is really the middle of another instruction gives a candidate that is no address
+ * the AVM asked about, and the nullifier match drops it; the scan can over-offer but not admit.
+ * Every 32-byte window would be the same in principle and about 400 times the hashing (35,505
+ * against 91 for a 92,000-byte class).
+ */
+export function bytecodeFieldConstants(packedBytecode: Uint8Array): string[] {
+  const out = new Set<string>();
+  for (let i = 5; i + 32 <= packedBytecode.length; i++) {
+    if (packedBytecode[i - 5] !== SET_FF_OPCODE || packedBytecode[i - 1] !== FIELD_TAG) continue;
+    const hex = Buffer.from(packedBytecode.subarray(i, i + 32)).toString('hex');
+    const value = BigInt(`0x${hex}`);
+    if (value === 0n || value >= FIELD_MODULUS) continue;
+    out.add(`0x${hex}`);
+  }
+  return [...out];
+}
+
 export async function discoverContractsFromSeed(
   discovery: ContractDiscoverySource,
   settled: SettledTransaction,
@@ -1104,6 +1153,10 @@ export async function discoverContractsFromSeed(
   }
   const teardown = settled.tx.getTeardownPublicCallRequestWithCalldata();
   if (teardown !== undefined) for (const field of teardown.calldata) offer(field);
+  for (const contract of [...settled.contracts, ...seed.contracts.values()]) {
+    const code = contract.contractClass?.packedBytecode;
+    if (code !== undefined) for (const constant of bytecodeFieldConstants(code)) offer(constant);
+  }
 
   const already = new Set<string>(settled.contracts.map((c) => c.address.toLowerCase()));
   for (const key of seed.contracts.keys()) already.add(key);
@@ -1115,6 +1168,10 @@ export async function discoverContractsFromSeed(
     if (asked.has(nullifier)) matched.push(candidate);
   }
   if (matched.length === 0) return { added: 0, addresses: [] };
+  // THE BOUND ON NODE QUESTIONS. In address order, so which ones wait a round does not depend on
+  // the order the candidates were offered in.
+  matched.sort();
+  matched.length = Math.min(matched.length, MAX_DISCOVERED_PER_ROUND);
 
   // ONE RESOLUTION PATH. These go through the same `resolvePublicContracts` the declared targets
   // do, at the same reference block, so a discovered contract and a declared one are registered

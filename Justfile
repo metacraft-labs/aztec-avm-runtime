@@ -3334,6 +3334,23 @@ verify-hydration-discovery-chain:
     node verification/test_hydration_converges_a_discovery_chain.mjs || exit $?
     node verification/test_hydration_converges_a_discovery_chain.mjs --mutate
 
+# An undeclared callee whose address is a SET_FF constant in a resolved contract's bytecode (testnet
+# 0x0b18421d, replay/fixtures/testnet_bytecode_constant_callee_tx.json) is discovered and reproduces;
+# a constant that is no contract costs no node question; one round asks the node about at most
+# MAX_DISCOVERED_PER_ROUND contracts. The second line runs three mutants (no bytecode source, no
+# bound, every window), each of which must fail its own arm. Needs a module:
+# AVM_WASM_PATH=<avm.wasm> just verify-discovery-bytecode-constants. Working tree.
+verify-discovery-bytecode-constants:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-discovery-bytecode-constants: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_discovery_reads_bytecode_constants.mjs || exit $?
+    node verification/test_discovery_reads_bytecode_constants.mjs --mutate
+
 # A --body-file is recorded in the replay report (and so in captured fixtures) by its sha256 and
 # length, never by its path; the second line runs a copy of the writer that records the path, which
 # must be caught. Offline, no module.
