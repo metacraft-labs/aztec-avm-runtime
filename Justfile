@@ -3209,6 +3209,8 @@ verify-v6-floor:
     rc=0
     node verification/test_v6_floor.mjs || rc=1
     node verification/test_v6_floor.mjs --mutate || rc=1
+    node verification/test_private_only_is_its_own_answer.mjs || rc=1
+    node verification/test_private_only_is_its_own_answer.mjs --mutate || rc=1
     node verification/test_witness_root_check.mjs || rc=1
     node verification/test_witness_proof_edges.mjs || rc=1
     exit $rc

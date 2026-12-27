@@ -524,6 +524,10 @@ export async function replaySettledTransaction(
   encodeInputs: (settled: SettledTransaction) => Uint8Array,
   options: ReplayOptions = {},
 ): Promise<ReplayOutcome> {
+  // A PRIVATE-ONLY TRANSACTION HAS NOTHING FOR THE AVM: its kernel output is `forRollup`, with no
+  // `forPublic`, and `AvmTxHint.fromTx` dies reading the absent half. Callers decide on
+  // `settled.publicHalf` first (range.ts, the CLI); this is the named stop for one that did not.
+  if (!settled.publicHalf.present) throw new NothingPublicToReplay(settled.txHash, settled.publicHalf.reason);
   const prestate = intraBlockPrestateFor(settled, options.intraBlock);
   // EVERY public-data and nullifier answer the loop takes is proven against the header root of the
   // block it was asked at (`witness_proof.ts`): the parent's for the subject, fetched once; the
@@ -926,6 +930,25 @@ function refuseUnplacedNoteHashReads(
   if (unplaced.length === 0) return;
   const placeable = view === undefined ? [] : unplaced.filter((index) => view.noteHashAt(index) !== undefined);
   throw new NoteHashReadUnanswerable(settled.txHash, settled.l2BlockNumber, unplaced, placeable);
+}
+
+/**
+ * A PRIVATE-ONLY TRANSACTION WAS HANDED TO THE REPLAY. Not a refusal of the transaction: the chain's
+ * answer for it is "private-only" (range.ts writes the same answer as its `no-public-half` row), and
+ * it is no replay. A body that LOST its public half does not reach here: the transaction hash commits
+ * to the kernel output, `forPublic` included, so such a body is refused by its hash first, from the
+ * body store (BodyStoreRefused `hash-recomputation-failed`) and from a node or a recording
+ * (SettledTransactionBodyMismatch), and is to be fetched again.
+ */
+export class NothingPublicToReplay extends Error {
+  readonly kind = 'replay-private-only' as const;
+  readonly txHash: string;
+
+  constructor(txHash: string, reason: string) {
+    super(`${txHash} is private-only: ${reason}`);
+    this.name = 'NothingPublicToReplay';
+    this.txHash = txHash;
+  }
 }
 
 /**

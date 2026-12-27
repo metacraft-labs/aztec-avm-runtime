@@ -47,6 +47,7 @@ const root0 = { root: { toString: () => '0x01' } };
 const settled = {
   txHash: TX, l2BlockNumber: BLOCK, txIndexInBlock: 0, revertCode: 0,
   txEffect: { data: { nullifiers: [], publicDataWrites: [], transactionFee: 0n } },
+  publicHalf: { present: true, enqueuedCalls: 1, hasTeardown: false, reason: 'a synthetic public call.' },
   contracts: [],
   blockData: { header: { state: {
     partial: { noteHashTree: root0, nullifierTree: root0, publicDataTree: root0 },

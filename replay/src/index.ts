@@ -26,6 +26,7 @@ export {
   type ProtocolVersionReport,
   REPLAY_CLIENT_OWN_MEMBERS,
   ReplayNodeSurfaceExceeded,
+  SettledTransactionBodyMismatch,
   SettledTransactionNotFound,
   createReplayNodeClient,
   createUnguardedNodeClientForControls,
@@ -144,6 +145,7 @@ export {
 export {
   DEFAULT_MAX_ROUNDS,
   RECORDING_PASS_REASON,
+  NothingPublicToReplay,
   RecordingPassDiverged,
   STATE_REFERENCE_TREES,
   TREE_ROOTS_DIVERGE_REASON,

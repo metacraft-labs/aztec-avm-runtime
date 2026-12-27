@@ -251,6 +251,7 @@ export function settledAt(k, effects = blockEffects()) {
         leafSlot: { toString: () => w.leafSlot }, value: { toString: () => w.value } })),
     } },
     contracts: [],
+    publicHalf: { present: true, enqueuedCalls: 1, hasTeardown: false, reason: 'a synthetic public call.' },
     blockData: { header: {
       globalVariables: { blockNumber: N },
       lastArchive: archiveAfter(N - 1),

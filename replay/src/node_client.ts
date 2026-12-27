@@ -106,6 +106,32 @@ export class NodeUnreachable extends Error {
  * has no effect recorded — and a caller that gets "not found" should be able to say which question
  * was asked.
  */
+/**
+ * THE BODY ANSWERED IS NOT THE TRANSACTION ASKED FOR. Upstream's `Tx.schema` recomputes the hash from
+ * the data it parses (`Tx.create`), and that hash commits to the kernel output, `forPublic` included.
+ * So a body that lost its public half, or any other part, parses cleanly under ANOTHER hash, and
+ * without this check it would be replayed, or answered "private-only", in the requested one's name.
+ * Not a fact about the chain: the body is to be fetched again, from another source if need be.
+ */
+export class SettledTransactionBodyMismatch extends Error {
+  readonly kind = 'replay-transaction-body-mismatch' as const;
+  readonly txHash: string;
+  readonly recomputed: string;
+  readonly url: string;
+
+  constructor(txHash: string, recomputed: string, url: string) {
+    super(
+      `the Aztec node at ${url} answered getTxByHash(${txHash}) with a body whose data hash to `
+        + `${recomputed}. It is not this transaction's body (a part of it, such as its public half, `
+        + `may be missing), so nothing is replayed from it; fetch the body again.`,
+    );
+    this.name = 'SettledTransactionBodyMismatch';
+    this.txHash = txHash;
+    this.recomputed = recomputed;
+    this.url = url;
+  }
+}
+
 export class SettledTransactionNotFound extends Error {
   readonly kind = 'replay-transaction-not-found' as const;
   readonly txHash: string;
@@ -439,6 +465,9 @@ export function createReplayNodeClient(options: ReplayNodeClientOptions): Replay
       const tx = await (client as ReplayNodeClient).getTxByHash(txHash);
       if (tx === undefined || tx === null) {
         throw new SettledTransactionNotFound(txHash.toString(), 'getTxByHash', url);
+      }
+      if (!tx.txHash.equals(txHash)) {
+        throw new SettledTransactionBodyMismatch(txHash.toString(), tx.txHash.toString(), url);
       }
       return tx;
     },

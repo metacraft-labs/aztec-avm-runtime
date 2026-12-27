@@ -58,6 +58,7 @@ const settled = {
   txHash: '0x2b99566fce27af628a3a4c36dcae70a27533cfc3ff441abc119ca49ab1ebb87f', l2BlockNumber: 89256,
   txIndexInBlock: 0, revertCode: 0,
   txEffect: { data: { nullifiers: [], publicDataWrites: [], transactionFee: 0n } },
+  publicHalf: { present: true, enqueuedCalls: 1, hasTeardown: false, reason: 'a synthetic public call.' },
   contracts: [],
   blockData: { header: proofs.headerAt(89256) },
 };

@@ -148,6 +148,8 @@ const compactThreshold = (() => {
   return BigInt(raw);
 })();
 const json = argv.includes('--json');
+// Exit statuses: 0 reproduced, 1 not reproduced or refused, 2 usage, 3 private-only (no public half).
+const EXIT_PRIVATE_ONLY = 3;
 
 // `--control skip-l1-to-l2-seed`: L7's N4 control, and NOTHING ELSE. It replays a recorded
 // transaction with the L1-to-L2 seed switched off, so a claim that read that tree runs against an
@@ -295,6 +297,26 @@ console.error(`replay: ${txHash} via ${url}`);
 const settled = await fetchSettledTransaction(client, TxHash.fromString(txHash), {
   pinToSettlingBlock: true,
 });
+// PRIVATE-ONLY: the chain's answer, not a refusal and not a replay. Its own outcome and its own
+// exit status (3), so a run over many rows counts it apart from both; a capture still records it.
+if (!settled.publicHalf.present) {
+  const report = {
+    outcome: 'private-only',
+    ...(protocolVersion === null ? {} : { protocolVersion }),
+    txHash: settled.txHash,
+    l2BlockNumber: settled.l2BlockNumber,
+    txIndexInBlock: settled.txIndexInBlock,
+    publicHalf: settled.publicHalf,
+    verdict: null,
+    nodeCalls: fixturePath ? null : nodeCalls,
+    bodyStore: bodyStoreArg || bodyFile ? bodyStoreCalls : null,
+  };
+  console.error(`replay: private-only — ${settled.publicHalf.reason} Not a refusal, and not counted as replayed.`);
+  if (json) console.log(JSON.stringify(report, null, 2));
+  else console.log(`private-only: ${settled.txHash} enqueued no public calls; nothing for the AVM to replay.`);
+  if (capturePath) await writeCapture(report, null);
+  process.exit(EXIT_PRIVATE_ONLY);
+}
 const host = await createNodeAvmHost(modulePath);
 
 // THE REFUSAL PATH WRITES THE FIXTURE TOO. See `writeCapture`: the subject is perishable, and the
@@ -673,7 +695,8 @@ async function writeCapture(report, refusal) {
       contractReferenceBlockRequested: 'settling-block',
       replayReport: report,
       replayRefused: refusal,
-      controlPassRecorded: refusal === null,
+      // A private-only transaction runs no pass at all, so none was recorded.
+      controlPassRecorded: refusal === null && report?.outcome !== 'private-only',
       nodeReported: {
         revertCode: settled.revertCode,
         l2BlockHash: settled.l2BlockHash,
