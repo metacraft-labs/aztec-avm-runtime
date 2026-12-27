@@ -83,7 +83,7 @@ import type { BlockNumber } from '@aztec-labs/foundation/branded-types';
 import type { AztecAddress } from '@aztec-labs/stdlib/aztec-address';
 import type { BlockData } from '@aztec-labs/stdlib/block';
 import type { ContractClassPublic, ContractInstanceWithAddress } from '@aztec-labs/stdlib/contract';
-import type { IndexedTxEffect, Tx } from '@aztec-labs/stdlib/tx';
+import { Tx, type IndexedTxEffect } from '@aztec-labs/stdlib/tx';
 import type { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
 import { IntraBlockPredecessorsUnavailable } from './historical_state.ts';
@@ -96,7 +96,7 @@ import {
   type VerifiedIntraBlockBody,
 } from './intra_block_prestate.ts';
 import { provenBoundarySource, type HeldBlockData } from './witness_proof.ts';
-import type { ReplayNodeClient } from './node_client.ts';
+import { SettledTransactionBodyMismatch, type ReplayNodeClient } from './node_client.ts';
 import { declarePrivateHalf, type PrivateHalfDeclaration } from './private_half.ts';
 
 // ---------------------------------------------------------------------------------------------
@@ -486,6 +486,16 @@ export async function fetchSettledTransaction(
   const hashText = txHash.toString();
 
   const tx = await client.fetchSettledTx(txHash);
+  // The body must be the requested transaction's, whoever's `fetchSettledTx` answered it. The hash is
+  // RECOMPUTED from the data here, not read from `tx.txHash`: that field is recomputed only when the
+  // body came through `Tx.schema`, and a client handing back `Tx.fromBuffer(bytes)` keeps whatever
+  // hash the bytes claim. It commits to the kernel output (`forPublic` included), so a body that lost
+  // a part answers to another hash. node_client checks too; this function is exported and takes any
+  // client, so it checks itself.
+  const recomputed = await Tx.computeTxHash(tx);
+  if (!recomputed.equals(txHash)) {
+    throw new SettledTransactionBodyMismatch(hashText, recomputed.toString(), client.url);
+  }
   const txEffect = await client.fetchSettledTxEffect(txHash);
 
   // `l2BlockNumber` is upstream's branded `BlockNumber`, which IS a `BlockParameter`, so the

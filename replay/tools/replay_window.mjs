@@ -20,6 +20,7 @@ import {
   encodeReplayInputs,
   replayReplayableWindow,
 } from '../src/index.ts';
+import { initializeReplayCrypto } from './body_store.mjs';
 import { createNodeAvmHost } from './node_avm_host.ts';
 
 const argv = process.argv.slice(2);
@@ -41,6 +42,9 @@ const client = createReplayNodeClient({ url });
 // The node's protocol against the pin, stated once and never a refusal (node_client.ts
 // `probeProtocolVersion`): an alert reads the line; each transaction still decides by its own checks.
 console.error(protocolVersionLine(await probeProtocolVersion(url)));
+// Bodies decode their proof and recompute their hash through bb.js (Tx.schema, and
+// fetchSettledTransaction's own hash check), so it is initialised before the first one.
+await initializeReplayCrypto();
 const host = await createNodeAvmHost(modulePath);
 
 const report = await replayReplayableWindow(client, host, client, encodeReplayInputs, {

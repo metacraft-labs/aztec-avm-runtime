@@ -18,9 +18,16 @@
 //   P4. the same lost-half body answered by a NODE (here a recording whose getTxByHash answer is that
 //       body) is refused by the CLI as SettledTransactionBodyMismatch, not answered private-only:
 //       `Tx.schema` recomputes the hash from the data, and node_client compares it with the request.
+//   P5. the exported fetchSettledTransaction (also with a body that still carries the requested hash
+//       in its field, as Tx.fromBuffer leaves it: the hash is recomputed from the data), given a client of ANY making that answers the lost-half
+//       body, refuses it the same way (a caller's own fetch does not skip the check). CONTROL: the
+//       unchanged body is fetched;
+//   P6. node_client's own fetchSettledTx (what the retention probes call directly), over a transport
+//       answering getTxByHash with the lost-half body, refuses it by name. CONTROL: the unchanged body.
 // `--mutate`: with the CLI's private-only branch removed, P1 must fail; with the library's guard
 // removed, P2 must fail; with the body store's hash comparison removed, P3 must fail; with
-// node_client's comparison removed, P4 must fail.
+// BOTH comparisons (node_client's and fetchSettledTransaction's) removed, P4 must answer private-only;
+// with fetchSettledTransaction's alone removed, P5 must fail; with node_client's alone, P6 must.
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -89,6 +96,34 @@ async function p4(tool, { unchanged = false } = {}) {
     privateOnly: r.status === 3 && report?.outcome === 'private-only',
     detail: `exit ${r.status}${named ? ', SettledTransactionBodyMismatch' : ''}${report?.outcome === 'private-only' ? ', ANSWERED PRIVATE-ONLY' : ''}` };
 }
+// P5: the library function over a hand-made client; a marker after the body shows it was taken.
+async function p5(srcIndex, { unchanged = false, unparsed = false } = {}) {
+  const { fetchSettledTransaction, SettledTransactionBodyMismatch } = await import(pathToFileURL(srcIndex).href);
+  const pub = await bodyOf(PUBLIC);
+  // `unparsed`: the lost-half body as Tx.fromBuffer left it, still CARRYING the requested hash in its
+  // txHash field; only a recomputation from the data can tell.
+  const body = unchanged ? pub.tx : unparsed ? lostHalfOf(pub.tx) : await Tx.schema.parseAsync(JSON.parse(jsonStringify(lostHalfOf(pub.tx))));
+  const client = { url: 'fake://own-fetch', async fetchSettledTx() { return body; },
+    async fetchSettledTxEffect() { throw Object.assign(new Error('marker'), { kind: 'fake-body-taken' }); } };
+  try { await fetchSettledTransaction(client, pub.tx.txHash); return { kind: 'no throw' }; } catch (e) {
+    return { kind: e.kind, mismatch: e instanceof SettledTransactionBodyMismatch };
+  }
+}
+// P6: node_client's fetchSettledTx over upstream's transport, answering from the public recording.
+async function p6(srcIndex, { unchanged = false } = {}) {
+  const { createReplayNodeClient, SettledTransactionBodyMismatch } = await import(pathToFileURL(srcIndex).href);
+  const pub = await bodyOf(PUBLIC);
+  const answer = unchanged ? pub.f.calls.find((c) => c.method.endsWith('getTxByHash')).result
+    : JSON.parse(jsonStringify(lostHalfOf(pub.tx)));
+  const fetchImpl = async (_host, body) => {
+    const one = (q) => ({ jsonrpc: '2.0', id: q.id, result: answer });
+    return { response: Array.isArray(body) ? body.map(one) : one(body), headers: new Headers() };
+  };
+  const client = createReplayNodeClient({ url: 'http://fake.invalid', fetchImpl });
+  try { const tx = await client.fetchSettledTx(pub.tx.txHash); return { kind: 'taken', same: tx.txHash.equals(pub.tx.txHash) }; } catch (e) {
+    return { kind: e.kind ?? e.name, mismatch: e instanceof SettledTransactionBodyMismatch };
+  }
+}
 
 if (mutate) {
   const m = makeMutant(root, [{ file: 'tools/replay_settled_transaction.mjs',
@@ -110,12 +145,30 @@ if (mutate) {
     const r = await p3(await import(pathToFileURL(join(root, 'replay/.mutant-private-only-store-tools/body_store.mjs')).href));
     line(!r.ok, 'no-store-hash-check: P3 fails', r.detail);
   } finally { h.cleanup(); }
-  const n = makeMutant(root, [{ file: 'src/node_client.ts', from: '      if (!tx.txHash.equals(txHash)) {', to: '      if (false) {' }], 'mutant-private-only-node');
+  const n = makeMutant(root, [
+    { file: 'src/node_client.ts', from: '      if (!tx.txHash.equals(txHash)) {', to: '      if (false) {' },
+    { file: 'src/settled_transaction.ts', from: '  if (!recomputed.equals(txHash)) {\n    throw new SettledTransactionBodyMismatch', to: '  if (false) {\n    throw new SettledTransactionBodyMismatch' },
+  ], 'mutant-private-only-node');
   try {
     const r = await p4(n.tool);
     // Killed only by the very wrong answer the check exists to prevent, not by any crash.
-    line(r.privateOnly, 'no-node-hash-check: P4 fails by answering the lost-half body private-only', r.detail);
+    line(r.privateOnly, 'no-hash-check-at-all: P4 fails by answering the lost-half body private-only', r.detail);
   } finally { n.cleanup(); }
+  const q = makeMutant(root, [{ file: 'src/settled_transaction.ts', from: '  if (!recomputed.equals(txHash)) {\n    throw new SettledTransactionBodyMismatch', to: '  if (false) {\n    throw new SettledTransactionBodyMismatch' }], 'mutant-private-only-fetch');
+  try {
+    const r = await p5(join(root, 'replay/.mutant-private-only-fetch-src/index.ts'));
+    line(r.kind === 'fake-body-taken', 'no-fetch-hash-check: P5 fails, the lost-half body is taken', r.kind);
+  } finally { q.cleanup(); }
+  const q2 = makeMutant(root, [{ file: 'src/settled_transaction.ts', from: '  const recomputed = await Tx.computeTxHash(tx);', to: '  const recomputed = tx.txHash;' }], 'mutant-private-only-field');
+  try {
+    const r = await p5(join(root, 'replay/.mutant-private-only-field-src/index.ts'), { unparsed: true });
+    line(r.kind === 'fake-body-taken', 'hash-read-from-the-field: the unparsed lost-half body is taken', r.kind);
+  } finally { q2.cleanup(); }
+  const o = makeMutant(root, [{ file: 'src/node_client.ts', from: '      if (!tx.txHash.equals(txHash)) {', to: '      if (false) {' }], 'mutant-private-only-client');
+  try {
+    const r = await p6(join(root, 'replay/.mutant-private-only-client-src/index.ts'));
+    line(r.kind === 'taken', 'no-client-hash-check: P6 fails, the lost-half body is taken', r.kind);
+  } finally { o.cleanup(); }
 } else {
   const r = p1(join(root, 'replay/tools/replay_settled_transaction.mjs'));
   line(r.ok, 'P1: a private-only transaction is answered private-only (exit 3), not a crash', r.detail);
@@ -145,6 +198,16 @@ if (mutate) {
   const c4 = await p4(join(root, 'replay/tools/replay_settled_transaction.mjs'), { unchanged: true });
   line(c4.status === 0 && c4.report?.verdict?.reproduced === true && c4.report.verdict.mismatched === 0,
     'P4 (control): the unchanged body answered by a node passes the check and replays', `exit ${c4.status}, matched ${c4.report?.verdict?.matched}`);
+  const r5 = await p5(join(R, 'src/index.ts'));
+  line(r5.mismatch && r5.kind === 'replay-transaction-body-mismatch', 'P5: fetchSettledTransaction with a caller\'s own fetch refuses the lost-half body by name', r5.kind);
+  const u5 = await p5(join(R, 'src/index.ts'), { unparsed: true });
+  line(u5.mismatch && u5.kind === 'replay-transaction-body-mismatch', 'P5: …also when the body still carries the requested hash in its field (Tx.fromBuffer, not re-parsed)', u5.kind);
+  const c5 = await p5(join(R, 'src/index.ts'), { unchanged: true });
+  line(c5.kind === 'fake-body-taken', 'P5 (control): the unchanged body is taken', c5.kind);
+  const r6 = await p6(join(R, 'src/index.ts'));
+  line(r6.mismatch && r6.kind === 'replay-transaction-body-mismatch', 'P6: node_client\'s fetchSettledTx refuses the lost-half body by name', r6.kind);
+  const c6 = await p6(join(R, 'src/index.ts'), { unchanged: true });
+  line(c6.kind === 'taken' && c6.same, 'P6 (control): the unchanged body is taken', c6.kind);
 }
 console.log(`${name}: ${failed === 0 ? 'PASS' : `FAIL (${failed})`}`);
 process.exit(failed === 0 ? 0 : 1);
