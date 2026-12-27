@@ -1353,7 +1353,10 @@ export async function seedContractUpdateRecords(
   const queries: WorldStateQuery[] = [];
   for (const contract of [...settled.contracts, ...seed.contracts.values()]) {
     const instance = contract.instance;
-    if (instance === undefined || instance.currentContractClassId.equals(instance.originalContractClassId)) continue;
+    // Compared by value as text: a resolution's class ids are `Fr`s from the node client, and other
+    // callers' are hex strings; `.equals` exists only on the first.
+    if (instance === undefined
+      || BigInt(instance.currentContractClassId.toString()) === BigInt(instance.originalContractClassId.toString())) continue;
     const { delayedPublicMutableSlot, delayedPublicMutableHashSlot } =
       await DelayedPublicMutableValuesWithHash.getContractUpdateSlots(instance.address);
     const slots = [0, 1, 2].map((i) => delayedPublicMutableSlot.add(new FrValue(i)));
