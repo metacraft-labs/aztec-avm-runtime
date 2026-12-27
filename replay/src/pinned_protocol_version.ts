@@ -1,5 +1,18 @@
 // pinned_protocol_version.ts — the protocol version a live node is checked against.
 //
+// THE v6 VALUES (2026-12-27). This working tree runs @aztec-labs/* 6.0.0, and its pin is
+// `pins.json` → `live_chain.protocol_version_v6`: the pair both live networks (testnet and mainnet,
+// nodeVersion 6.2.0) send as `x-aztec-*` headers, which is also exactly what this install's own
+// producers derive (`protocolContractsHash` from @aztec-labs/protocol-contracts, `getVKTreeRoot()`
+// from @aztec-labs/noir-protocol-circuits-types). Until then this file still held the v5 testnet's
+// pair, which nothing noticed because the proxies drop the headers on upstream's batch POSTs.
+// `live_chain.protocol_version` keeps the v5 pair for the v5 floors, which execute the pinned v5
+// runtime's own copy of this file (lib_historical_replay.sh). The v6 floor compares the three
+// (test_v6_floor.mjs) and the live networks with it (verify_protocol_pin_matches_live_nodes.mjs).
+// A difference REFUSES NOTHING in a replay (node_client.ts `probeProtocolVersion`); it turns a floor red.
+//
+// What follows describes the v5 pin's history and the reasoning for a partial pin.
+//
 // THE DECLARATION IS `pins.json`'s `live_chain.protocol_version`, not this file. This file carries
 // the same two values as literals because the client must work in a browser, where reading a JSON
 // file off the repository root is not a thing that happens. That makes it a WITNESS in the sense
@@ -59,8 +72,8 @@ export type ComponentsVersionField = (typeof COMPONENTS_VERSION_FIELDS)[number];
  * purpose — see the header.
  */
 export const PINNED_PROTOCOL_VERSION: Partial<ComponentsVersions> = {
-  l2ProtocolContractsHash: '0x2c075866eafc88a1f6f9addc7e337c6e64e45d1cb7fd7c0d612ebcec72aab2ca',
-  l2CircuitsVkTreeRoot: '0x2b3b6ea4412b9c8f6457a37f91a2870306f8641e07e16a49b68bda6f8bc02892',
+  l2ProtocolContractsHash: '0x0f54271c52865841a77aaa66036eed901aff22fdce9f08e123ec8b205c9854d7',
+  l2CircuitsVkTreeRoot: '0x22fff5de6ce590153df4468f7f0b152188a803d91b3c9c648b91d93d5913f219',
 };
 
 /** The network this pin belongs to. `pins.json` says UNESTABLISHED and so does this. */

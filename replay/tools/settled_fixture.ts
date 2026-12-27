@@ -211,7 +211,11 @@ export function fixtureCallKey(method: string, params: unknown): string {
  * refusal names all of them at once rather than dying on the first, because a fixture with three
  * fields missing should say three.
  */
-export function loadSettledFixture(raw: unknown, source: string): SettledFixture {
+export function loadSettledFixture(
+  raw: unknown,
+  source: string,
+  options: { readonly runtimeLibsVersion?: string } = {},
+): SettledFixture {
   const missing: string[] = [];
   const obj = (raw ?? {}) as Record<string, unknown>;
   if (obj['format'] !== SETTLED_FIXTURE_FORMAT) {
@@ -231,7 +235,42 @@ export function loadSettledFixture(raw: unknown, source: string): SettledFixture
   if (missing.length > 0) {
     throw new MalformedFixture(source, missing);
   }
+  // ANOTHER PROTOCOL: refused here, by name, before any answer is decoded. A node's major release is
+  // its protocol line (5.x served the v5 header layout, 6.x the v6 one), and the libraries this
+  // replay decodes with are of one line (`runtime_libs.ts`).
+  const runtime = options.runtimeLibsVersion;
+  if (runtime !== undefined) {
+    const nodeVersion = String(provenance['nodeVersion']);
+    if (majorOf(nodeVersion) === undefined || majorOf(nodeVersion) !== majorOf(runtime)) {
+      throw new FixtureFromAnotherProtocol(source, nodeVersion, runtime);
+    }
+  }
   return raw as SettledFixture;
+}
+
+const majorOf = (version: string): string | undefined => /^(\d+)\./.exec(version)?.[1];
+
+/**
+ * A recording made against a node of another protocol line than this replay's libraries: a
+ * node-5.2.0 recording under @aztec-labs/* 6.x, say. Its answers are in a layout these schemas do
+ * not read, so it is refused whole, here, instead of failing inside the first header it decodes.
+ * The v5 corpus is replayed by the pinned v5 runtime (lib_historical_replay.sh), not by this one.
+ */
+export class FixtureFromAnotherProtocol extends Error {
+  readonly kind = 'replay-fixture-another-protocol' as const;
+  readonly source: string;
+  readonly nodeVersion: string;
+  readonly runtimeLibsVersion: string;
+
+  constructor(source: string, nodeVersion: string, runtimeLibsVersion: string) {
+    super(`the recording ${source} was made against a node ${nodeVersion}, and this replay decodes with `
+      + `@aztec-labs/* ${runtimeLibsVersion}: another protocol line, whose answers these schemas do not `
+      + `read. REFUSED before decoding any of it; replay it with the runtime of its own line.`);
+    this.name = 'FixtureFromAnotherProtocol';
+    this.source = source;
+    this.nodeVersion = nodeVersion;
+    this.runtimeLibsVersion = runtimeLibsVersion;
+  }
 }
 
 /**

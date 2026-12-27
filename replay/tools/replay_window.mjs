@@ -15,6 +15,8 @@
 
 import {
   createReplayNodeClient,
+  probeProtocolVersion,
+  protocolVersionLine,
   encodeReplayInputs,
   replayReplayableWindow,
 } from '../src/index.ts';
@@ -36,6 +38,9 @@ if (!modulePath) {
 }
 
 const client = createReplayNodeClient({ url });
+// The node's protocol against the pin, stated once and never a refusal (node_client.ts
+// `probeProtocolVersion`): an alert reads the line; each transaction still decides by its own checks.
+console.error(protocolVersionLine(await probeProtocolVersion(url)));
 const host = await createNodeAvmHost(modulePath);
 
 const report = await replayReplayableWindow(client, host, client, encodeReplayInputs, {

@@ -80,6 +80,8 @@ import { CtWriter, ContractSourceMap, instantiateCtWriter, resolveTracingConfig,
 import { artifactLoaders, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
 import { COMPONENTS_VERSION_FIELDS } from '../src/pinned_protocol_version.ts';
+import { installedAztecLibsVersion } from '../src/runtime_libs.ts';
+import { probeProtocolVersion, protocolVersionLine } from '../src/node_client.ts';
 import { artifactReportEntryFor, sourcesDocumentFor, refusalFactsOf, REFUSAL_FACTS_PREFIX } from './capture_outputs.mjs';
 import { runtimeIdentity } from './runtime_identity.mjs';
 import { createNodeAvmHost } from './node_avm_host.ts';
@@ -225,9 +227,13 @@ let client;
 let txHash;
 let sink;
 let url;
+// LIVE ONLY: what the node says about its protocol, against the pin. Stated (stderr line, report,
+// a capture's provenance) and never a refusal: each transaction still decides by its own checks.
+let protocolVersion = null;
 
 if (fixturePath) {
-  const fixture = loadSettledFixture(JSON.parse(await readFile(fixturePath, 'utf8')), fixturePath);
+  const fixture = loadSettledFixture(JSON.parse(await readFile(fixturePath, 'utf8')), fixturePath,
+    { runtimeLibsVersion: installedAztecLibsVersion() });
   // Use the same hash/decompression setup as live body-store reads, including
   // the WASM fallback with no network or pre-existing proving CRS cache.
   await initializeReplayCrypto();
@@ -253,6 +259,12 @@ if (fixturePath) {
       bodyStoreArg || bodyFile
         ? bodyStoreFetch(counted, (key) => resolveBody(key, fetchBody)) : counted, sink),
   });
+  // A body from the node decodes its compressed proof through bb.js too, so crypto is initialised
+  // here as in fixture mode; before, a live run without --body-store died decoding the body
+  // ("First call BarretenbergSync.initSingleton()"), found by test_v6_floor V6.
+  await initializeReplayCrypto();
+  protocolVersion = await probeProtocolVersion(url);
+  console.error(protocolVersionLine(protocolVersion));
   txHash = arg('tx');
   if (!txHash) {
     // Walk back from the tip for a transaction whose BODY the node still serves. The horizon is a
@@ -544,6 +556,8 @@ const report = {
   ...(control === undefined ? {} : { control }),
   // Which revision of this runtime made the decisions below (binding, pin, admission).
   runtime: runtimeIdentity(),
+  // Live runs: the node's protocol headers against the pin (`status` match / differs / unverified).
+  ...(protocolVersion === null ? {} : { protocolVersion }),
   txHash: settled.txHash,
   l2BlockNumber: settled.l2BlockNumber,
   preStateReadAt: settled.l2BlockNumber - 1,
@@ -704,8 +718,14 @@ async function writeCapture(report, refusal) {
       },
       versionHeaders: {
         onBatchPost: sink.batchHeaders,
-        onSingleObjectPost: {},
-        note: 'onBatchPost is what upstream\'s client SAW. This capture does not take the un-batched '
+        // Keyed by HEADER NAME (x-aztec-<field, lowercased>), as onBatchPost is and as the
+        // player (`fixtureFetch`) reads them back.
+        onSingleObjectPost: Object.fromEntries(Object.entries(protocolVersion?.node ?? {})
+          .map(([field, value]) => [`x-aztec-${field.toLowerCase()}`, value])),
+        ...(protocolVersion === null ? {} : { protocolVersion }),
+        note: 'onSingleObjectPost is one aztec_getNodeInfo asked as a single-object POST (probeProtocolVersion), '
+          + 'and protocolVersion compares it with the pin; a difference is recorded, not refused. '
+          + 'onBatchPost is what upstream\'s client SAW. This capture does not take the un-batched '
           + 'reconstruction L1\'s does — see pins.json live_chain: the proxy strips the headers on '
           + 'the batch POST upstream always sends, which is measured there and not re-measured here.',
       },

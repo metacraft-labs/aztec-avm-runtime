@@ -3196,6 +3196,28 @@ verify-l2-roots: materialize-historical-replay
 verify-l2-routes: materialize-historical-replay
     @verification/verify_state_route_decided_on_measurement.sh
 
+# THE v6 FLOOR (2026-12-27). The floors above run the pinned v5 runtime over the v5 corpus (the
+# operator's decision of 2026-11-26, lib_historical_replay.sh); this one runs THE WORKING TREE's
+# replay (@aztec-labs/* 6.x) over recordings of the current chains: a testnet and a mainnet
+# transaction replay with every effect matching and every state answer proven, every v5 recording
+# is refused by name on load, and the protocol pin agrees with pins.json and with this install's
+# own producers. Offline. Run it in the dev shell (its node is CI's).
+verify-v6-floor:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    : "${AVM_WASM_PATH:?verify-v6-floor: AVM_WASM_PATH must name the AVM module}"
+    rc=0
+    node verification/test_v6_floor.mjs || rc=1
+    node verification/test_v6_floor.mjs --mutate || rc=1
+    node verification/test_witness_root_check.mjs || rc=1
+    node verification/test_witness_proof_edges.mjs || rc=1
+    exit $rc
+
+# The v6 floor's LIVE half: both networks' protocol headers against the pin (network). Red when a
+# network upgraded to a protocol this runtime is not pinned to; a replay refuses nothing for it.
+verify-v6-floor-live:
+    @node verification/verify_protocol_pin_matches_live_nodes.mjs
+
 verify-l2: materialize-historical-replay
     #!/usr/bin/env bash
     set -uo pipefail

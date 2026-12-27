@@ -261,6 +261,11 @@
       "l2ProtocolContractsHash": "0x2c075866eafc88a1f6f9addc7e337c6e64e45d1cb7fd7c0d612ebcec72aab2ca",
       "l2CircuitsVkTreeRoot": "0x2b3b6ea4412b9c8f6457a37f91a2870306f8641e07e16a49b68bda6f8bc02892"
     },
+    "protocol_version_v6": {
+      "_comment": "The v6 working tree's pin (replay/src/pinned_protocol_version.ts carries it as literals). Measured 2026-12-27: both dRPC networks (aztec-testnet, aztec-mainnet; nodeVersion 6.2.0) send these two x-aztec-* headers on a single-object aztec_getNodeInfo POST (the method the client uses; node_getNodeInfo answered the same headers when first measured), and the installed @aztec-labs/* 6.0.0 producers derive the same pair (protocolContractsHash, getVKTreeRoot()). `protocol_version` above stays the v5 pair for the v5 floors. A difference turns the v6 floor red and refuses no replay.",
+      "l2ProtocolContractsHash": "0x0f54271c52865841a77aaa66036eed901aff22fdce9f08e123ec8b205c9854d7",
+      "l2CircuitsVkTreeRoot": "0x22fff5de6ce590153df4468f7f0b152188a803d91b3c9c648b91d93d5913f219"
+    },
     "protocol_version_derivation": {
       "l2ProtocolContractsHash": "protocolContractsHash from @aztec/protocol-contracts",
       "l2CircuitsVkTreeRoot": "getVKTreeRoot() from @aztec/noir-protocol-circuits-types/vk-tree",

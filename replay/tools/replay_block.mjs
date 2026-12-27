@@ -40,6 +40,8 @@ import { boundedJsonRpcFetch } from '../src/bounded_rpc_fetch.ts';
 import { parseBudgetSeconds, parseBlockBudgetSeconds,
   INTRA_BLOCK_CONTROLS,
   createReplayNodeClient,
+  probeProtocolVersion,
+  protocolVersionLine,
   readReplayableWindow,
 } from '../src/index.ts';
 import { createNodeAvmHost } from './node_avm_host.ts';
@@ -92,6 +94,9 @@ if (blocks.length === 0 || blocks.some((b) => !Number.isInteger(b) || b < 1)) {
 }
 
 const client = createReplayNodeClient({ url });
+// The node's protocol against the pin, stated once and never a refusal (node_client.ts
+// `probeProtocolVersion`): an alert reads the line; each transaction still decides by its own checks.
+console.error(protocolVersionLine(await probeProtocolVersion(url)));
 const host = await createNodeAvmHost(modulePath);
 const window = await readReplayableWindow(client);
 

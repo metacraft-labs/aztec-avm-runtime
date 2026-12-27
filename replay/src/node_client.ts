@@ -151,10 +151,11 @@ export class ProtocolVersionMismatch extends Error {
   constructor(url: string, field: string, expected: string, actual: string, cause: unknown) {
     super(
       `the Aztec node at ${url} is not speaking the pinned protocol: ${field} is ${actual} and `
-        + `pins.json (live_chain.protocol_version, network ${PINNED_NETWORK}) pins ${expected}. `
-        + `REFUSING rather than continuing: a node one protocol revision away returns well-formed `
-        + `blocks and bytecode the AVM will execute, and the divergence surfaces later as a fact `
-        + `about this runtime instead of a fact about the node.`,
+        + `the pin (replay/src/pinned_protocol_version.ts, network ${PINNED_NETWORK}) is ${expected}. `
+        + `This is the STRICT check a floor runs (assertProtocolVersion), and it fails: a node one `
+        + `protocol revision away returns well-formed blocks and bytecode the AVM will execute, and `
+        + `the divergence would surface later as a fact about this runtime. A replay does not refuse `
+        + `for it (probeProtocolVersion states it instead).`,
       { cause },
     );
     this.name = 'ProtocolVersionMismatch';
@@ -336,7 +337,15 @@ export function createReplayNodeClient(options: ReplayNodeClientOptions): Replay
   // its meaning exactly: upstream documents the field as "expected component versions
   // checked against response headers", which is the same `getVersioningResponseHandler`
   // wiring the comment above describes. The check did not go away in the rename.
-  const raw: AztecNode = createAztecNodeClient(url, { versions: expected, fetch: wrappedFetch });
+  //
+  // A DIFFERENT PROTOCOL VERSION NO LONGER REFUSES A CALL (2026-12-27). Networks upgrade without
+  // notice; refusing every call on a version difference would stop recording for every transaction,
+  // although each transaction's own checks (matching effects, the witness proofs) decide it
+  // correctly. So upstream is given NO expectation and checks nothing per call; the headers are
+  // still captured (`observedVersionHeaders`), `probeProtocolVersion` reports the difference once per
+  // run for a log line and a recording's provenance, and the strict comparison is
+  // `assertProtocolVersion`, which a FLOOR calls and which turns it red.
+  const raw: AztecNode = createAztecNodeClient(url, { versions: {}, fetch: wrappedFetch });
 
   const classify = (err: unknown): never => {
     const own = unwrapOwnRefusal(err);
@@ -414,6 +423,15 @@ export function createReplayNodeClient(options: ReplayNodeClientOptions): Replay
           undefined,
         );
       }
+      // Upstream checks nothing per call any more (see `createAztecNodeClient` above), so the
+      // comparison is made here.
+      for (const field of declared) {
+        const want = String(expected[field]);
+        const got = observed[field];
+        if (got !== undefined && got.toLowerCase() !== want.toLowerCase()) {
+          throw new ProtocolVersionMismatch(url, field, want, got, undefined);
+        }
+      }
       return { ...observed };
     },
 
@@ -463,3 +481,72 @@ export function createUnguardedNodeClientForControls(
  * instead of L2 discovering it. It costs nothing at run time; `erasableSyntaxOnly` erases it.
  */
 export type ReplayClientIsAWitnessSource = AssertReplayClientIsAWitnessSource<ReplayNodeClient>;
+
+// ---------------------------------------------------------------------------------------------
+// The protocol version, reported and never refused
+// ---------------------------------------------------------------------------------------------
+
+/** What one node said about its protocol, against the pin. */
+export type ProtocolVersionReport = {
+  readonly url: string;
+  /** `match`: every pinned field the node sent agrees; `differs`: one or more do not; `unverified`:
+   *  the node sent none of them (or could not be asked). Only `differs` is a fact against the pin. */
+  readonly status: 'match' | 'differs' | 'unverified';
+  readonly pinned: Readonly<Record<string, string>>;
+  readonly node: ObservedVersionHeaders;
+  readonly differing: readonly ComponentsVersionField[];
+  readonly nodeVersion?: string;
+  readonly error?: string;
+};
+
+/**
+ * Ask the node ONCE, as a single-object JSON-RPC POST (`aztec_getNodeInfo`, the method the client itself uses), for its `x-aztec-*`
+ * version headers, and compare them with the pin. Single-object on purpose: upstream's client sends
+ * batch POSTs, and the dRPC proxies drop these headers on a batch (measured 2026-12-27: both
+ * networks send all five on a single-object POST).
+ *
+ * NEVER THROWS, AND A DIFFERENCE IS NOT A REFUSAL: a follower states it (`protocolVersionLine`, the
+ * recording's provenance) and goes on, each transaction still deciding by its own checks. A floor
+ * that must go red on a difference uses `assertProtocolVersion` or this report's `status`.
+ */
+export async function probeProtocolVersion(
+  url: string,
+  fetchImpl: typeof fetch = fetch,
+  pinned: Partial<ComponentsVersions> = PINNED_PROTOCOL_VERSION,
+): Promise<ProtocolVersionReport> {
+  const want = Object.fromEntries(Object.entries(pinned).filter(([, v]) => v !== undefined)
+    .map(([k, v]) => [k, String(v)])) as Record<string, string>;
+  const node: ObservedVersionHeaders = {};
+  let nodeVersion: string | undefined;
+  try {
+    const res = await fetchImpl(url, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'aztec_getNodeInfo', params: [] }),
+      signal: AbortSignal.timeout(60_000),
+    });
+    if (!res.ok) {
+      return { url, status: 'unverified', pinned: want, node, differing: [], error: `HTTP ${res.status}` };
+    }
+    for (const field of COMPONENTS_VERSION_FIELDS) {
+      const v = res.headers.get(`x-aztec-${field.toLowerCase()}`);
+      if (v !== null) node[field] = v;
+    }
+    const body = (await res.json()) as { result?: { nodeVersion?: unknown } };
+    if (typeof body?.result?.nodeVersion === 'string') nodeVersion = body.result.nodeVersion;
+  } catch (err) {
+    return { url, status: 'unverified', pinned: want, node, differing: [],
+      error: err instanceof Error ? err.message.split('\n')[0]! : String(err) };
+  }
+  const declared = COMPONENTS_VERSION_FIELDS.filter((f) => want[f] !== undefined);
+  const differing = declared.filter((f) => node[f] !== undefined && node[f]!.toLowerCase() !== want[f]!.toLowerCase());
+  const status = differing.length > 0 ? 'differs' : declared.some((f) => node[f] !== undefined) ? 'match' : 'unverified';
+  return { url, status, pinned: want, node, differing, ...(nodeVersion === undefined ? {} : { nodeVersion }) };
+}
+
+/** One line an alert can match: `replay-protocol-version status=<match|differs|unverified> …`. */
+export function protocolVersionLine(r: ProtocolVersionReport): string {
+  const fields = Object.keys(r.pinned).map((f) => `${f}=${r.node[f as ComponentsVersionField] ?? '-'}${
+    r.differing.includes(f as ComponentsVersionField) ? `(pinned ${r.pinned[f]})` : ''}`);
+  return `replay-protocol-version status=${r.status} url=${r.url} nodeVersion=${r.nodeVersion ?? '-'} ${fields.join(' ')}`
+    + (r.error === undefined ? '' : ` error=${JSON.stringify(r.error)}`);
+}
