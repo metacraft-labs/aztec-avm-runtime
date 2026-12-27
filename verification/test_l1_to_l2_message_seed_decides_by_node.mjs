@@ -31,6 +31,17 @@
 //   9-12. through replaySettledTransaction with a fake module: confirmed -> seeded, revertCode 0;
 //      no witness source -> ReadUnanswerable; unconfirmed hash -> NotConfirmed; a module without
 //      the overlay -> ReadUnanswerable.
+//   13-16. THE PROOF: a witness without a path -> no-path; a path of the wrong height -> no-path;
+//      one path element changed -> root-mismatch; a true path against another block's root ->
+//      root-mismatch. Nothing is seeded in any of them.
+//   17. an index past the tree (2^36 + i) is refused without asking the node.
+//   18. a node that answers a read at 2^32 + i with leaf i's true path is refused (root-mismatch):
+//      the path is walked on all of the index's bits, not on a 32-bit number.
+//
+// THE NODE'S PATHS ARE REAL. The stand-in answers from one sparse 36-level tree (poseidon2 with
+// the MERKLE_HASH separator, as the chain's) that holds every leaf an arm uses; its root is the
+// settling block's root. The end-to-end proof over a real mainnet witness is
+// test_l1_to_l2_message_root_check.mjs.
 //
 // MUTATIONS each of these arms is meant to kill: dropping the index comparison (arm 3), treating a
 // missing witness as "absent" (arms 2 and 4), skipping the zero check (arm 5), accepting an
@@ -50,21 +61,61 @@ const {
   emptyL1ToL2Seed, L1ToL2MessageNotConfirmed,
 } = seedMod;
 
+import { createRequire } from 'node:module';
+const req = createRequire(join(root, 'replay/package.json'));
+const imp = (m) => import(pathToFileURL(req.resolve(m)).href);
+const { Fr } = await imp('@aztec-labs/foundation/curves/bn254');
+const { makePoseidonMerkleHash } = await imp('@aztec-labs/foundation/trees');
+const { DomainSeparator, L1_TO_L2_MSG_TREE_HEIGHT } = await imp('@aztec-labs/constants');
+
+/** A sparse tree of the L1->L2 tree's height over `entries` ([index, hash hex]): its root and paths. */
+async function sparseTree(entries) {
+  const H = makePoseidonMerkleHash(DomainSeparator.MERKLE_HASH);
+  const zero = [Fr.ZERO.toBuffer()];
+  for (let l = 0; l < L1_TO_L2_MSG_TREE_HEIGHT; l++) zero.push(Buffer.from(await H(zero[l], zero[l])));
+  const levels = [new Map(entries.map(([i, h]) => [BigInt(i), Fr.fromHexString(h).toBuffer()]))];
+  for (let l = 0; l < L1_TO_L2_MSG_TREE_HEIGHT; l++) {
+    const up = new Map();
+    for (const i of levels[l].keys()) {
+      const p = i >> 1n;
+      if (up.has(p)) continue;
+      up.set(p, Buffer.from(await H(levels[l].get(2n * p) ?? zero[l], levels[l].get(2n * p + 1n) ?? zero[l])));
+    }
+    levels.push(up);
+  }
+  const pathOf = (index) => {
+    const path = [];
+    let i = BigInt(index);
+    for (let l = 0; l < L1_TO_L2_MSG_TREE_HEIGHT; l++, i >>= 1n) path.push(levels[l].get(i ^ 1n) ?? zero[l]);
+    return path;
+  };
+  return { root: Fr.fromBuffer(levels[L1_TO_L2_MSG_TREE_HEIGHT].get(0n)), pathOf };
+}
+/** The shape the node client's zod gives a sibling path. */
+const pathObject = (elements) => ({ toBufferArray: () => elements.map((e) => Buffer.from(e)) });
+
 const TX = { txHash: '0x1a6bad634ce717dff304f440939fb5383d336bb585599ed70f1e6c9942ebe296', l2BlockNumber: 70520 };
-const SETTLING = 70520;
+const SETTLING_BLOCK = 70520;
 const INDEX = 6970n;
 const HASH = '0x' + '00'.repeat(1) + '1f'.repeat(31);
 const FLIPPED = '0x' + '00'.repeat(1) + '1f'.repeat(30) + '1e';
+const h = (n) => '0x' + n.toString(16).padStart(64, '0');
+// Every leaf an arm uses: HASH at the tested index and at the next (arm 3), and arm 8's three.
+const TREE = await sparseTree([[INDEX, HASH], [INDEX + 1n, HASH], [9n, h(9)], [2n, h(2)], [5n, h(5)]]);
+const SETTLING = { block: SETTLING_BLOCK, l1ToL2MessageTreeRoot: TREE.root };
 
-/** The node, played back: hash -> index. Counts calls and records the block each was asked at. */
-const nodeAnswering = (table) => {
+/**
+ * The node, played back: hash -> index, with that index's path in TREE. Counts calls and records
+ * the block each was asked at. `pathFor` replaces the path (an arm's damaged or missing one).
+ */
+const nodeAnswering = (table, pathFor = (index) => pathObject(TREE.pathOf(index))) => {
   const calls = [];
   return {
     calls,
     async getL1ToL2MessageMembershipWitness(block, msgHash) {
       calls.push({ block: Number(block), hash: msgHash.toString().toLowerCase() });
       const index = table[msgHash.toString().toLowerCase()];
-      return index === undefined ? undefined : [index, { path: [] }];
+      return index === undefined ? undefined : [index, pathFor(index)];
     },
   };
 };
@@ -83,10 +134,10 @@ await arm('1. confirmed at the tested index -> seeded once, at the settling bloc
   const seed = emptyL1ToL2Seed();
   assert.equal(await confirmL1ToL2MessageReads(node, SETTLING, TX, [read(INDEX, HASH)], seed), 1);
   assert.equal(node.calls.length, 1);
-  assert.equal(node.calls[0].block, SETTLING, 'asked at a block other than the settling block');
+  assert.equal(node.calls[0].block, SETTLING_BLOCK, 'asked at a block other than the settling block');
   const [s] = [...seed.values()];
   assert.deepEqual({ ...s, confirmedAtBlock: Number(s.confirmedAtBlock) },
-    { leafIndex: INDEX, msgHash: HASH, confirmedAtBlock: SETTLING });
+    { leafIndex: INDEX, msgHash: HASH, confirmedAtBlock: SETTLING_BLOCK });
   assert.equal(await confirmL1ToL2MessageReads(node, SETTLING, TX, [read(INDEX, HASH)], seed), 0);
   assert.equal(node.calls.length, 1, 'a decided read was asked again');
 });
@@ -164,7 +215,6 @@ await arm('7. the converged check', async () => {
 
 await arm('8. the seed is applied in ascending index order', async () => {
   const seed = emptyL1ToL2Seed();
-  const h = (n) => '0x' + n.toString(16).padStart(64, '0');
   const node = nodeAnswering({ [h(9)]: 9n, [h(2)]: 2n, [h(5)]: 5n });
   await confirmL1ToL2MessageReads(node, SETTLING, TX, [read(9n, h(9)), read(2n, h(2)), read(5n, h(5))], seed);
   const order = [];
@@ -185,7 +235,7 @@ const settled = {
   contracts: [],
   blockData: { header: { state: {
     partial: { noteHashTree: root0, nullifierTree: root0, publicDataTree: root0 },
-    l1ToL2MessageTree: root0,
+    l1ToL2MessageTree: { root: TREE.root },
   } } },
 };
 const stateSource = {
@@ -253,6 +303,62 @@ await arm('12. loop: a module without the overlay is refused as before', async (
   const e = await refusal(replaySettledTransaction(claimHost(false), stateSource, settled, encode,
     { l1ToL2MessageSource: nodeAnswering({ [HASH]: INDEX }) }));
   assert.equal(e?.name, 'L1ToL2MessageReadUnanswerable', `got ${e?.name}: ${e?.message}`);
+});
+
+// ---- The proof ----------------------------------------------------------------------------------
+const proofRefusal = async (node, settling = SETTLING) => {
+  const seed = emptyL1ToL2Seed();
+  const e = await refusal(confirmL1ToL2MessageReads(node, settling, TX, [read(INDEX, HASH)], seed));
+  assert.ok(e instanceof L1ToL2MessageNotConfirmed, `threw ${e?.name}: ${e?.message}`);
+  assert.equal(seed.size, 0, 'a refused read was seeded');
+  return e;
+};
+
+await arm('13. a witness without a path -> no-path, nothing seeded', async () => {
+  const e = await proofRefusal(nodeAnswering({ [HASH]: INDEX }, () => undefined));
+  assert.equal(e.reason, 'no-path');
+  assert.match(e.message, /no usable sibling path/);
+});
+
+await arm('14. a path one level short -> no-path', async () => {
+  const e = await proofRefusal(nodeAnswering({ [HASH]: INDEX }, (i) => pathObject(TREE.pathOf(i).slice(1))));
+  assert.equal(e.reason, 'no-path');
+});
+
+await arm('15. one path element changed -> root-mismatch', async () => {
+  const damaged = (i) => {
+    const p = TREE.pathOf(i).map((b) => Buffer.from(b));
+    p[17][31] ^= 1;
+    return pathObject(p);
+  };
+  const e = await proofRefusal(nodeAnswering({ [HASH]: INDEX }, damaged));
+  assert.equal(e.reason, 'root-mismatch');
+  assert.match(e.message, /does not rebuild/);
+});
+
+await arm('16. a true path against another block\'s root -> root-mismatch', async () => {
+  const other = await sparseTree([[INDEX, HASH]]);
+  const e = await proofRefusal(nodeAnswering({ [HASH]: INDEX }), { block: SETTLING_BLOCK, l1ToL2MessageTreeRoot: other.root });
+  assert.equal(e.reason, 'root-mismatch');
+});
+
+await arm('17. an index past the tree is refused without asking the node', async () => {
+  const node = nodeAnswering({ [HASH]: INDEX });
+  const seed = emptyL1ToL2Seed();
+  const past = (1n << 36n) + INDEX;
+  const e = await refusal(confirmL1ToL2MessageReads(node, SETTLING, TX, [read(past, HASH)], seed));
+  assert.equal(e?.reason, 'index-out-of-range', `got ${e?.reason}: ${e?.message}`);
+  assert.equal(node.calls.length, 0, 'the node was asked about an index outside the tree');
+  assert.equal(seed.size, 0);
+});
+
+await arm('18. leaf i\'s true path offered for index 2^32 + i is refused', async () => {
+  const high = (1n << 32n) + INDEX;
+  const lying = nodeAnswering({ [HASH]: high }, () => pathObject(TREE.pathOf(INDEX)));
+  const seed = emptyL1ToL2Seed();
+  const e = await refusal(confirmL1ToL2MessageReads(lying, SETTLING, TX, [read(high, HASH)], seed));
+  assert.equal(e?.reason, 'root-mismatch', `got ${e?.reason}: ${e?.message}`);
+  assert.equal(seed.size, 0);
 });
 
 console.log(failed === 0 ? 'test_l1_to_l2_message_seed_decides_by_node: all arms pass'

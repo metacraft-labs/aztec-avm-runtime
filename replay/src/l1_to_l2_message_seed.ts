@@ -19,9 +19,24 @@
 // asking at the SETTLING block (not its parent, unlike every other read) is the same question the
 // transaction asked.
 //
+// THE PROOF. The node's witness is `[index, siblingPath]`. The hash is seeded only when the path
+// from (hash, index) rebuilds the SETTLING block's own `l1ToL2MessageTree.root` (its header's
+// `state.l1ToL2MessageTree`; poseidon2 with the `MERKLE_HASH` separator, 36 levels). The settling
+// block and not its parent, for the reason above: the tree the transaction saw is the tree at the
+// end of its own block. So the node's index is not trusted, it is proven against the header; a
+// witness without a usable path is refused, never taken on trust. An index outside the tree's
+// 2^36 leaves is refused before the node is asked, and the path is walked on the index's bits as a
+// bigint: upstream's `computeRootFromSiblingPath` walks a 32-bit number, which would prove leaf i
+// for an index 2^32 + i.
+//
+// WHAT THE PROOF IS RELATIVE TO. The root is the settling header's as the node served it
+// (`getBlockData`); nothing here binds that header to the archive tree or to Ethereum yet. So a
+// node that lies consistently about a header and a witness is not caught here: that is the
+// verification layer's job, not this file's.
+//
 // THE DECISION, and it is deliberately one-sided:
-//   * the node's witness at the settling block names exactly the recorded index -> seed the hash at
-//     that index and let the next round run;
+//   * the node's witness at the settling block names exactly the recorded index, and its path
+//     rebuilds the settling block's root -> seed the hash at that index and let the next round run;
 //   * anything else -> `L1ToL2MessageNotConfirmed`. That includes "no such message", so a
 //     transaction that legitimately tests a message that does not exist is refused rather than
 //     replayed: an unconfirmed "absent" and a wrong hash look the same to the node, and a refusal
@@ -31,6 +46,8 @@ import type { BlockNumber } from '@aztec-labs/foundation/branded-types';
 import { Fr } from '@aztec-labs/foundation/curves/bn254';
 import type { AztecNode } from '@aztec-labs/stdlib/interfaces/client';
 import { MerkleTreeId } from '@aztec-labs/stdlib/trees';
+import { DomainSeparator, L1_TO_L2_MSG_TREE_HEIGHT } from '@aztec-labs/constants';
+import { makePoseidonMerkleHash } from '@aztec-labs/foundation/trees';
 
 import { L1ToL2MessageReadUnanswerable } from './historical_state.ts';
 import { exactLeafIndex } from './leaf_index.ts';
@@ -74,6 +91,12 @@ export const NOT_CONFIRMED_REASONS = [
   'no-witness',
   'index-mismatch',
   'zero-hash',
+  /** The witness carries no sibling path of the tree's height. */
+  'no-path',
+  /** The path does not rebuild the settling block's L1->L2 root. */
+  'root-mismatch',
+  /** The read's index is outside the tree (2^36 leaves); the node is not asked. */
+  'index-out-of-range',
 ] as const;
 export type NotConfirmedReason = (typeof NOT_CONFIRMED_REASONS)[number];
 
@@ -104,7 +127,13 @@ export class L1ToL2MessageNotConfirmed extends Error {
       ? 'the node has no such message at that block'
       : reason === 'index-mismatch'
         ? `the node places that hash at leaf index ${witnessIndex}, not ${read.leafIndex}`
-        : 'the hash is zero, which an empty leaf also is';
+        : reason === 'no-path'
+          ? 'the node\'s witness carries no usable sibling path, so it cannot be proven'
+          : reason === 'root-mismatch'
+            ? 'the node\'s sibling path does not rebuild that block\'s L1->L2 message tree root'
+            : reason === 'index-out-of-range'
+              ? `the index is outside the tree's 2^${L1_TO_L2_MSG_TREE_HEIGHT} leaves`
+            : 'the hash is zero, which an empty leaf also is';
     super(
       `transaction ${txHash} (block ${l2BlockNumber}) checked L1->L2 message ${read.msgHash} at leaf `
         + `index ${read.leafIndex}, and ${why}. An unconfirmed read is REFUSED rather than answered "absent": `
@@ -205,15 +234,53 @@ export function applyL1ToL2Seed(instance: Pick<L1ToL2MessageCapableInstance, 'se
   for (const s of ordered) instance.seedL1ToL2Message(s.leafIndex, Fr.fromHexString(s.msgHash));
 }
 
+/** The settling block, and the root of its L1->L2 tree from its own header: what a witness must prove. */
+export type L1ToL2SettlingState = {
+  readonly block: BlockNumber;
+  /** `header.state.l1ToL2MessageTree.root` of `block`. */
+  readonly l1ToL2MessageTreeRoot: Fr | string | { toString(): string };
+};
+
+const merkleHash = makePoseidonMerkleHash(DomainSeparator.MERKLE_HASH);
+
+/** The sibling path's elements, when the witness carries one of the tree's height; else `undefined`. */
+function siblingPathOf(witnessPath: unknown): Buffer[] | undefined {
+  const p = witnessPath as { toBufferArray?: () => Buffer[] } | undefined;
+  if (typeof p?.toBufferArray !== 'function') return undefined;
+  const elements = p.toBufferArray();
+  return elements.length === L1_TO_L2_MSG_TREE_HEIGHT && elements.every((e) => e.length === 32) ? elements : undefined;
+}
+
+/** The tree's leaf count. An index at or past it is no leaf of the tree. */
+const L1_TO_L2_LEAVES = 1n << BigInt(L1_TO_L2_MSG_TREE_HEIGHT);
+
+/**
+ * True when (hash, index, path) rebuilds `root`. The index's bits are walked as a bigint, level by
+ * level (bit set: the sibling is on the left), so no index is truncated. Exported for the tests.
+ */
+export async function l1ToL2PathProves(
+  msgHash: string, index: bigint, path: Buffer[], root: Fr | string | { toString(): string },
+): Promise<boolean> {
+  if (index < 0n || index >= L1_TO_L2_LEAVES || path.length !== L1_TO_L2_MSG_TREE_HEIGHT) return false;
+  let node: Buffer = Fr.fromHexString(msgHash).toBuffer();
+  for (let level = 0; level < L1_TO_L2_MSG_TREE_HEIGHT; level++) {
+    const sibling = path[level]!;
+    const onRight = ((index >> BigInt(level)) & 1n) === 1n;
+    node = Buffer.from(onRight ? await merkleHash(sibling, node) : await merkleHash(node, sibling));
+  }
+  return Fr.fromBuffer(node).equals(Fr.fromHexString(root.toString()));
+}
+
 /**
  * Decides every read of a round that the seed does not hold yet. Returns how many leaves it added.
  *
- * Throws `L1ToL2MessageNotConfirmed` on the first read the node does not confirm. A read the seed
- * already holds is not asked again.
+ * Throws `L1ToL2MessageNotConfirmed` on the first read the node does not confirm, at the tested
+ * index, with a path that rebuilds the settling block's root. A read the seed already holds is not
+ * asked again.
  */
 export async function confirmL1ToL2MessageReads(
   source: L1ToL2MessageWitnessSource,
-  settlingBlock: BlockNumber,
+  settling: L1ToL2SettlingState,
   tx: { txHash: string; l2BlockNumber: number },
   reads: readonly L1ToL2MessageRead[],
   seed: L1ToL2Seed,
@@ -238,17 +305,30 @@ export async function confirmL1ToL2MessageReads(
       refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'zero-hash'));
       continue;
     }
-    const witness = await source.getL1ToL2MessageMembershipWitness(settlingBlock, Fr.fromHexString(read.msgHash));
+    if (read.leafIndex >= L1_TO_L2_LEAVES) {
+      refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'index-out-of-range'));
+      continue;
+    }
+    const witness = await source.getL1ToL2MessageMembershipWitness(settling.block, Fr.fromHexString(read.msgHash));
     if (witness === undefined) {
       refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'no-witness'));
       continue;
     }
-    const [witnessIndex] = witness;
+    const [witnessIndex, witnessPath] = witness;
     if (witnessIndex !== read.leafIndex) {
       refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'index-mismatch', witnessIndex));
       continue;
     }
-    seed.set(k, { leafIndex: read.leafIndex, msgHash: read.msgHash, confirmedAtBlock: settlingBlock });
+    const path = siblingPathOf(witnessPath);
+    if (path === undefined) {
+      refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'no-path', witnessIndex));
+      continue;
+    }
+    if (!(await l1ToL2PathProves(read.msgHash, read.leafIndex, path, settling.l1ToL2MessageTreeRoot))) {
+      refuse(new L1ToL2MessageNotConfirmed(tx.txHash, tx.l2BlockNumber, read, 'root-mismatch', witnessIndex));
+      continue;
+    }
+    seed.set(k, { leafIndex: read.leafIndex, msgHash: read.msgHash, confirmedAtBlock: settling.block });
     added += 1;
   }
   return added;

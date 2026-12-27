@@ -781,7 +781,12 @@ async function confirmRoundL1ToL2Reads(
   if (source === undefined || typeof instance.seedL1ToL2Message !== 'function') return 0;
   const raw = instance.l1ToL2MessageReads?.() ?? null;
   if (raw === null || raw.length === 0) return 0;
-  return confirmL1ToL2MessageReads(source, BlockNumber(settled.l2BlockNumber), settled,
+  // Proven against the SETTLING block's own L1->L2 root (see l1_to_l2_message_seed.ts).
+  const settling = {
+    block: BlockNumber(settled.l2BlockNumber),
+    l1ToL2MessageTreeRoot: settled.blockData.header.state.l1ToL2MessageTree.root,
+  };
+  return confirmL1ToL2MessageReads(source, settling, settled,
     decodeL1ToL2MessageReads(raw), seed.l1ToL2Messages, deferred);
 }
 
