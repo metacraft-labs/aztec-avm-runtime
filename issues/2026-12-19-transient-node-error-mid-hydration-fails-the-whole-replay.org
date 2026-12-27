@@ -1,0 +1,54 @@
+#+TITLE: One transient node error during hydration fails the whole replay, discarding every round already done
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: aztec-avm-runtime @ 7022c3d
+  :area: replay/src/node_client.ts, replay/src/replay_execution.ts
+  :END:
+
+* Observed
+
+  Mainnet tx 0x2e32f461… (block 89,269), replayed with the hydration bound at 64, had completed 20
+  rounds (688 s), each still converging, when one node request failed:
+
+  #+begin_example
+  replay: round 20 — 42 quer(y|ies) reported, 1 leaf/leaves seeded, 3 skipped, DISCOVERED 1 undeclared callee(s): 0x24184cd9…
+  NodeUnreachable: the Aztec node at https://aztec.drpc.org did not answer. This is NOT 'the transaction was not found' — nothing was found or not found, because no JSON-RPC response came back at all. Underlying failure: Error fetching from host https://aztec.drpc.org: TypeError: fetch failed
+  #+end_example
+
+  The replay ended there with `NodeUnreachable`. The 11 rows around it with the same shape
+  converged in 22 rounds, so this one was two rounds from an outcome. The node client is built on
+  upstream's `defaultFetch` "with no retries" (its `fetchImpl` default), and the hydration loop
+  does not retry a round.
+
+* Expected
+
+  Not specified. Proposed: a transport failure (`NodeUnreachable`, no JSON-RPC response at all)
+  during a hydration round is retried a bounded number of times, with backoff, before the replay is
+  refused. A JSON-RPC answer (`SettledTransactionNotFound`, `ProtocolVersionMismatch`) is never
+  retried: those are answers, and `node_client.ts`'s header requires the three refusals not to
+  collapse into one. The refusal after the retries are spent is still `NodeUnreachable`, by name.
+
+* Evidence
+
+  blocktracer's 20-row mainnet sample on high-mem-server (2026-12-19), `hdnc-probe.sh`: 1 of 20
+  rows ended this way. The node was aztec.drpc.org, a public endpoint. One occurrence is measured;
+  the rate on a long batch is not, and it should scale with the number of node calls, which the
+  64-round bound multiplies.
+
+* Suggested direction
+
+  Retry inside the fetch wrapper `node_client.ts` already installs (`wrappedFetch`): only when no
+  response came back, a few attempts with exponential backoff, each logged. That keeps the
+  refusal classes intact, and the loop and its rounds stay unchanged. The trade-off is time: a node
+  that is really down now costs the retry budget before the refusal. Retrying a whole round
+  instead would keep the transport untouched but re-simulate after every blip.
+
+* Related
+
+  - 2026-12-19-hydration-discovers-one-undeclared-callee-per-round.org: more rounds mean more node
+    calls, so fewer rounds also means fewer chances to hit this.
+  - aztec-avm-runtime 7022c3d (the hydration bound, 12 -> 64).
+  - First issues in this repository: there is no `issues/` history to search.

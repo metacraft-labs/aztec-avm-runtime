@@ -112,14 +112,26 @@
 // the state matched.
 
 import type { ExecutionStep } from '../../node-host/src/steps.ts';
-import type { ContractSourceMap } from '../../ct-host/src/source_map.ts';
+import type { ContractSourceMap, DebugInfoLike, SourceFile } from '../../ct-host/src/source_map.ts';
 import { NoirFrameTracker } from '../../ct-host/src/noir_frames.ts';
 import type { StepPosition } from '../../ct-host/src/abi.ts';
 
-import type { SourceCorroboration } from './artifact_resolution.ts';
+import {
+  SOURCE_LEVEL_BINDINGS,
+  admittedOf,
+  sourceLevelResolutions,
+  type ArtifactBinding,
+  type ArtifactPin,
+  type ArtifactResolution,
+  type BindingRefusal,
+  type ClassBinding,
+  type SourceCorroboration,
+} from './artifact_resolution.ts';
 import { PINNED_PROTOCOL_VERSION } from './pinned_protocol_version.ts';
+import { isAdmittedForDisplay } from './source_display_releases.ts';
 import type { SettledTransaction } from './settled_transaction.ts';
 import type { ReplayOutcome } from './replay_execution.ts';
+import type { ClassSource } from './class_recomputation.ts';
 
 // ---------------------------------------------------------------------------------------------
 // The metadata keys, declared once
@@ -234,6 +246,99 @@ export class ExecutedStepsUnusable extends Error {
   }
 }
 
+/**
+ * A contract source handed to {@link buildSettledRecording} whose debug information is not bound.
+ *
+ * Only a `rebuilt` or `pinned-package` source, with no binding refusal, may position steps. A
+ * source that is `unbound`, states no binding, or carries a refusal such as `debug-conflict` is
+ * refused before anything is written: positioning its steps would show debug information whose
+ * binding to the class was not established. Build the list with {@link contractSourcesFor}, which
+ * only ever returns bound sources.
+ */
+export class ContractSourceNotBound extends Error {
+  readonly kind = 'replay-contract-source-not-bound' as const;
+  readonly address: string;
+  readonly binding: unknown;
+  readonly bindingRefusal: unknown;
+
+  constructor(address: string, binding: unknown, bindingRefusal: unknown) {
+    super(
+      `refusing to position the steps of contract ${address}: its source has `
+        + `binding=${binding === undefined ? 'missing' : String(binding)}`
+        + (bindingRefusal === null ? '' : ` and refusal=${bindingRefusal === undefined ? 'missing' : String(bindingRefusal)}`)
+        + `. Only a source whose binding is one of ${SOURCE_LEVEL_BINDINGS.join(', ')}, with no `
+        + 'refusal, may be recorded at source level; build the source list with contractSourcesFor.',
+    );
+    this.name = 'ContractSourceNotBound';
+    this.address = address;
+    this.binding = binding;
+    this.bindingRefusal = bindingRefusal;
+  }
+}
+
+/**
+ * A bound contract source handed to {@link buildSettledRecording} whose pin is not on the
+ * source-display list (`source_display_releases.ts`).
+ *
+ * Only a class whose resolution states `binding: 'pinned-package'` with a pin exactly equal to a
+ * listed release may carry Noir function names, source paths and lines into a recording (SEC-962).
+ * A bound class from any other release is recorded with the recorder's own frames only. Build the
+ * list with {@link contractSourcesFor}, which leaves such a class out, so that its paths are never
+ * interned into the writer either; reaching this refusal means a source list was built by hand.
+ */
+export class ContractSourceNotAdmitted extends Error {
+  readonly kind = 'replay-contract-source-not-admitted' as const;
+  readonly address: string;
+
+  constructor(address: string) {
+    super(
+      `refusing to position the steps of contract ${address}: its source is bound but its pin is `
+        + 'not a release on the source-display list, so its debug information may not be recorded. '
+        + 'Build the source list with contractSourcesFor, which records such a class at the '
+        + 'bytecode level.',
+    );
+    this.name = 'ContractSourceNotAdmitted';
+    this.address = address;
+  }
+}
+
+/**
+ * The two records of a class's admission handed to {@link buildSettledRecording} disagree: a class
+ * recorded as admitted (`ClassBinding.admitted`) without its source, or a source for a class whose
+ * binding records it as not admitted. Writing either would put an `admitted=` in the container that
+ * contradicts the Noir names beside it; refused before anything is written.
+ */
+export class AdmissionRecordsDisagree extends Error {
+  readonly kind = 'replay-admission-records-disagree' as const;
+  readonly address: string;
+
+  constructor(address: string, what: string) {
+    super(`contract ${address} ${what}; build the sources with contractSourcesFor and the bindings `
+      + 'with classBindingsFor over the same resolutions.');
+    this.name = 'AdmissionRecordsDisagree';
+    this.address = address;
+  }
+}
+
+/**
+ * The resolutions whose debug information a recording may carry: source level
+ * ({@link sourceLevelResolutions}) AND admitted by the source-display list
+ * ({@link isAdmittedForDisplay}). The session rung, the source maps and so the container's path
+ * table are decided over these and nothing wider.
+ */
+export function admittedForRecording<R extends ArtifactResolution>(resolutions: readonly R[]): R[] {
+  return resolutions.filter(admittedOf);
+}
+
+/** Whether a contract source may position steps: a source-level binding and no refusal. */
+export function isBoundContractSource(source: {
+  readonly binding?: unknown;
+  readonly bindingRefusal?: unknown;
+}): boolean {
+  return (SOURCE_LEVEL_BINDINGS as readonly unknown[]).includes(source.binding)
+    && source.bindingRefusal === null;
+}
+
 // ---------------------------------------------------------------------------------------------
 // The writer, structurally
 // ---------------------------------------------------------------------------------------------
@@ -298,10 +403,94 @@ export interface ResolvedContractSource {
   readonly map: ContractSourceMap;
   /** `artifact_resolution.ts`'s `reason` — the three checks and what they compared. */
   readonly proof: string;
-  /** Whether one distributor attests the source text, or two. See `SOURCE_CORROBORATION`. */
+  /** Whether one source type attests the source text, or two. See `SOURCE_CORROBORATION`. */
   readonly corroboration: SourceCorroboration;
+  /**
+   * What the debug information is bound to. `buildSettledRecording` refuses any source whose
+   * binding is not a source-level one ({@link ContractSourceNotBound}).
+   */
+  readonly binding: ArtifactBinding;
+  /** `null` for a source that may be recorded; any refusal makes `buildSettledRecording` refuse it. */
+  readonly bindingRefusal: BindingRefusal | null;
+  /** The lockfile pin for `pinned-package`, copied from the resolution; written into the container. */
+  readonly pin: ArtifactPin | null;
   /** `npm:@aztec/protocol-contracts@… FeeJuice`, for the provenance record. */
   readonly origin: string;
+  /**
+   * The admission the resolver recorded (`artifact_resolution.ts` `admittedOf`), copied, never
+   * re-derived; the container's `admitted=` is written from it.
+   */
+  readonly admitted: boolean;
+}
+
+/**
+ * The source maps a recording is built with: one per class whose debug information is bound AND
+ * admitted by the source-display list ({@link admittedForRecording}).
+ *
+ * An `unbound` class (an explorer's artifact alone, or a `debug-conflict`) gets NO map, so its steps
+ * carry no source position and its rung stays at the bytecode level; its bytecode is still proved.
+ * A bound class whose pin is not a listed release gets no map either, and `makeMap` is never called
+ * for it, so none of its source paths is interned into the writer.
+ * `makeMap` builds the map over the artifact's own `debug_symbols` and `file_map`, interning into
+ * the session's writer; it is injected because the map needs an open writer and this module does
+ * not construct one.
+ */
+export function contractSourcesFor(
+  resolutions: readonly ArtifactResolution[],
+  makeMap: (
+    debugInfo: DebugInfoLike,
+    bytecodeLength: number,
+    files: ReadonlyMap<number, SourceFile>,
+  ) => ContractSourceMap,
+): ResolvedContractSource[] {
+  return admittedForRecording(sourceLevelResolutions(resolutions)).map(r => ({
+    address: r.address,
+    map: makeMap(r.artifact.debugInfo, r.artifact.bytecode.length, r.artifact.files),
+    proof: r.reason,
+    corroboration: r.corroboration,
+    binding: r.binding,
+    bindingRefusal: r.bindingRefusal,
+    pin: r.pin,
+    origin: r.artifact.origin,
+    admitted: admittedOf(r),
+  }));
+}
+
+/**
+ * Where a class came from, as the container states it (Source-Resolution 4.4): ` classSource=node`,
+ * ` classSource=recomputed release=<package@version>/<artifact> tarballSha256=<hex>
+ * installRoot=<store path> narHash=<sri>` for a class the
+ * node no longer served and that was recomputed from a pinned artifact, or NOTHING for a class no
+ * source supplied: an unresolved class is never labelled as the node's.
+ */
+export function classSourceRecordOf(cs: ClassSource | null | undefined): string {
+  if (cs == null) return '';
+  if (cs.kind === 'node') return ' classSource=node';
+  return ` classSource=recomputed release=${cs.artifactRelease}/${cs.artifact} tarballSha256=${cs.tarballSha256}`
+    + ` installRoot=${cs.install?.storePath ?? 'unrecorded'} narHash=${cs.install?.narHash ?? 'unrecorded'}`;
+}
+
+/** A class's binding and pin as the container states them: `binding=… [refusal=…] [pin=… integrity=…]`. */
+export function bindingRecordOf(b: {
+  readonly binding: ArtifactBinding;
+  readonly bindingRefusal?: BindingRefusal | null;
+  readonly pin?: ArtifactPin | null;
+}): string {
+  return `binding=${b.binding}`
+    + (b.bindingRefusal == null ? '' : ` refusal=${b.bindingRefusal}`)
+    + (b.pin == null ? '' : ` pin=${b.pin.name}@${b.pin.version} integrity=${b.pin.integrity}`);
+}
+
+/**
+ * The sentence a rung reason carries when the map refused locations outside their file
+ * (`SourceLocationOutOfRange`), or `''` when it refused none. Those steps are unpositioned, never
+ * moved to a neighbouring line, and the reason says why.
+ */
+function refusedLocationsNote(map: ContractSourceMap): string {
+  const refused = map.outOfRangeLocations;
+  return refused === 0 ? ''
+    : ` ${refused} location lookup(s) were refused as SourceLocationOutOfRange: the debug `
+      + 'information names a byte offset outside its file, so those steps carry no position.';
 }
 
 /** What the recording declared for one contract, measured rather than assumed. */
@@ -402,8 +591,9 @@ export function buildSettledRecording(
   outcome: ReplayOutcome,
   steps: readonly ExecutionStep[] | null,
   sources: readonly ResolvedContractSource[] = [],
+  bindings: readonly ClassBinding[] = [],
 ): SettledRecording {
-  // ---- the three refusals, before anything is written --------------------------------------
+  // ---- the refusals, before anything is written --------------------------------------
   if (steps === null) {
     throw new ExecutedStepsUnusable('collection-off', settled.txHash,
       'stepsFromOutcome returned null');
@@ -415,6 +605,38 @@ export function buildSettledRecording(
   if (outcome.instructionsExecuted !== steps.length) {
     throw new ExecutedStepsUnusable('count-disagreement', settled.txHash,
       `the AVM counted ${outcome.instructionsExecuted} and ${steps.length} record(s) were decoded`);
+  }
+  // A source that is not bound positions nothing: the whole list is refused, by name, before any
+  // step is positioned, rather than the unbound entries being dropped silently.
+  for (const source of sources) {
+    if (!isBoundContractSource(source)) {
+      throw new ContractSourceNotBound(source.address, source.binding, source.bindingRefusal);
+    }
+  }
+  // …and a bound source whose pin is not on the source-display list is refused the same way: its
+  // Noir names, paths and lines may not reach the container's function, path or event tables.
+  for (const source of sources) {
+    if (source.admitted !== true || !isAdmittedForDisplay(source)) {
+      throw new ContractSourceNotAdmitted(source.address);
+    }
+  }
+  // …and the two records of admission must agree, IN BOTH DIRECTIONS: a class recorded as admitted
+  // gets its source in this recording, and a source is handed in only for a class recorded as
+  // admitted, so `admitted=yes` and its Noir names are written together or not at all.
+  {
+    const withSource = new Set(sources.map(s => normaliseAddress(s.address)));
+    const bindingOf = new Map(bindings.map(b => [normaliseAddress(b.address), b]));
+    for (const b of bindings) {
+      if (b.admitted === true && !withSource.has(normaliseAddress(b.address))) {
+        throw new AdmissionRecordsDisagree(b.address, 'is recorded as admitted but its source was not handed in');
+      }
+    }
+    for (const src of sources) {
+      const b = bindingOf.get(normaliseAddress(src.address));
+      if (b !== undefined && b.admitted !== true) {
+        throw new AdmissionRecordsDisagree(src.address, 'has a source handed in but is recorded as not admitted');
+      }
+    }
   }
 
   // ---- L5 PASS ONE: RESOLVE EVERY STEP'S POSITION, AND MEASURE WHAT THE DECLARATION WILL CLAIM --
@@ -434,6 +656,7 @@ export function buildSettledRecording(
   // the container. So: rung 1 when every executed step of that contract resolved, rung 2 when some
   // did, rung 3 when none did — each with the split in the reason.
   const sourceByAddress = new Map(sources.map(s => [normaliseAddress(s.address), s]));
+  const bindingByAddress = new Map(bindings.map(b => [normaliseAddress(b.address), b]));
   const positions: (StepPosition | undefined)[] = steps.map((step) => {
     const source = sourceByAddress.get(normaliseAddress(hexOfAddress(step.contractAddress)));
     if (source === undefined) return undefined;
@@ -475,7 +698,8 @@ export function buildSettledRecording(
       reason =
         `all ${row.steps} executed step(s) of this contract resolved to a (path, line, column). `
         + `The artifact was PROVED off-chain: ${source.proof}. Its own verdict: `
-        + `${source.map.verdict.reason}. Source text attested by: ${source.corroboration}.`;
+        + `${source.map.verdict.reason}. Source text attested by: ${source.corroboration}, `
+        + `binding=${source.binding}.`;
     } else if (row.positioned > 0) {
       rung = RUNG_FUNCTION_VALUE;
       reason =
@@ -484,7 +708,8 @@ export function buildSettledRecording(
         + 'brillig_locations does not key — compiled procedures are appended after the main body '
         + '(avm-transpiler transpile.rs:489,505), SOURCE-MAPPING.md section 2.4 hole 2 — first at '
         + `pc ${row.firstUnpositionedPc ?? -1}. The artifact itself is rung `
-        + `${source.map.verdict.rung}: ${source.map.verdict.reason}`;
+        + `${source.map.verdict.rung}: ${source.map.verdict.reason}`
+        + refusedLocationsNote(source.map);
     } else {
       rung = RUNG_BYTECODE_VALUE;
       reason =
@@ -492,7 +717,8 @@ export function buildSettledRecording(
         + `${row.steps} executed step(s) resolved to a source position, so the recording is at `
         + 'instruction level for it. The artifact\'s own verdict is rung '
         + `${source.map.verdict.rung}: ${source.map.verdict.reason}. A proof is not a mapping, and `
-        + 'this is the case where the difference shows.';
+        + 'this is the case where the difference shows.'
+        + refusedLocationsNote(source.map);
     }
     writer.declareRung(addressBytes(contract.address), rung, reason);
     contractRungs.push({
@@ -714,19 +940,50 @@ export function buildSettledRecording(
       `resolved=${contractRungs.filter(c => c.resolved).length}`,
       ...contractRungs.map((c) => {
         const source = sourceByAddress.get(normaliseAddress(c.address));
-        return source === undefined
-          ? `${c.address} rung=${c.rung} artifact=NONE-PROVED`
-          : `${c.address} rung=${c.rung} artifact=${source.origin} `
-            + `corroboration=${source.corroboration} `
-            + `steps=${c.positioned}/${c.steps}`;
+        if (source !== undefined) {
+          // `admitted=` is the resolver's recorded admission, copied onto the source; a source whose
+          // record is not `true` was refused above, so this and the Noir names are the same fact.
+          return `${c.address} rung=${c.rung} artifact=${source.origin} `
+            + `corroboration=${source.corroboration} ${bindingRecordOf(source)} `
+            + `admitted=${source.admitted === true ? 'yes' : 'no'} `
+            + `steps=${c.positioned}/${c.steps}`
+            + classSourceRecordOf(bindingByAddress.get(normaliseAddress(c.address))?.classSource);
+        }
+        // A class whose bytecode was proved and whose debug information is not bound: its binding
+        // is the resolver's, stated rather than left to be read as "nothing was proved".
+        const bound = bindingByAddress.get(normaliseAddress(c.address));
+        if (bound === undefined) return `${c.address} rung=${c.rung} artifact=NONE-PROVED admitted=no`;
+        // A class with no source in this recording carries no debug information in it; its
+        // recorded admission is `no` (a recorded `yes` without a source was refused above). A bound one states its address and its binding word
+        // and nothing else: no pin, no origin, nothing taken from its artifact.
+        const admittedWord = bound.admitted === true ? 'yes' : 'no';
+        if (bound.binding !== 'unbound') {
+          return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY binding=${bound.binding} admitted=${admittedWord}`
+            + classSourceRecordOf(bound.classSource);
+        }
+        return `${c.address} rung=${c.rung} artifact=BYTECODE-ONLY ${bindingRecordOf(bound)} admitted=${admittedWord}`
+          + classSourceRecordOf(bound.classSource);
       }),
       'NOTE: artifactHash commits to the contract\'s function trees and metadata — the preimage is '
         + 'private_functions_artifact_tree_root, utility_functions_artifact_tree_root and '
         + 'artifact_metadata — and it does NOT commit to debug_symbols or file_map. So the '
         + 'BYTECODE above is proved byte-equal to the class\'s packedBytecode and the class id '
-        + 'recomputes, while the SOURCE TEXT is attested only by the named distributor(s). '
-        + 'corroboration=corroborated means two independent distributors served the same '
-        + 'debug_symbols and file_map; corroboration=single-distributor means one did.',
+        + 'recomputes, while the SOURCE TEXT is attested only by the named source. '
+        + 'binding=pinned-package means the debug information is byte-identical to a package '
+        + 'release this producer\'s lockfile pins by integrity hash, and pin= and integrity= name '
+        + 'that release and its sha512; the artifact= origin is descriptive and does not establish '
+        + 'the binding. A class whose bytecode was proved and whose debug information is not bound '
+        + 'is artifact=BYTECODE-ONLY binding=unbound and is recorded at the bytecode level. '
+        + 'Debug information is recorded only for a pinned-package class whose pin is a release on '
+        + 'the source-display list; a bound class from any other release is artifact=BYTECODE-ONLY '
+        + 'admitted=no and is recorded with the recorder\'s own frames only. '
+        + 'corroboration=corroborated means two source types (a pinned package and an explorer) '
+        + 'served the same debug_symbols and file_map; corroboration=single-distributor means one did. '
+        + 'classSource=node means the class the artifact was proved against is the one the node '
+        + 'served; classSource=recomputed means the node no longer served it and it was recomputed '
+        + 'from the named pinned release (tarballSha256 is that release tarball\'s sha256), binding '
+        + 'only because its recomputed class id is the executed one; installRoot is the read-only '
+        + 'Nix store path the recomputing stdlib was loaded from and narHash its NAR hash.',
     ].join(' || '));
 
   const closed = writer.close();

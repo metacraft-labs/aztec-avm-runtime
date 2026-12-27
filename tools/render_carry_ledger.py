@@ -115,6 +115,23 @@ def main(argv: list[str] | None = None) -> int:
         w("> submission script under `submit/` that a human runs. See \"Filing\" below.")
         w("")
 
+    # The patches the published module carries that are ours by design (series.json
+    # `downstream_overlay`): never filed, so they have no status, order or exposure above.
+    overlay = series.get("downstream_overlay", {}).get("patches", [])
+    if overlay:
+        w("## Downstream overlay — ours, not filed upstream")
+        w("")
+        w("Patches the published module carries that are not upstream contributions. Each is")
+        w("applied by the publish anchor (`pins.json` `anchors.cpp_v6_publish`), which pins its")
+        w("sha256.")
+        w("")
+        w("| Patch | File | sha256 | Why we carry it |")
+        w("| --- | --- | --- | --- |")
+        for o in overlay:
+            w("| `%s` | `%s` | `%s` | %s |"
+              % (o["title"], o["path"], o["sha256"][:16], o["why"]))
+        w("")
+
     w("## Order and dependencies")
     w("")
     w("| # | Branch on our fork | Applies without | Builds without | Standalone |")

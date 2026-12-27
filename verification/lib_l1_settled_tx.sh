@@ -88,7 +88,21 @@ export L5_FIXTURES
 NOIR_FRAMES_FIXTURES=(published_snapshot_step_positions.json)
 export NOIR_FRAMES_FIXTURES
 
-L1_ALL_FIXTURES=("${L1_FIXTURES[@]}" "${L2_FIXTURES[@]}")
+# L7'S FIXTURES: two live-captured testnet bridge claims, each a recorded JSON-RPC session of the
+# whole replay (`replay_settled_transaction.mjs --capture`), including the node's
+# `getL1ToL2MessageMembershipWitness` answer. Recorded sessions like L2's, so they go through the
+# same capturedBy loop; declared apart so an L1 or L2 assertion never ranges over them.
+L7_FIXTURES=(testnet_l1_to_l2_claim_tx.json testnet_l1_to_l2_claim_tx_2.json)
+export L7_FIXTURES
+
+# A HYDRATION REGRESSION FIXTURE: a mainnet transaction (0x1f8947f8…, block 89250) whose single
+# public call reaches a chain of 20 undeclared callees, each address read from storage the previous
+# round seeded, so the loop needs 22 rounds. Published refused as HydrationDidNotConverge while the
+# bound was 12. A recorded JSON-RPC session like L2's, so it goes through the same capturedBy loop.
+HYDRATION_FIXTURES=(mainnet_discovery_chain_tx.json)
+export HYDRATION_FIXTURES
+
+L1_ALL_FIXTURES=("${L1_FIXTURES[@]}" "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}" "${HYDRATION_FIXTURES[@]}")
 export L1_ALL_FIXTURES
 
 l1_prepare() {
@@ -116,8 +130,8 @@ l1_prepare() {
   # L2's are asserted present and tracked too — a declared fixture that is not committed is the
   # failure this pair exists for, and it does not become less of one for belonging to a later
   # milestone.
-  for f in "${L2_FIXTURES[@]}"; do
-    assert_file "…the declared L2 fixture $f" "$L1_FIXTURE_DIR/$f"
+  for f in "${L2_FIXTURES[@]}" "${L7_FIXTURES[@]}" "${HYDRATION_FIXTURES[@]}"; do
+    assert_file "…the declared L2, L7 or hydration fixture $f" "$L1_FIXTURE_DIR/$f"
     assert_true "…and $f is TRACKED, so the suite runs from a clean checkout" \
       git -C "$REPO_ROOT" ls-files --error-unmatch "replay/fixtures/$f"
   done
@@ -152,9 +166,46 @@ l1_prepare() {
   done
 
   # The set, not just the members: an undeclared fixture is as much a finding as a missing one.
-  assert_eq "the fixtures on disk are exactly the ones declared here, L1's, L2's, L5's and the frame gate's" \
+  assert_eq "the fixtures on disk are exactly the ones declared here, L1's, L2's, L7's, the hydration one, L5's and the frame gate's" \
     "$(printf '%s\n' "${L1_ALL_FIXTURES[@]}" "${L5_FIXTURES[@]}" "${NOIR_FRAMES_FIXTURES[@]}" | sort | tr '\n' ' ')" \
     "$(cd "$L1_FIXTURE_DIR" && ls -1 ./*.json 2>/dev/null | sed 's|^\./||' | sort | tr '\n' ' ')"
+
+  # NO FIXTURE CARRIES A LOCAL PATH. The fixtures are committed to a public repository, and a path
+  # such as /home/<user>/... or /Users/<user>/... names the machine and the person a capture was
+  # taken on. One did: the replay report recorded a --body-file by its path, until the writer
+  # (replay/tools/body_store.mjs) recorded it by sha256 instead. The one allowance is upstream's
+  # own build paths (/home/aztec-dev/...) inside the decode of a PUBLISHED container, which are
+  # public data and are what that fixture exists to hold.
+  for f in "${L1_ALL_FIXTURES[@]}" "${L5_FIXTURES[@]}" "${NOIR_FRAMES_FIXTURES[@]}"; do
+    local allow=""
+    case " ${NOIR_FRAMES_FIXTURES[*]} " in *" $f "*) allow="/home/aztec-dev/" ;; esac
+    assert_eq "…$f carries no local path" "" "$(l1_local_paths "$L1_FIXTURE_DIR/$f" "$allow")"
+  done
+  # CONTROL: the same scan finds a path injected into a copy of a fixture, so its silence above is a
+  # measurement. The copy is written under $TMPDIR and removed.
+  local probe
+  probe="$(mktemp "${TMPDIR:-/tmp}/l1-local-path.XXXXXX.json")"
+  sed 's|"provenance"|"injected": "/home/someone/capture/body.bin", "provenance"|' \
+    "$L1_FIXTURE_DIR/testnet_settled_tx.json" >"$probe"
+  assert_eq "control: the scan finds a local path injected into a fixture copy" \
+    "/home/someone/capture/body.bin" "$(l1_local_paths "$probe" "")"
+  rm -f "$probe"
+}
+
+# l1_local_paths <file> <allowed-prefix-or-empty> — every local path or local host name in a fixture,
+# one per line, sorted and unique; empty when there is none. The scan is verification/
+# scan_local_paths.py, which also parses the file: when it cannot read or parse it, or python3 is
+# missing, this prints SCAN-FAILED(<status>), so a caller asserting an empty answer goes RED
+# instead of reading a failure as "no paths".
+l1_local_paths() {
+  local out rc
+  out="$(python3 "$VERIFY_DIR/scan_local_paths.py" ${2:+--allow "$2"} "$1" 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    printf 'SCAN-FAILED(%s): %s\n' "$rc" "$out"
+    return 0
+  fi
+  printf '%s' "$out" | sed "s|^$1: ||"
 }
 
 # l1_json <file> <python-expression over `d`> — read one datum out of a fixture.

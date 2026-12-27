@@ -86,6 +86,15 @@ import type { ContractClassPublic, ContractInstanceWithAddress } from '@aztec-la
 import type { IndexedTxEffect, Tx } from '@aztec-labs/stdlib/tx';
 import type { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
+import { IntraBlockPredecessorsUnavailable } from './historical_state.ts';
+import {
+  intraBlockBodyFrom,
+  verifyIntraBlockBody,
+  type IntraBlockBody,
+  type StateReferenceLike,
+  type TxEffectLike,
+  type VerifiedIntraBlockBody,
+} from './intra_block_prestate.ts';
 import type { ReplayNodeClient } from './node_client.ts';
 import { declarePrivateHalf, type PrivateHalfDeclaration } from './private_half.ts';
 
@@ -521,4 +530,73 @@ export async function fetchSettledTransaction(
     contracts,
     source: { url: client.url },
   };
+}
+
+// ---------------------------------------------------------------------------------------------
+// L6: the block body an intra-block overlay is built from
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * The two node calls L6 adds, both already on L0's permitted fourteen: the settling block WITH its
+ * body, and the parent's `BlockData` for the leaf counts the boundary checks start from. No
+ * widening of the surface (`node_surface.ts`).
+ */
+export const INTRA_BLOCK_BODY_METHODS = ['getBlock', 'getBlockData'] as const;
+
+/**
+ * Fetch block N's body and the headers at both of its boundaries, normalised for the overlay.
+ *
+ * A body that cannot be had is a VALUE here (`unavailable`, with the reason) rather than a throw,
+ * because whether it is a refusal depends on the transaction: at index 0 the overlay is empty and
+ * the replay proceeds as L2's did; at k > 0 the caller refuses as `IntraBlockPredecessorsUnavailable`
+ * with this reason. Block bodies never prune (Chain-Data-Ingestion §6.2 ⑤), so on a healthy node
+ * this answers whenever the transaction's own `getTxEffect` did.
+ *
+ * NOT CALLED BY `fetchSettledTransaction`, ON PURPOSE: two more wire calls in that function would
+ * make every committed L1/L2 recording a `FixtureMiss` — the hazard `pinToSettlingBlock` records.
+ */
+export async function fetchIntraBlockBody(
+  client: ReplayNodeClient,
+  blockNumber: number,
+): Promise<{ readonly body: IntraBlockBody } | { readonly unavailable: string }> {
+  const block = await client.getBlock(blockNumber as BlockNumber, { includeTransactions: true });
+  const txEffects = (block as { body?: { txEffects?: readonly TxEffectLike[] } } | undefined)?.body?.txEffects;
+  if (block === undefined || block === null || txEffects === undefined) {
+    return { unavailable: `getBlock(${blockNumber}, { includeTransactions: true }) returned no body` };
+  }
+  if (blockNumber < 1) {
+    return { unavailable: `block ${blockNumber} has no parent to take leaf counts from` };
+  }
+  const parent = await client.getBlockData((blockNumber - 1) as BlockNumber);
+  if (parent === undefined || parent === null) {
+    return { unavailable: `getBlockData(${blockNumber - 1}) — the parent's header — returned nothing` };
+  }
+  return {
+    body: intraBlockBodyFrom({
+      blockNumber,
+      txEffects,
+      parentState: parent.header.state as unknown as StateReferenceLike,
+      blockState: (block as { header: { state: unknown } }).header.state as StateReferenceLike,
+    }),
+  };
+}
+
+/**
+ * Everything a replay of `settled` needs beyond L1's fetch: the block body, held against the node
+ * at both boundaries (`verifyIntraBlockBody`, which refuses as `IntraBlockOverlayInconsistent`).
+ *
+ * `undefined` for a transaction at index 0 whose block body is unavailable — the replay then runs
+ * as L2's did, with an empty overlay. At k > 0 an unavailable body is refused by name.
+ */
+export async function fetchVerifiedIntraBlockBody(
+  client: ReplayNodeClient,
+  settled: Pick<SettledTransaction, 'txHash' | 'l2BlockNumber' | 'txIndexInBlock'>,
+): Promise<VerifiedIntraBlockBody | undefined> {
+  const fetched = await fetchIntraBlockBody(client, settled.l2BlockNumber);
+  if ('unavailable' in fetched) {
+    if (settled.txIndexInBlock === 0) return undefined;
+    throw new IntraBlockPredecessorsUnavailable(settled.txHash, settled.l2BlockNumber,
+      settled.txIndexInBlock, fetched.unavailable);
+  }
+  return verifyIntraBlockBody(client, fetched.body);
 }

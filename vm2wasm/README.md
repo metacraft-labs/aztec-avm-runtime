@@ -4,9 +4,9 @@ Evidence base for the claim that Aztec's real C++ AVM (`vm2_sim`) compiles to
 `wasm32-wasip1`, executes correctly there, and produces results **byte-identical to
 native x86-64** under both wasmtime and V8.
 
-Narrative and full numbers: `../scratchpad/campaign/vm2-wasm-spike-log.md`.
-The reviewable upstream patch series distilled from this lives in
-`codetracer-specs/upstream-bugs/aztec-*` (see the index there for order).
+The narrative and full numbers were kept in the campaign's working log, which is not part of this repository.
+The reviewable upstream patch series distilled from this is kept as `upstream-bugs/aztec-*`
+directories in the project's patch-series repository (its index gives the order).
 
 ## Upstream base
 
@@ -18,7 +18,6 @@ Everything here is against `AztecProtocol/aztec-packages` commit **`233d8e0993`*
 | path | committed | note |
 |---|---|---|
 | `spike.patch` | yes | **The complete source change set**, `git format-patch` against `233d8e0993`. Applies with `git am`. |
-| `spike.diff` | yes | The original spike-produced diff, kept for provenance. Not `git`-format (no `diff --git` headers) — use `spike.patch` to apply. |
 | `avm.wasm` | yes | Standalone AVM reactor, `-Oz`, stripped. 1,259,737 bytes raw; `gzip -9 -c avm.wasm \| wc -c` → 272,661 (the "266 KiB gzipped" number). |
 | `native.results`, `wasm.results`, `node.results` | yes | The three transcripts that match. `diff` any pair. |
 | `probe/exc.cpp`, `probe/exc33.wasm`, `probe/exc33b.wasm`, `probe/run_node.mjs` | yes | The C++-exceptions-on-wasm probe and the V8 runner. `exc33.wasm` uses LLVM's default *legacy* EH encoding (wasmtime 47 rejects it; V8 at node 24.19 still accepts it); `exc33b.wasm` adds `-mllvm -wasm-use-legacy-eh=false`, emitting the standardised `try_table`, which **both** runtimes accept. The pair is the evidence for that flag. |
@@ -92,5 +91,5 @@ directories exist only to measure things and are not offered upstream:
 
 It also carries a `CMakePresets.json` diff that is ~95% reformatting noise, and a
 header-only-`crypto_merkle_tree`-plus-stray-`lmdb.h` hack that the upstream series
-replaces with a real module split. Read `codetracer-specs/upstream-bugs/aztec-*` for
+replaces with a real module split. The `upstream-bugs/aztec-*` patch series is
 what is actually being proposed.

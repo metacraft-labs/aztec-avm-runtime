@@ -32,6 +32,22 @@ byte on any day. When it was last regenerated is git's question.
 > **Nothing has been filed.** Filing is a manual step: each patch has a
 > submission script under `submit/` that a human runs. See "Filing" below.
 
+## Downstream overlay — ours, not filed upstream
+
+Patches the published module carries that are not upstream contributions. Each is
+applied by the publish anchor (`pins.json` `anchors.cpp_v6_publish`), which pins its
+sha256.
+
+| Patch | File | sha256 | Why we carry it |
+| --- | --- | --- | --- |
+| `test(vm2): AVM_SIM_TESTS — the simulation-side test suite, buildable for wasm` | `verification/m7/0001-test-vm2-AVM_SIM_TESTS-the-simulation-side-test-suit.patch` | `4475d39c080ef27d` | Gives vm2_sim its own test sources behind a default-off option, so upstream's simulation tests build and run for wasm32-wasip1 without the proving stack. Test-only; the module's bytes do not depend on it being on. |
+| `test(vm2): AVM_DIFFERENTIAL, a native-versus-wasm differential driver` | `verification/m8/0001-test-vm2-AVM_DIFFERENTIAL-a-native-versus-wasm-diffe.patch` | `e1fb5bb78c899fec` | One driver built for x86-64 and for wasm32-wasip1 that prints a deterministic transcript (simulation results and world-state roots), so the two targets are compared line for line. Test-only. |
+| `test(vm2): step records, the upstream ExecutionEvent seam, and the timing modes` | `verification/m9/0001-test-vm2-step-records-the-upstream-ExecutionEvent-sea.patch` | `321a1ff6e8000a5f` | Extends the differential driver to compare the per-instruction observer's records, native against wasm, and against upstream's own per-instruction events. Test-only. |
+| `test(vm2): AVM_REACTOR, a standalone avm.wasm reactor and its msgpack host ABI` | `verification/m12/0001-test-vm2-AVM_REACTOR-a-standalone-avm.wasm-reactor-a.patch` | `8c17b50f544ced31` | The reactor build itself: the default-off option that produces avm.wasm (vm2_sim and world_state_reference, a WASI reactor with an explicit export list and a msgpack host ABI). Upstream ships no standalone wasm simulator, so this is the module the runtime loads. |
+| `test(vm2): record L1-to-L2 message reads and seed the leaves a replay confirmed` | `verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch` | `e3b569bcb5f18320` | L7. Records each L1TOL2MSGEXISTS read as (index, hash) and exports a seed that places a confirmed leaf at its index, so a replay can answer the read from the node's witness. Upstream's simulator answers from its own tree and has no use for either. |
+| `test(vm2): L1-to-L2 message reads on the hint-collection path` | `verification/l7-v6/0002-test-vm2-L1-to-L2-message-reads-on-the-hint-collecti.patch` | `74628359ed639eca` | L7. A test that the hint-collection simulation path reports the reads too, which the replay's hydration loop runs. |
+| `fix(vm2): report L1-to-L2 message reads on the hint-collection path` | `verification/l7-v6/0003-fix-vm2-report-L1-to-L2-message-reads-on-the-hint-co.patch` | `9c91fdad716b429c` | L7. Makes the hint-collection path record the reads 0002 tests for; without it the loop would see no read there and could not seed one. |
+
 ## Order and dependencies
 
 | # | Branch on our fork | Applies without | Builds without | Standalone |

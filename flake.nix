@@ -32,6 +32,11 @@
             url = "https://raw.githubusercontent.com/AztecProtocol/aztec-packages/3a68d68ac29aaf04fc6251c80a8eb874043cb260/barretenberg/cpp/src/barretenberg/vm2/testing/minimal_tx.testdata.bin";
             sha256 = "e030497fba43eda15395a1ac3f7974edb687ba78c39614667ef6b012704acdb2";
           };
+          # THE CLASS RECOMPUTATION'S RELEASE RUNTIME, its read-only install, the install's pin and
+          # the pinned release fetches, all from nix/replay-recomputer-runtime.nix (which a consumer
+          # builds from this source alone).
+          replayRecomputerRuntime = pkgs.callPackage ./nix/replay-recomputer-runtime.nix { };
+          inherit (replayRecomputerRuntime) pinnedReleaseFetches replayNodeModules replayNodeModulesPin;
           bbNativeRuntime =
             if pkgs.stdenv.hostPlatform.isLinux then
               pkgs.callPackage ./nix/bb-native-runtime.nix { }
@@ -40,6 +45,10 @@
         in
         {
           packages.wasi-sdk = wasi-sdk;
+          packages.pinned-release-fetches = pinnedReleaseFetches;
+          packages.replay-node-modules = replayNodeModules;
+          packages.replay-node-modules-pin = replayNodeModulesPin;
+          packages.replay-recomputer-runtime = replayRecomputerRuntime;
 
           # The version barretenberg currently pins. Not in any dev shell and not
           # used by any build here — it is the negative control the M4 checks
@@ -104,7 +113,10 @@
               # Utilities the spike scripts and bootstrap.sh reach for.
               pkgs.git
               pkgs.jq
-              pkgs.python3
+              # PyYAML for `verification/ci_app_credential_scan.py`, which PARSES the workflows
+              # rather than grepping them: quoting, inline mappings and anchors are resolved the
+              # way the Actions runner resolves them, so none of them can hide an App credential.
+              (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
               pkgs.gnused
               pkgs.parallel
 
@@ -129,8 +141,34 @@
             # WASI_SDK_PATH. Export both so neither spelling has to be guessed.
             AZTEC_AVM_MINIMAL_TX_TEST_DATA = "${minimalTxTestData}";
 
+            # The unpacked artifacts of the releases in replay/pinned-release-fetches.json, which
+            # replay/tools/artifact_sources.mjs offers as `pinned-package` candidates.
+            AZTEC_PINNED_RELEASE_FETCHES = "${pinnedReleaseFetches}";
+
+            # The read-only, Nix-built install the class recomputation loads its stdlib from, for
+            # the TEST entry point (`classRecomputersForTests`). BY DESIGN, the production entry
+            # point (`classRecomputers`) REFUSES to run while this or AZTEC_RECOMPUTER_PIN is set,
+            # so production cannot be exercised from inside `nix develop`; R21 runs it in a child
+            # with them removed.
+            AZTEC_RECOMPUTER_INSTALL = "${replayNodeModules}";
+            # Its pin (exact store path and NAR hash), which `classRecomputers` compares it with.
+            AZTEC_RECOMPUTER_PIN = "${replayNodeModulesPin}";
+            # The release build, for the checks that run the PRODUCTION path (its embedded pin,
+            # its refusal of AZTEC_RECOMPUTER_PIN, its launcher). Read only by verification.
+            AZTEC_RECOMPUTER_RELEASE_RUNTIME = "${replayRecomputerRuntime}";
+
             WASI_SDK_PATH = "${wasi-sdk}";
             WASI_SDK_PREFIX = "${wasi-sdk}";
+
+            # A SECOND NODE, DELIBERATELY NOT ON PATH: `node` stays nodejs_24 above, which
+            # verify-devshell-runtime asserts. This is nixpkgs' nodejs_22 at this flake.lock
+            # (22.23.2), the engine aztec-avm-runtime#24's SIGSEGV was measured on: a GC inside
+            # node:wasi's fd_write fast API call. test_wasi_fast_call_gc_is_not_a_sigsegv can only
+            # MEASURE on an engine that has that defect, so on node 24 it exits 77, NOT MEASURABLE.
+            # `just verify-node-wasi-fast-call-gc` passes this as its NODE_UNDER_TEST. It follows
+            # nixpkgs on purpose rather than an exact pin: after a bump that ships the V8 fix, that
+            # recipe's 77 is the signal to drop the loader's workaround, and a pin would hide it.
+            NODE22_PATH = "${pkgs.nodejs_22}/bin/node";
 
             # The differential oracle loads @aztec/bb.js's prebuilt NAPI AVM
             # (nodejs_module.node) out of an npm tarball. It is linked against a
@@ -142,9 +180,32 @@
 
             shellHook = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
               # The locked native CLI needs the owning libc loader as well
-              # as the NAPI module's existing library path. Explicit caller
-              # overrides remain authoritative in bb.js's supported API.
-              export BB_BINARY_PATH="''${BB_BINARY_PATH:-${bbNativeRuntime}/bin/bb}"
+              # as the NAPI module's existing library path.
+              #
+              # IT IS NOT EXPORTED AS BB_BINARY_PATH. That wrapper is the
+              # diffsim's oracle `bb`, built for the bb.js diffsim/package-lock
+              # locks (a 5.x), and bb.js reads BB_BINARY_PATH before it looks
+              # for the `bb` it ships. Exported to the whole shell it reached
+              # the replay's bb.js 6.x too, which then decoded no transaction
+              # body ("proof_compression: BN254 point not on curve"), on every
+              # network: measured 2026-12-19, and replay/src/bb_binary.ts now
+              # refuses such a `bb` by name. The checks never needed the export:
+              # verification/lib.sh sets BB_BINARY_PATH for each check itself,
+              # from the name below. A caller's own BB_BINARY_PATH still passes
+              # through untouched.
+              #
+              # verification/lib.sh runs bb.js on no bb but this wrapper,
+              # which it learns from AZTEC_LOCKED_BB. So the hook sets that
+              # name from the flake whatever the caller brought, and makes
+              # it read-only in the shell that ran the hook. That is all it
+              # guarantees: a child can still be started with its own
+              # `env AZTEC_LOCKED_BB=...`, and under direnv it is an ordinary
+              # exported variable. lib.sh checks the wrapper's shape and its
+              # bb.js version, not where the name came from.
+              [ "''${AZTEC_LOCKED_BB-}" = "${bbNativeRuntime}/bin/bb" ] \
+                || AZTEC_LOCKED_BB="${bbNativeRuntime}/bin/bb"
+              export AZTEC_LOCKED_BB
+              readonly AZTEC_LOCKED_BB
             '' + ''
               # ---- compiler cache -------------------------------------------------
               # The same six exports the fork's shell makes, with the same defaults and

@@ -47,7 +47,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE_ROOT = REPO_ROOT.parent
 DEFAULT_FORK = WORKSPACE_ROOT / "aztec-packages"
-DEFAULT_SPECS = WORKSPACE_ROOT / "codetracer-specs"
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # tools/, also when loaded by path
+from patch_series import patch_series_root  # noqa: E402
+DEFAULT_SPECS = patch_series_root(WORKSPACE_ROOT)
 
 # Each branch is built in a FULL CHECKOUT of the upstream tree (451 MB), five of them
 # in sequence plus the downstream branch. That is not a scratch file and it must not

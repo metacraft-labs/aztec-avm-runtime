@@ -196,8 +196,10 @@ known to be narrow.
   six of its seven checks passed, and `smoke_browser_headless_full_flow` failed a Nix fetch with
   `401 Bad credentials` 69 minutes after the job's CI token was minted. That is a CI credential
   defect, not a gate failure: no `setup-dev-env` step passed `app-id` and `app-private-key`, so
-  the job credential broker that re-mints the token was never started. Every step now passes
-  them, and `ci_browser_gate.sh` §4b asserts that over every job.
+  the job credential broker that re-mints the token was never started. No `setup-dev-env`
+  step passes a token now: the pinned version needs none for public flake inputs, and refuses a
+  `gh-token` that comes without `repositories`. `ci_browser_gate.sh` §4b asserts over every job
+  of `avm-wasm.yml` that no such step passes one like that.
 
   How it got there. For eight milestones `Generate CI token` failed on `Input required and not
   supplied`. The repository secret THE CI TOKEN, DIAGNOSED asked for was then set, and in run
@@ -214,16 +216,16 @@ known to be narrow.
   with the runner's own `env:` echo above it reading `GH_TOKEN:` — empty. Three of the file's
   twelve jobs at the time — `browser-gate`, `form-a-external-transactions` and
   `differential-oracle`, the three most recently added — omitted `gh-token:` from their
-  `setup-dev-env` step; the other nine passed it. `setup-dev-env`'s `action.yml` declares that
-  input `required: false` while its description says it is required for `env-flavor: nix`, so
-  nothing refuses the omission until a runner reaches `configure-git-auth.sh`.
+  `setup-dev-env` step; the other nine passed it. The `action.yml` of that version declared the
+  input `required: false` while its description said it was required for `env-flavor: nix`, so
+  nothing refused the omission until a runner reached `configure-git-auth.sh`.
 
   **The three gate steps after it were `skipped`, and the job's reporting step printed
   "no gate run to report" and exited 0.** A gate that is composed correctly, unskippable by a
   flag, and never reached is the campaign's own most-repeated defect wearing a new hat, which is
-  why the line was restored to all three jobs and why `ci_browser_gate.sh` §4b asserts it
-  over EVERY job in the file, with the count of steps asserted beside the residue and the
-  historical defect itself as the control.
+  why `ci_browser_gate.sh` §4b checks the setup step's token inputs over EVERY job in the file,
+  with the count of steps asserted beside the residue and a copy with three wrong steps as the
+  control.
 - **It is a check on the artefact this repository builds**, not on a published npm package: nothing
   here is published, and all three packed packages are `private: true`.
 - **It says nothing about a Web Worker**, because there is none — the design document says main

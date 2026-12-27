@@ -189,5 +189,59 @@
       "kind this campaign accepts."
     ],
     "aztec-revert-code-four-values": "M20's sixth candidate contribution (DRIFT.md D18): upstream's published RevertCodeEnum collapses the AVM's four-valued revert code to two. It is unrelated to the wasm work the five carry, this runtime does not depend on it landing \u2014 it reports the module's raw code itself \u2014 and taking a sixth is the user's decision. Committed in codetracer-specs 5ec32ac1, AFTER M20's own sweep, which is why that sweep did not see this."
+  },
+  "downstream_overlay": {
+    "_comment": [
+      "OURS: PATCHES THE PUBLISHED MODULE CARRIES THAT ARE NOT UPSTREAM CONTRIBUTIONS.",
+      "The carry set above is what we would file upstream and carry if it were declined. These are",
+      "different: downstream by design, never filed, carried for as long as the runtime needs them.",
+      "Each one is applied by the publish anchor (pins.json anchors.cpp_v6_publish), which pins its",
+      "sha256; `sha256` here must equal that pin, and verify_downstream_overlay_recorded holds every",
+      "anchor patch under verification/ to this list in both directions. Listed in the anchor's order."
+    ],
+    "patches": [
+      {
+        "path": "verification/m7/0001-test-vm2-AVM_SIM_TESTS-the-simulation-side-test-suit.patch",
+        "title": "test(vm2): AVM_SIM_TESTS — the simulation-side test suite, buildable for wasm",
+        "sha256": "4475d39c080ef27df4e89abaffb4ec989bca19d2a55f1617381a9671beb63986",
+        "why": "Gives vm2_sim its own test sources behind a default-off option, so upstream's simulation tests build and run for wasm32-wasip1 without the proving stack. Test-only; the module's bytes do not depend on it being on."
+      },
+      {
+        "path": "verification/m8/0001-test-vm2-AVM_DIFFERENTIAL-a-native-versus-wasm-diffe.patch",
+        "title": "test(vm2): AVM_DIFFERENTIAL, a native-versus-wasm differential driver",
+        "sha256": "e1fb5bb78c899fec9c763db4aae10e0b64348805b951cebb8da35a1fef74016f",
+        "why": "One driver built for x86-64 and for wasm32-wasip1 that prints a deterministic transcript (simulation results and world-state roots), so the two targets are compared line for line. Test-only."
+      },
+      {
+        "path": "verification/m9/0001-test-vm2-step-records-the-upstream-ExecutionEvent-sea.patch",
+        "title": "test(vm2): step records, the upstream ExecutionEvent seam, and the timing modes",
+        "sha256": "321a1ff6e8000a5f4cde650e18edca86b7730b6e371365ebe596598e94898265",
+        "why": "Extends the differential driver to compare the per-instruction observer's records, native against wasm, and against upstream's own per-instruction events. Test-only."
+      },
+      {
+        "path": "verification/m12/0001-test-vm2-AVM_REACTOR-a-standalone-avm.wasm-reactor-a.patch",
+        "title": "test(vm2): AVM_REACTOR, a standalone avm.wasm reactor and its msgpack host ABI",
+        "sha256": "8c17b50f544ced31ace8d57baf9d1e002e8cb87cd032d2f8fea8fce62a943631",
+        "why": "The reactor build itself: the default-off option that produces avm.wasm (vm2_sim and world_state_reference, a WASI reactor with an explicit export list and a msgpack host ABI). Upstream ships no standalone wasm simulator, so this is the module the runtime loads."
+      },
+      {
+        "path": "verification/l7-v6/0001-test-vm2-record-L1-to-L2-message-reads-and-seed-the-.patch",
+        "title": "test(vm2): record L1-to-L2 message reads and seed the leaves a replay confirmed",
+        "sha256": "e3b569bcb5f1832094cc0b94bbf5738976a8d8dc49fd897151d7e337c2a6be63",
+        "why": "L7. Records each L1TOL2MSGEXISTS read as (index, hash) and exports a seed that places a confirmed leaf at its index, so a replay can answer the read from the node's witness. Upstream's simulator answers from its own tree and has no use for either."
+      },
+      {
+        "path": "verification/l7-v6/0002-test-vm2-L1-to-L2-message-reads-on-the-hint-collecti.patch",
+        "title": "test(vm2): L1-to-L2 message reads on the hint-collection path",
+        "sha256": "74628359ed639eca2172231363586c72034316484738b57c9a0265f2bc4bc5d9",
+        "why": "L7. A test that the hint-collection simulation path reports the reads too, which the replay's hydration loop runs."
+      },
+      {
+        "path": "verification/l7-v6/0003-fix-vm2-report-L1-to-L2-message-reads-on-the-hint-co.patch",
+        "title": "fix(vm2): report L1-to-L2 message reads on the hint-collection path",
+        "sha256": "9c91fdad716b429c4b7d4e402c3115b529ca5d10ce23013e6479ade1b7af0c90",
+        "why": "L7. Makes the hint-collection path record the reads 0002 tests for; without it the loop would see no read there and could not seed one."
+      }
+    ]
   }
 }

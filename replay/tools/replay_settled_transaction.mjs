@@ -17,6 +17,9 @@
 //                              else still comes from the node. `--body-file <path>` is the same
 //                              join with a body already on disk.
 //
+// AND ONE BOUND: `--budget-s <whole seconds>` (default 1200) is the replay's wall-clock budget. Over
+// it the replay refuses as `ReplayBudgetExceeded`; see `replay/src/replay_budget.ts`.
+//
 // WHAT THAT UNLOCKS, MEASURED ON MAINNET 2026-10-10: transaction
 // 0x00c67f6f…753ed18d settled in block 68062 and the chain tip was 118225 — 50,163 blocks past the
 // mempool's horizon, `getTxByHash` answering null. With the store joined in, the replay reproduced
@@ -42,33 +45,51 @@
 // widening of the surface, no adapter, and no second wire path — and a recording made through the
 // client is a recording upstream's own zod validates on every playback.
 
+// FIRST, BEFORE ANYTHING ELSE IS EVALUATED: run this driver as a supervised child, so that a death
+// by a signal is still reported by name (`RuntimeCrashed`, kind 'runtime-crashed'). Why it must
+// be outside the process that dies, and why it is synchronous: runtime_crash_guard.mjs.
+import './runtime_crash_guard.mjs';
+
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { Barretenberg, BarretenbergSync } from '@aztec-foundation/bb.js';
-import { jsonStringify } from '@aztec-labs/foundation/json-rpc';
-import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
-import { Tx } from '@aztec-labs/stdlib/tx';
+import { boundedJsonRpcFetch } from '../src/bounded_rpc_fetch.ts';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
 import {
   RUNG_BYTECODE_VALUE,
   RUNG_SOURCE_VALUE,
+  admittedForRecording,
   buildSettledRecording,
+  classBindingsFor,
+  contractSourcesFor,
   createReplayNodeClient,
   encodeRecordingInputs,
   encodeReplayInputs,
   fetchSettledTransaction,
+  fetchVerifiedIntraBlockBody,
+  parseBudgetSeconds,
   recordingIdFor,
   recordingPass,
   replaySettledTransaction,
   resolveContractArtifact,
+  sourceLevelResolutions,
+  startReplayBudget,
 } from '../src/index.ts';
 import { CtWriter, ContractSourceMap, instantiateCtWriter, resolveTracingConfig,
   WRITER_PATH_B_NIM } from '../../ct-host/src/index.ts';
-import { artifactCrypto, contractClassPublicLike, liveChainProviders }
+import { artifactLoaders, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
 import { COMPONENTS_VERSION_FIELDS } from '../src/pinned_protocol_version.ts';
+import { artifactReportEntryFor, sourcesDocumentFor, refusalFactsOf, REFUSAL_FACTS_PREFIX } from './capture_outputs.mjs';
+import { runtimeIdentity } from './runtime_identity.mjs';
 import { createNodeAvmHost } from './node_avm_host.ts';
+import {
+  bodyStoreFetch,
+  chainNameFor,
+  createBodyFetcher,
+  initializeReplayCrypto,
+  resolveBody,
+} from './body_store.mjs';
 import {
   SETTLED_FIXTURE_FORMAT,
   fixtureFetch,
@@ -126,43 +147,53 @@ const compactThreshold = (() => {
 })();
 const json = argv.includes('--json');
 
+// `--control skip-l1-to-l2-seed`: L7's N4 control, and NOTHING ELSE. It replays a recorded
+// transaction with the L1-to-L2 seed switched off, so a claim that read that tree runs against an
+// empty one and must diverge from the chain. Its output is the evidence of a control, never of a
+// replay, so it is accepted only on an OFFLINE fixture replay and refused beside every flag that
+// reaches a node or writes something a publisher could pick up. The report says it is a control.
+const control = arg('control');
+if (control !== undefined) {
+  const CONTROLS = ['skip-l1-to-l2-seed'];
+  const forbidden = ['url', 'tx', 'capture', 'ct', 'body-store', 'body-file', 'sources']
+    .filter((f) => argv.includes(`--${f}`));
+  const why = !CONTROLS.includes(control) ? `'${control}' is not a control (known: ${CONTROLS.join(', ')})`
+    : fixturePath === undefined ? 'a control replays a recorded fixture: pass --fixture'
+      : forbidden.length > 0 ? `a control cannot be combined with ${forbidden.map((f) => `--${f}`).join(', ')}`
+        : null;
+  if (why !== null) {
+    console.error(`replay: refusing --control: ${why}.`);
+    process.exit(2);
+  }
+  console.error(`replay: CONTROL RUN (${control}): the L1-to-L2 seed is off; this output is not a replay.`);
+}
+
+// THE WALL-CLOCK BUDGET (`replay/src/replay_budget.ts`): `--budget-s <whole seconds>`, default 1200,
+// justified there by the slowest converging replay measured (902 s). Started HERE, before the first
+// node call, so the time spent fetching the transaction and its block body counts against it too.
+// Over budget the replay refuses as `ReplayBudgetExceeded` and this driver exits non-zero with that
+// name, never with an outcome. The budget is checked between steps; a caller that must also bound
+// the one round in flight when it runs out kills this process at budget + grace.
+const budget = (() => {
+  try {
+    return startReplayBudget(parseBudgetSeconds(arg('budget-s')));
+  } catch (err) {
+    console.error(`replay: ${err.message}`);
+    process.exit(2);
+  }
+})();
+
 // ---- THE BODY STORE: HOW A TRANSACTION BELOW THE FINALIZED TIP IS STILL REPLAYABLE -------------
 //
-// `getTxByHash` SERVES FROM THE MEMPOOL AND THE MEMPOOL DELETES AT THE FINALIZED TIP. That is
-// `settled_transaction.ts`'s measured horizon, and it is the ONLY thing that stopped this driver
-// from being pointed at a historical transaction: every other call a replay makes — `getTxEffect`,
-// `getBlockData`, `getContract`, `getContractClass`, `getPublicDataWitness`,
-// `getNullifierMembershipWitness` — reads the ARCHIVE and prunes never.
-//
-// Aztec publishes the bodies its node-internal `TxFileStore` holds, keyless over HTTPS, one
-// content-addressed `.bin` per transaction hash. So the horizon is closed by a JOIN and not by an
-// archive node: the node supplies everything about the block, the store supplies the body.
-//
-// NOTHING HERE IS PASTED. The base URL is read from `txCollectionFileStoreUrls` in
-// `AztecProtocol/networks`' `network_config.json`; the path segment beneath it is
-// `aztec-<l1ChainId>-<rollupVersion>-<rollupAddress>`, DERIVED FROM THE NODE'S OWN `getNodeInfo`.
-// A location computed from the deployment the hash came from cannot silently drift onto a
-// different deployment, which a pasted constant can and would not announce.
-//
-// AND THE PAYLOAD SELF-VERIFIES TWICE, because `Tx.toBuffer()` serialises `txHash` first:
-//
-//   1. the leading 32 bytes must BE the key that was requested; and
-//   2. `tx.getTxHash()`, RECOMPUTED from the deserialised data, must be that key as well.
-//
-// (1) alone proves only that the object is labelled with the key. (2) proves the bytes under the
-// label hash to it, which is what makes a single untrusted source usable at all. A response that
-// fails either is REFUSED BY NAME rather than replayed — a body that is not this transaction's
-// would produce a confident wrong trace, which is the whole class of defect this campaign exists
-// to prevent.
-//
-// THE SHIM SITS UNDER `recordingFetch`, NOT OVER IT. The synthesised answer is therefore recorded
-// into `--capture`'s fixture like any other, so a fixture captured this way plays back offline with
-// no store and no network — and upstream's own zod validates the synthesised `Tx` on every
-// playback, which is why it is serialised through `jsonStringify` rather than hand-built.
+// `getTxByHash` serves from the mempool, which deletes at the finalized tip; every other call a
+// replay makes reads the archive. `--body-store` closes that horizon by joining Aztec's published
+// keyless `TxFileStore`: the node supplies everything about the block, the store supplies the body,
+// located from the published network config and the node's own `getNodeInfo`, and every body is
+// verified (its label, its data's recomputed hash and its calldata hashes) or REFUSED BY NAME. The
+// whole mechanism, and the reasons for each part of it, live in `body_store.mjs`, which
+// `replay_block.mjs --body-store` uses too: one code path for both drivers.
 const bodyStoreArg = arg('body-store');
 const bodyFile = arg('body-file');
-const NETWORK_CONFIG_URL =
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json';
 
 /** Every node call this run made, counted — see `--json`'s `nodeCalls`. */
 const nodeCalls = { httpPosts: 0, rpcRequests: 0, byMethod: {} };
@@ -181,192 +212,6 @@ function countingFetch(inner) {
       }
     }
     return inner(host, body, extraHeaders, noRetry, config);
-  };
-}
-
-class BodyStoreRefused extends Error {
-  constructor(outcome, reason) {
-    super(`body store: ${outcome} — ${reason}`);
-    this.name = 'BodyStoreRefused';
-    this.kind = 'body-store-refused';
-    this.outcome = outcome;
-  }
-}
-
-/**
- * Which published network a node belongs to, FROM THE NODE'S OWN ANSWER.
- *
- * This used to be `url.includes('testnet') ? 'testnet' : 'mainnet'` — the store
- * base guessed from the spelling of the RPC URL while the store PATH beside it
- * was already derived from `getNodeInfo`. Two answers to one question, and only
- * one of them asked the node.
- *
- * It is wrong for every URL that does not happen to contain the word. Measured
- * against a node serving the RETIRED testnet rollup from a published snapshot
- * at `http://127.0.0.1:8099`:
- *
- *   replay: body store https://aztec-labs-snapshots.com/MAINNET/txs/
- *                      aztec-11155111-1821665230-0xd73a91…/txs/
- *
- * — the mainnet base joined to a Sepolia path, which 404s on every body, and
- * then reports `SettledTransactionNotFound`, which reads as "the chain does not
- * have this transaction" rather than "this tool looked in the wrong place".
- *
- * `l1ChainId` is the fact. 1 is Ethereum and 11155111 is Sepolia, and the
- * published config is keyed by the names below. AN UNKNOWN CHAIN ID IS REFUSED
- * rather than defaulted: defaulting is what produced the wrong answer above,
- * and a third network would inherit it silently.
- */
-const NETWORK_BY_L1_CHAIN_ID = { 1: 'mainnet', 11155111: 'testnet' };
-
-function networkFor(nodeInfo) {
-  const id = Number(nodeInfo?.l1ChainId);
-  const network = NETWORK_BY_L1_CHAIN_ID[id];
-  if (!network) {
-    throw new BodyStoreRefused('unavailable',
-      `the node reports l1ChainId ${nodeInfo?.l1ChainId}, which this tool has no published `
-      + `network name for (it knows ${Object.entries(NETWORK_BY_L1_CHAIN_ID)
-          .map(([k, v]) => `${k}=${v}`).join(', ')}). Pass --body-store <base> explicitly. `
-      + 'Guessing would send every body request to another network\'s store, which answers 404 '
-      + 'and reads as a missing transaction.');
-  }
-  return network;
-}
-
-/**
- * `aztec-mainnet` / `aztec-testnet`, from the node rather than from the URL.
- *
- * The two call sites this replaces both sat beside the fact they were guessing:
- * the capture provenance wrote `chain: url.includes('testnet') ? …` on the line
- * ABOVE `l1ChainId: nodeInfo.l1ChainId`. A local node, a proxy, or any host
- * without the word "testnet" in it was labelled `aztec-mainnet`, and that label
- * is what the artifact resolver uses to pick an explorer.
- */
-function chainNameFor(nodeInfo) {
-  return `aztec-${networkFor(nodeInfo)}`;
-}
-
-/** `aztec-<l1ChainId>-<rollupVersion>-<rollupAddress>`, from the node's own answer. */
-function storePathFor(nodeInfo) {
-  return `aztec-${nodeInfo.l1ChainId}-${nodeInfo.rollupVersion}-`
-    + `${nodeInfo.l1ContractAddresses.rollupAddress.toString()}`;
-}
-
-/** The store base for a network, out of the published config. Never a constant. */
-async function storeBaseFor(network) {
-  const res = await fetch(NETWORK_CONFIG_URL);
-  if (!res.ok) {
-    throw new BodyStoreRefused('unavailable',
-      `${NETWORK_CONFIG_URL} answered HTTP ${res.status}, so the store location is not known. `
-      + 'This tool will not invent one.');
-  }
-  const config = await res.json();
-  const bases = config?.[network]?.txCollectionFileStoreUrls;
-  if (!Array.isArray(bases) || bases.length === 0) {
-    throw new BodyStoreRefused('unavailable',
-      `the published network config declares no txCollectionFileStoreUrls for "${network}".`);
-  }
-  // The two-independent-sources rule is UNMET here and is recorded as unmet rather than relaxed.
-  return { base: bases[0], sources: bases.length };
-}
-
-async function initializeReplayCrypto() {
-  // Tx parsing decompresses points synchronously; transaction hashing uses the
-  // async singleton. Neither operation proves or verifies a proof, so the
-  // upstream hash-only option avoids fetching an unused proving CRS when the
-  // native backend is unavailable and Barretenberg falls back to WASM.
-  await BarretenbergSync.initSingleton();
-  await Barretenberg.initSingleton({ skipSrsInit: true });
-}
-
-/**
- * Turn a body's bytes into the `getTxByHash` RESULT the client expects, verifying twice.
- *
- * Returns the JSON upstream's `Tx.schema` parses — produced by `jsonStringify(tx)` so that the
- * synthesised answer is byte-for-byte the shape the node would have sent.
- */
-async function txResultFromBody(txHash, bytes) {
-  const want = txHash.toLowerCase();
-  if (bytes.length < 32) {
-    throw new BodyStoreRefused('truncated',
-      `${bytes.length} bytes cannot carry the 32-byte key a body serialises first.`);
-  }
-  const saw = `0x${Buffer.from(bytes.subarray(0, 32)).toString('hex')}`;
-  if (saw !== want) {
-    throw new BodyStoreRefused('mismatched',
-      `the leading 32 bytes are ${saw}, not the requested ${want}. This is some other `
-      + "transaction's body and replaying it would produce a confident wrong trace.");
-  }
-  await initializeReplayCrypto();
-  const tx = Tx.fromBuffer(Buffer.from(bytes));
-  const recomputed = (await tx.getTxHash()).toString().toLowerCase();
-  if (recomputed !== want) {
-    throw new BodyStoreRefused('hash-recomputation-failed',
-      `the payload is LABELLED ${want} but its data hashes to ${recomputed}. The label is not `
-      + 'the bytes, and only the recomputation can tell.');
-  }
-  return JSON.parse(jsonStringify(tx));
-}
-
-/**
- * A `JsonRpcFetch` that answers `getTxByHash` from the body store and forwards everything else.
- *
- * `fetchBody(hash)` returns `{status, bytes}`. A 404 is PASSED THROUGH to the node rather than
- * turned into an error, so the engine's own `SettledTransactionNotFound` still names `getTxByHash`
- * — "the store has a hole" and "this tool broke" are different sentences.
- */
-function bodyStoreFetch(inner, fetchBody) {
-  return async (host, body, extraHeaders, noRetry, config) => {
-    const isBatch = Array.isArray(body);
-    const requests = isBatch ? body : body === undefined ? [] : [body];
-    const served = new Map();
-    const forward = [];
-    for (const req of requests) {
-      const method = typeof req?.method === 'string' ? req.method : '';
-      // THE PARAM IS NOT A STRING YET. `fetchImpl` is handed the request as JS OBJECTS — upstream's
-      // client serialises with `jsonStringify` inside `defaultFetch`, AFTER this seam — so
-      // `params[0]` here is a live `TxHash`, not the `0x…` the wire carries. Reading it as a string
-      // silently matches nothing, which is a shim that looks installed and intercepts nothing.
-      const raw = Array.isArray(req?.params) ? req.params[0] : undefined;
-      const asText = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
-      const key = /^0x[0-9a-f]{64}$/i.test(asText) ? asText.toLowerCase() : undefined;
-      if (/getTxByHash$/i.test(method) && key !== undefined) {
-        const { status, bytes } = await fetchBody(key);
-        if (status === 200) {
-          served.set(req.id, await txResultFromBody(key, bytes));
-          continue;
-        }
-        if (status === 404) {
-          console.error(`replay: body store has NO object for ${key} (404) — asking the node, `
-            + 'which is expected to answer null below the finalized tip');
-        } else {
-          throw new BodyStoreRefused('unavailable',
-            `the store answered HTTP ${status} for ${key}. Nothing is known about whether it `
-            + 'holds this body; this is a fact about the run, not about the corpus.');
-        }
-      }
-      forward.push(req);
-    }
-    if (served.size === 0) {
-      return inner(host, body, extraHeaders, noRetry, config);
-    }
-    const collected = [];
-    let headers = new Headers();
-    if (forward.length > 0) {
-      const answer = await inner(host, isBatch ? forward : forward[0], extraHeaders, noRetry,
-        config);
-      headers = answer.headers ?? headers;
-      const rs = Array.isArray(answer.response)
-        ? answer.response
-        : answer.response === undefined ? [] : [answer.response];
-      collected.push(...rs);
-    }
-    for (const [id, result] of served) {
-      collected.push({ jsonrpc: '2.0', id, result });
-    }
-    const byId = new Map(collected.map(r => [r?.id, r]));
-    const ordered = requests.map(r => byId.get(r?.id)).filter(r => r !== undefined);
-    return { response: isBatch ? ordered : ordered[0], headers };
   };
 }
 
@@ -396,48 +241,17 @@ if (fixturePath) {
     process.exit(2);
   }
   sink = { calls: [], batchHeaders: {}, headerNames: COMPONENTS_VERSION_FIELDS.map(f => `x-aztec-${f.toLowerCase()}`) };
-  // THE STORE LOCATION IS RESOLVED LAZILY, AND THAT IS THE POINT: it is derived from
-  // `getNodeInfo`, which means it needs the client that is being built here. Resolving it on first
-  // use is what makes the derivation possible at all without a second, unguarded wire path — the
-  // `getNodeInfo` call goes through this same counted client and lands in the capture like any
-  // other.
-  let storeLocation = null;
-  const fetchBody = async (hash) => {
-    if (bodyFile) {
-      const bytes = await readFile(bodyFile);
-      bodyStoreCalls.outcomes.push({ hash, source: bodyFile, outcome: 'local-file',
-        bytes: bytes.length });
-      return { status: 200, bytes };
-    }
-    if (storeLocation === null) {
-      // ONE `getNodeInfo`, and BOTH halves of the location come out of it — the
-      // base (via its l1ChainId) and the path. They used to come from different
-      // sources, which is how a mainnet base was joined to a Sepolia path.
-      const nodeInfo = await client.getNodeInfo();
-      const resolved = bodyStoreArg === 'auto'
-        ? await storeBaseFor(networkFor(nodeInfo))
-        : { base: bodyStoreArg, sources: 1 };
-      storeLocation = { ...resolved, path: storePathFor(nodeInfo) };
-      console.error(`replay: body store ${storeLocation.base}/${storeLocation.path}/txs/ `
-        + `(${storeLocation.sources} published source(s)`
-        + `${storeLocation.sources < 2 ? ', so the two-source rule is UNMET and recorded as unmet' : ''})`);
-    }
-    const target = `${storeLocation.base}/${storeLocation.path}/txs/${hash}.bin`;
-    bodyStoreCalls.gets += 1;
-    const res = await fetch(target);
-    const bytes = res.ok ? Buffer.from(await res.arrayBuffer()) : Buffer.alloc(0);
-    bodyStoreCalls.outcomes.push({ hash, url: target, status: res.status, bytes: bytes.length });
-    if (res.status === 200) {
-      bodyStoreCalls.verified += 1;
-      console.error(`replay: body store GET ${target} -> 200, ${bytes.length} bytes`);
-    }
-    return { status: res.status, bytes };
-  };
-  const counted = countingFetch(defaultFetch);
+  // The store location is resolved lazily from `getNodeInfo` through THIS client, so that call
+  // lands in the capture like any other (body_store.mjs, `createBodyFetcher`).
+  const fetchBody = createBodyFetcher({
+    getNodeInfo: () => client.getNodeInfo(), bodyStore: bodyStoreArg, bodyFile, calls: bodyStoreCalls,
+  });
+  const counted = countingFetch(boundedJsonRpcFetch());
   client = createReplayNodeClient({
     url,
     fetchImpl: recordingFetch(
-      bodyStoreArg || bodyFile ? bodyStoreFetch(counted, fetchBody) : counted, sink),
+      bodyStoreArg || bodyFile
+        ? bodyStoreFetch(counted, (key) => resolveBody(key, fetchBody)) : counted, sink),
   });
   txHash = arg('tx');
   if (!txHash) {
@@ -478,6 +292,19 @@ const host = await createNodeAvmHost(modulePath);
 let outcome;
 try {
   outcome = await replaySettledTransaction(host, client, settled, encodeReplayInputs, {
+    budget,
+    ...(control === 'skip-l1-to-l2-seed' ? { skipL1ToL2SeedForControl: true } : {}),
+    // L1->L2 MESSAGE READS are confirmed against the same client, at the settling block
+    // (`l1_to_l2_message_seed.ts`); a read it does not confirm is refused by name.
+    l1ToL2MessageSource: client,
+    // L6: A TRANSACTION AFTER THE FIRST IN ITS BLOCK READS THROUGH ITS INTRA-BLOCK OVERLAY, built
+    // from the block body and held against the node at both boundaries before the first round
+    // (`fetchVerifiedIntraBlockBody`; an inconsistent body refuses by name). ONLY for k > 0: at
+    // k = 0 the two extra calls would make every committed fixture, all index 0, a FixtureMiss.
+    // Inside the `try` so a refusal still writes the capture.
+    ...(settled.txIndexInBlock > 0
+      ? { intraBlock: { verified: await fetchVerifiedIntraBlockBody(client, settled) } }
+      : {}),
     // THE SAME CLIENT, THROUGH A SECOND NARROW VIEW. See `ContractDiscoverySource`: a transaction
     // that calls a contract it did not declare needs that contract resolved, and the alternative
     // to resolving it is the module aborting on `maybe_instance.has_value()`.
@@ -495,9 +322,19 @@ try {
       // like a recording that could not be asked.
       + (r.discoveryUnreachable === undefined
         ? ''
-        : `, discovery could not ask (${r.discoveryUnreachable})`)),
+        : `, discovery could not ask (${r.discoveryUnreachable})`)
+      // A read deferred because the round also seeded state its hash may depend on: decided again
+      // next round, refused by name only on a round that changes nothing else.
+      + (r.deferredL1ToL2Reads === undefined
+        ? ''
+        : `, DEFERRED ${r.deferredL1ToL2Reads.length} L1->L2 read(s) to the next round (`
+          + r.deferredL1ToL2Reads.map((d) => `leaf ${d.leafIndex}: ${d.reason}`).join('; ') + ')')),
   });
 } catch (err) {
+  // THE CONTRACTS THIS TRANSACTION RESOLVED BEFORE IT REFUSED, pinned to the settling block, so a
+  // refused row can record the classes it would have run (Chain-Data-Ingestion §2). One stderr
+  // line; the refusal below is unchanged.
+  console.error(`${REFUSAL_FACTS_PREFIX}${JSON.stringify(refusalFactsOf(settled))}`);
   if (capturePath) {
     const refusal = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
     try {
@@ -539,25 +376,39 @@ if (ctOut) {
   // this loop asked for artifacts over the declared set alone, so a discovered contract was
   // unresolvable by construction however well published its source was. The replay has already
   // run by this point, so `outcome.seed.contracts` is exactly the set discovery found.
+  // ONE LOADER PER ARTIFACT RELEASE MAJOR (`artifact_sources.mjs` `artifactLoaders`): a 5.x
+  // release is read with a 5.x stdlib, a 6.x one exactly as before, and any other major is refused.
+  const loaders = await artifactLoaders();
+  for (const [major, why] of Object.entries(loaders.absent)) {
+    console.error(`replay: no ${major}.x artifact loader, so ${major}.x releases are refused: ${why}`);
+  }
   for (const contract of [...settled.contracts, ...outcome.seed.contracts.values()]) {
     if (!contract.resolved || contract.contractClass === undefined) continue;
     const resolution = await resolveContractArtifact(
       contract.address,
       contractClassPublicLike(contract.contractClass),
       providers,
-      artifactCrypto,
+      loaders,
     );
     artifactResolutions.push(resolution);
     console.error(`replay: artifact ${contract.address.slice(0, 14)}… class `
       + `${contract.contractClassId.slice(0, 14)}… -> `
       + (resolution.resolved
-        ? `PROVED by ${resolution.artifact.origin} (${resolution.corroboration}, `
-          + `${resolution.artifact.files.size} source file(s))`
+        ? `PROVED by ${resolution.artifact.origin} (binding ${resolution.binding}`
+          + (resolution.bindingRefusal === null ? '' : `, ${resolution.bindingRefusal}`)
+          + (resolution.pin === null ? ''
+            : `, pin ${resolution.pin.name}@${resolution.pin.version} ${resolution.pin.integrity}`)
+          + `, ${resolution.corroboration})`
         : `NOT PROVED — ${resolution.candidatesConsidered} candidate(s), `
           + `${resolution.rejected.length} rejected`));
   }
 }
-const anythingResolved = artifactResolutions.some(r => r.resolved);
+// SOURCE LEVEL ONLY FOR A BOUND CLASS. A class whose bytecode was proved but whose debug
+// information is `unbound` (an explorer's artifact alone, or a `debug-conflict`) is recorded at the
+// bytecode level: it contributes nothing to the session rung, gets no source map and no bundle.
+// And only for an ADMITTED one: a bound class whose pin is not on the source-display list is
+// recorded at the bytecode level too, so it does not open the session at rung 1 either.
+const anythingResolved = admittedForRecording(sourceLevelResolutions(artifactResolutions)).length > 0;
 
 let recording = null;
 if (ctOut) {
@@ -608,27 +459,19 @@ if (ctOut) {
   // THE STEP PASS. The hydration pass ran with `collectHints` on and therefore produced NO step
   // stream — see RECORDING_PASS_REASON. This runs the same seed again with the flags the other way
   // round, and REFUSES if the two passes do not describe the same execution.
-  const pass = await recordingPass(host, settled, outcome, encodeRecordingInputs);
+  // The budget is checked again after this simulation (`recordingPass`), before the container is
+  // written, so a refusal leaves nothing behind that looks like a trace.
+  const pass = await recordingPass(host, settled, outcome, encodeRecordingInputs, { budget });
   console.error(`replay: step pass — ${pass.steps?.length ?? 'NULL'} step(s), revertCode `
     + `${pass.revertCode}, ${pass.verdict.matched}/${pass.verdict.comparisons.length} matched, `
     + 'and it agrees with the hydration pass');
   // THE MAPS ARE BUILT HERE, AFTER THE WRITER, BECAUSE `internPath` NEEDS AN OPEN SESSION. The
   // proof was done above with no writer at all, which is the split that matters: what is proved is
   // a fact about the chain, and what is interned is a fact about this container.
-  const sources = artifactResolutions.filter(r => r.resolved).map(r => ({
-    address: r.address,
-    map: new ContractSourceMap(
-      r.artifact.debugInfo,
-      r.artifact.bytecode.length,
-      r.artifact.files,
-      (p, ll) => writer.internPath(p, ll),
-    ),
-    proof: r.reason,
-    corroboration: r.corroboration,
-    origin: r.artifact.origin,
-  }));
+  const sources = contractSourcesFor(artifactResolutions, (debugInfo, bytecodeLength, files) =>
+    new ContractSourceMap(debugInfo, bytecodeLength, files, (p, ll) => writer.internPath(p, ll)));
   recording = buildSettledRecording(writer, settled, { ...outcome, steps: pass.steps }, pass.steps,
-    sources);
+    sources, classBindingsFor(artifactResolutions));
   await writeFile(ctOut, recording.container);
   console.error(`replay: wrote ${ctOut} — ${recording.bytes} bytes, ${recording.events} event(s), `
     + `${recording.steps} step(s), ${recording.callsOpened} frame(s), `
@@ -642,37 +485,16 @@ if (ctOut) {
 
   // ---- L5: THE SOURCE BUNDLE, KEYED BY CONTRACT CLASS ID ---------------------------------------
   //
-  // **THE KEY IS THE CLASS ID AND NOT THE ADDRESS**, because the class id IS the chain's code
-  // hash: two instances of one class run the same bytecode and must not each publish a copy of the
-  // same source, and one address whose class was updated must not have two versions of its source
-  // collapsed onto one key. `blocktracer`'s `CodeEdge` is documented as "versioned edge keyed by
-  // code hash, never a column" and this is the value that makes that true here.
-  //
-  // Written only for contracts whose artifact was PROVED. A bundle for an unproved contract would
-  // be source text the chain has not committed to, published beside a trace, which is the whole
-  // failure this milestone is built around.
+  // Written only for contracts whose debug information is BOUND and ADMITTED (`sourceBundlesFor`, which keys by
+  // class id and keeps the artifact's own paths — see its doc). A bundle for an unbound class would
+  // be source text nothing has bound to the deployed code, published beside a trace.
   if (sourcesPath) {
-    const bundles = artifactResolutions.filter(r => r.resolved).map(r => ({
-      address: r.address,
-      codeHash: r.contractClassId,
-      artifactHash: r.artifact.artifactHash,
-      origin: r.artifact.origin,
-      shape: r.artifact.shape,
-      corroboration: r.corroboration,
-      agreeingDistributors: r.agreeingDistributors,
-      debugDigest: r.artifact.debugDigest,
-      // `path -> content`, the shape `writeSourceBundle`'s `sources` object wants. The paths are
-      // the artifact's own — absolute build paths out of upstream's CI, e.g.
-      // `/home/aztec-dev/aztec-packages/noir-projects/…/main.nr` — and they are NOT rewritten,
-      // because they are the exact strings this container interned and a bundle whose keys do not
-      // match the interned paths is a bundle the viewer cannot use.
-      files: Object.fromEntries([...r.artifact.files.values()].map(f => [f.path, f.source])),
-    }));
-    await writeFile(sourcesPath, `${JSON.stringify({
-      txHash: settled.txHash,
-      sourceLevel: recording.sourceLevel,
-      bundles,
-    }, null, 2)}\n`);
+    // Admitted classes only (`sourceBundlesFor` applies the source-display list); the file is
+    // still written, with an empty `bundles`, when no class is admitted.
+    const sourcesDoc = sourcesDocumentFor({
+      txHash: settled.txHash, sourceLevel: recording.sourceLevel, resolutions: artifactResolutions });
+    const { bundles } = sourcesDoc;
+    await writeFile(sourcesPath, `${JSON.stringify(sourcesDoc, null, 2)}\n`);
     console.error(`replay: wrote ${sourcesPath} — ${bundles.length} source bundle(s), `
       + `${bundles.reduce((n, b) => n + Object.keys(b.files).length, 0)} file(s)`);
   }
@@ -702,6 +524,7 @@ if (capturePath) {
       // control fails for two reasons at once — the wrong block AND an unregistered callee — and
       // "the control failed" would stop being evidence about the block.
       discovery: client,
+      l1ToL2MessageSource: client,
       preStateBlockForControls: 'settling-block',
       onRound: (r) => console.error(
         `replay: [control] round ${r.round} — ${r.queries} reported, ${r.added} seeded`),
@@ -718,10 +541,20 @@ if (capturePath) {
 
 // ---- the report -------------------------------------------------------------------------------
 const report = {
+  ...(control === undefined ? {} : { control }),
+  // Which revision of this runtime made the decisions below (binding, pin, admission).
+  runtime: runtimeIdentity(),
   txHash: settled.txHash,
   l2BlockNumber: settled.l2BlockNumber,
   preStateReadAt: settled.l2BlockNumber - 1,
   txIndexInBlock: settled.txIndexInBlock,
+  // L6: `applied` / `empty`, the predecessors, and how many seeded leaves a predecessor supplied.
+  intraBlock: {
+    overlay: outcome.intraBlock.overlay,
+    predecessors: outcome.intraBlock.predecessors.length,
+    leavesFromPredecessors: outcome.intraBlock.leaves.length,
+    boundaryConsistent: outcome.intraBlock.boundary?.consistent ?? null,
+  },
   contractReferenceBlock: settled.contracts[0]?.resolvedAsOf ?? null,
   rounds: outcome.rounds.length,
   seedSize: outcome.seedSize,
@@ -749,22 +582,7 @@ const report = {
   // L5: THE RESOLUTION ITSELF, INCLUDING EVERY REJECTION. A capture that recorded only successes
   // could not tell "we did not look" from "we looked and nothing matched", and the second is the
   // sentence a transaction page has to be able to say.
-  artifacts: artifactResolutions.map(r => (r.resolved
-    ? {
-      address: r.address, contractClassId: r.contractClassId, resolved: true,
-      origin: r.artifact.origin, shape: r.artifact.shape,
-      artifactHash: r.artifact.artifactHash, debugDigest: r.artifact.debugDigest,
-      sourceFiles: r.artifact.files.size, corroboration: r.corroboration,
-      agreeingDistributors: r.agreeingDistributors,
-      sources: [...r.artifact.files.values()].map(f => ({ path: f.path, bytes: f.source.length })),
-      reason: r.reason,
-      rejected: r.rejected.map(x => ({ origin: x.origin, fault: x.fault })),
-    }
-    : {
-      address: r.address, contractClassId: r.contractClassId, resolved: false,
-      candidatesConsidered: r.candidatesConsidered, reason: r.reason,
-      rejected: r.rejected.map(x => ({ origin: x.origin, fault: x.fault })),
-    })),
+  artifacts: artifactResolutions.map(artifactReportEntryFor),
   roots: outcome.roots.declarations,
   rootsAnyAgree: outcome.roots.anyAgrees,
   skipped: outcome.rounds.flatMap(r => r.skipped.map(s => ({ value: s.value, reason: s.reason }))),

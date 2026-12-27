@@ -1,0 +1,203 @@
+From edcea0f6a9cca370085373cb713f3f4eaf4ed256 Mon Sep 17 00:00:00 2001
+From: Metacraft Labs <dev@metacraft-labs.com>
+Date: Sat, 19 Dec 2026 16:02:32 +0200
+Subject: [PATCH 2/3] test(vm2): L1-to-L2 message reads on the hint-collection
+ path
+
+A replay of a settled transaction simulates with collect_hints = true:
+the hints are how it learns which world-state leaves to fetch. That
+path is simulate_for_hint_collection_internal ->
+simulate_for_witgen_internal, whose world state is the gadgets
+MerkleDB, not the standalone PureMerkleDB the fast path uses. The
+L1-to-L2 read observer was installed only in PureMerkleDB, and its
+tests drove PureMerkleDB directly. Measured on six testnet
+transactions, each one's hints named an L1-to-L2 leaf (the first named
+leaf 8228) while the module's read records named none.
+
+These tests run the whole public-transaction simulation through
+PublicTxSimulationTester on a deployed program that executes one
+L1TOL2MSGEXISTS: on the fast path (the control, which passes today)
+and on the hint-collection path, where the read must be reported for
+the leaf the hints name, absent and present. The hint-path tests fail
+until the gadgets MerkleDB reports reads.
+---
+ .../l1_to_l2_message_read_hint_path.test.cpp  | 167 ++++++++++++++++++
+ 1 file changed, 167 insertions(+)
+ create mode 100644 barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read_hint_path.test.cpp
+
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read_hint_path.test.cpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read_hint_path.test.cpp
+new file mode 100644
+index 0000000000..cec91283b0
+--- /dev/null
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read_hint_path.test.cpp
+@@ -0,0 +1,167 @@
++// L1-to-L2 message reads on the path a replay actually takes: simulation WITH hint collection.
++//
++// WHY THIS FILE EXISTS. A replay of a settled transaction runs with `collect_hints = true`: the
++// hints are how it learns which world-state leaves to fetch. AvmSimAPI::simulate then takes
++// simulate_for_hint_collection_internal -> simulate_for_witgen_internal, whose world state is the
++// GADGETS MerkleDB (simulation/gadgets/concrete_dbs.cpp), not the standalone PureMerkleDB the
++// fast path uses. The first L1-to-L2 overlay reported reads only from PureMerkleDB, and its tests
++// drove PureMerkleDB directly, so they passed while every live replay got an EMPTY record list.
++// Measured 2026-12-19 on six testnet transactions: each one's hints named an L1-to-L2 leaf (the
++// first, 0x24e7877e…4555 in block 80,425, named leaf 8,228, the index these tests read), the
++// module's records named none, and the replay refused every one as read-unanswerable.
++//
++// So these tests run the whole public-transaction simulation, through PublicTxSimulationTester, on
++// a deployed program that executes one L1TOL2MSGEXISTS, once without hints (the control: the path
++// the first overlay already covered) and once with them (the path a replay takes). The hint path
++// must report the read, and it must report the SAME leaf the hints name, because that is the
++// comparison the replay makes (checkConvergedL1ToL2Reads).
++//
++// The message hash is not taken from the live transaction: the hints carry only the leaf index and
++// the leaf's value, which is exactly why the overlay records the hash. The replay-level fixture of
++// that transaction pins its real hash.
++//
++// Real objects throughout: the reactor's own simulation entry, the in-memory reference trees and
++// the opcode handler. No stand-in.
++
++#include "barretenberg/vm2/common/avm_io.hpp"
++#include "barretenberg/vm2/common/memory_types.hpp"
++#include "barretenberg/vm2/common/opcodes.hpp"
++#include "barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp"
++#include "barretenberg/vm2/testing/bytecode_builder.hpp"
++#include "barretenberg/vm2/testing/instruction_builder.hpp"
++#include "barretenberg/vm2/testing/public_tx_simulation_tester.hpp"
++
++#include <cstdint>
++#include <gtest/gtest.h>
++#include <vector>
++
++namespace bb::avm2::simulation {
++namespace {
++
++using bb::world_state::MerkleTreeId;
++using testing::BytecodeBuilder;
++using testing::InstructionBuilder;
++using testing::PublicTxSimulationTester;
++using testing::TestEnqueuedCall;
++
++// The leaf the first live subject's hints named (testnet, block 80,425).
++constexpr uint64_t LIVE_SUBJECT_LEAF = 8228;
++const FF MSG_HASH = FF(0x6c315eb81aa2a6c5ULL);
++
++struct Read {
++    uint64_t leaf_index;
++    FF msg_hash;
++    bool exists;
++};
++
++class Recorder final : public L1ToL2MessageReadObserverInterface {
++  public:
++    std::vector<Read> reads;
++    void on_l1_to_l2_msg_exists(uint64_t leaf_index, const FF& msg_hash, bool exists) override
++    {
++        reads.push_back({ leaf_index, msg_hash, exists });
++    }
++};
++
++// SET the hash and the index, L1TOL2MSGEXISTS, RETURN nothing.
++std::vector<uint8_t> one_read_program(uint64_t leaf_index, const FF& msg_hash)
++{
++    return BytecodeBuilder()
++        .add(InstructionBuilder(WireOpCode::SET_FF)
++                 .operand(uint16_t{ 0 })
++                 .operand(MemoryTag::FF)
++                 .operand(msg_hash)
++                 .build())
++        .add(InstructionBuilder(WireOpCode::SET_64)
++                 .operand(uint16_t{ 1 })
++                 .operand(MemoryTag::U64)
++                 .operand(leaf_index)
++                 .build())
++        .add(InstructionBuilder(WireOpCode::L1TOL2MSGEXISTS)
++                 .operand(uint16_t{ 0 })
++                 .operand(uint16_t{ 1 })
++                 .operand(uint16_t{ 2 })
++                 .build())
++        .add(InstructionBuilder(WireOpCode::SET_32)
++                 .operand(uint16_t{ 3 })
++                 .operand(MemoryTag::U32)
++                 .operand(uint32_t{ 0 })
++                 .build())
++        .add(InstructionBuilder(WireOpCode::RETURN).operand(uint16_t{ 3 }).operand(uint16_t{ 0 }).build())
++        .build();
++}
++
++PublicSimulatorConfig hint_collection_config()
++{
++    PublicSimulatorConfig config = PublicTxSimulationTester::default_config();
++    config.collect_hints = true;
++    return config;
++}
++
++std::vector<uint64_t> hinted_l1_to_l2_leaves(const TxSimulationResult& result)
++{
++    std::vector<uint64_t> leaves;
++    if (!result.hints.has_value()) {
++        return leaves;
++    }
++    for (const auto& hint : result.hints->get_leaf_value_hints) {
++        if (hint.tree_id == MerkleTreeId::L1_TO_L2_MESSAGE_TREE) {
++            leaves.push_back(hint.index);
++        }
++    }
++    return leaves;
++}
++
++class L1ToL2MessageReadHintPathTest : public ::testing::Test {
++  protected:
++    void SetUp() override { g_l1_to_l2_message_read_observer = &recorder; }
++    void TearDown() override { g_l1_to_l2_message_read_observer = nullptr; }
++
++    TxSimulationResult run(uint64_t leaf_index, const FF& msg_hash, const PublicSimulatorConfig& config)
++    {
++        const auto deployed = tester.deploy_contract(one_read_program(leaf_index, msg_hash));
++        recorder.reads.clear();
++        return tester.simulate_tx({ TestEnqueuedCall{ .contract_address = deployed.address } }, config);
++    }
++
++    Recorder recorder;
++    PublicTxSimulationTester tester;
++};
++
++// CONTROL: the fast path (no hints) reports the read. This is what the first overlay covered.
++TEST_F(L1ToL2MessageReadHintPathTest, FastPathReportsTheRead)
++{
++    run(LIVE_SUBJECT_LEAF, MSG_HASH, PublicTxSimulationTester::default_config());
++    ASSERT_EQ(recorder.reads.size(), 1U);
++    EXPECT_EQ(recorder.reads[0].leaf_index, LIVE_SUBJECT_LEAF);
++    EXPECT_EQ(recorder.reads[0].msg_hash, MSG_HASH);
++    EXPECT_FALSE(recorder.reads[0].exists);
++}
++
++// THE DEFECT: with hints, as a replay runs, the read must be reported too, for the leaf the hints
++// name. Before the fix the hints named leaf 8,228 and the record list was empty.
++TEST_F(L1ToL2MessageReadHintPathTest, HintPathReportsTheLeafTheHintsName)
++{
++    const TxSimulationResult result = run(LIVE_SUBJECT_LEAF, MSG_HASH, hint_collection_config());
++    const std::vector<uint64_t> hinted = hinted_l1_to_l2_leaves(result);
++    ASSERT_FALSE(hinted.empty()) << "the hints name no L1-to-L2 leaf, so this test exercises nothing";
++    EXPECT_EQ(hinted.front(), LIVE_SUBJECT_LEAF);
++    ASSERT_EQ(recorder.reads.size(), 1U) << "the hint-collection path reported no L1-to-L2 read";
++    EXPECT_EQ(recorder.reads[0].leaf_index, LIVE_SUBJECT_LEAF);
++    EXPECT_EQ(recorder.reads[0].msg_hash, MSG_HASH);
++    EXPECT_FALSE(recorder.reads[0].exists);
++}
++
++// A message that IS in the tree is reported as existing on the hint path, with its own leaf.
++TEST_F(L1ToL2MessageReadHintPathTest, HintPathReportsAnExistingMessage)
++{
++    tester.append_l1_to_l2_message(MSG_HASH); // leaf 0
++    run(0, MSG_HASH, hint_collection_config());
++    ASSERT_EQ(recorder.reads.size(), 1U) << "the hint-collection path reported no L1-to-L2 read";
++    EXPECT_EQ(recorder.reads[0].leaf_index, 0U);
++    EXPECT_EQ(recorder.reads[0].msg_hash, MSG_HASH);
++    EXPECT_TRUE(recorder.reads[0].exists);
++}
++
++} // namespace
++} // namespace bb::avm2::simulation
+-- 
+2.56.0
+

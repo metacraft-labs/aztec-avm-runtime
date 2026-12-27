@@ -225,7 +225,7 @@ assert_eq "the invocation predicate finds one when it is spliced in" "1" \
 printf '%s\n' "$upstream_paths" | grep . > "$SCRATCH/upstream_paths.txt"
 printf '%s\n' "$overlap"        | grep . > "$SCRATCH/overlap.txt" || true
 
-SPECS="$WORKSPACE_ROOT/codetracer-specs"
+SPECS="$PATCH_SERIES_ROOT"
 assert_dir "the prepared patches' repository is a workspace sibling" "$SPECS/upstream-bugs"
 
 python3 - "$FORK_ROOT" "$base" "$tip" "$EXPOSURE" "$ACK" "$BUILD_ROOT" \

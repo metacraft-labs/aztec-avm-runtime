@@ -57,7 +57,8 @@
 # shell files, so this one silently outranked the declaration. DRIFT.md D35.
 M6_BASE_REV="$(pins_anchor_commit cpp)"
 
-M6_UPSTREAM_BUGS="$WORKSPACE_ROOT/codetracer-specs/upstream-bugs"
+. "$(dirname "${BASH_SOURCE[0]}")/lib_patch_series.sh"
+M6_UPSTREAM_BUGS="$(patch_series_root "$WORKSPACE_ROOT")/upstream-bugs"
 
 # The four prepared patches, in the order SERIES.md gives them. Patch 4 (the
 # AVM_WASM build) is last and is the one under test; 1-3 are its stated

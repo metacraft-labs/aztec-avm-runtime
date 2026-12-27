@@ -40,7 +40,7 @@
 
 import { writeFileSync } from 'node:fs';
 
-import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import { boundedJsonRpcFetch } from '../src/bounded_rpc_fetch.ts';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 import { AztecAddress } from '@aztec-labs/stdlib/aztec-address';
 import { Fr } from '@aztec-labs/foundation/curves/bn254';
@@ -66,7 +66,7 @@ if (!out) {
 
 const headerNames = COMPONENTS_VERSION_FIELDS.map((f) => `x-aztec-${f.toLowerCase()}`);
 const sink = { calls: [], batchHeaders: {}, headerNames };
-const client = createReplayNodeClient({ url, fetchImpl: recordingFetch(defaultFetch, sink) });
+const client = createReplayNodeClient({ url, fetchImpl: recordingFetch(boundedJsonRpcFetch(), sink) });
 
 // ---- 1. what the node says about itself, and where the tip is -------------------------------
 const nodeInfo = await client.getNodeInfo();

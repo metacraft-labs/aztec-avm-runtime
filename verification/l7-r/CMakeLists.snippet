@@ -1,0 +1,12 @@
+
+# L7 R1/R2 at the reactor level (verification/build_l7_reactor_r1r2.sh). Appended to vm2's
+# CMakeLists in the prepared tree at build time only; never part of a pinned patch. Native only:
+# it #includes the reactor's source and calls its exports directly.
+if(AVM_REACTOR AND NOT WASM)
+    file(GLOB VM2_L7R_SUPPORT_FILES testing/*.cpp)
+    list(FILTER VM2_L7R_SUPPORT_FILES EXCLUDE REGEX ".*\\.(test|bench|fuzzer)\\.cpp$")
+    add_executable(l7_reactor_r1r2 ${CMAKE_CURRENT_SOURCE_DIR}/reactor/l7_reactor_r1r2.cpp ${VM2_L7R_SUPPORT_FILES})
+    target_compile_definitions(l7_reactor_r1r2 PRIVATE AVM_SIM_TESTS_WITHOUT_TRACEGEN)
+    target_include_directories(l7_reactor_r1r2 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/reactor)
+    target_link_libraries(l7_reactor_r1r2 PRIVATE vm2_sim)
+endif()

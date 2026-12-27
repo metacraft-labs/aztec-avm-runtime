@@ -1,0 +1,188 @@
+{
+  "format": "aztec-avm-runtime/debug-digest-vector@1",
+  "_format": [
+    "A SHARED TEST VECTOR for recomputing a source bundle's debugDigest (aztec-avm-runtime replay/src/artifact_resolution.ts",
+    "SourceBundle and debugDigestOf). SYNTHETIC data only, written for this vector; the real releases appear by three numbers each.",
+    "cases[]: { name, note, debugSymbols: { public_dispatch: base64 of raw DEFLATE (RFC 1951) of decodedText as UTF-8 },",
+    "  decodedText (the JSON text inside, for reading only), fileMap: { <id>: { path, source, function_locations | functionLocations } },",
+    "  expected: { preimage, preimageUtf8Length, preimageSha256, debugDigest } }.",
+    "Recipe: debugInfo = JSON.parse(inflateRaw(base64decode(public_dispatch))).debug_infos[0], keeping parse order;",
+    "  files = fileMap entries sorted by Number(id), each [Number(id), path, source, locs], locs = (function_locations ?? functionLocations ?? [])",
+    "  as [start, name] sorted by start then name in UTF-16 code-unit order; preimage = JSON.stringify({debugInfo, files}) (ECMAScript JSON.stringify,",
+    "  ES2019 well-formed: lone surrogates escaped as \\uXXXX lower-case, other non-ASCII raw); debugDigest = hex sha256 of the preimage's UTF-8.",
+    "  preimageSha256 and debugDigest are therefore the same value, both given so a consumer can tell a preimage bug from a hashing bug.",
+    "realReleases: { \"<name>@<version>\": { preimageUtf8Length, preimageSha256, debugDigest } } for the FeeJuice artifact of each release, no content."
+  ],
+  "cases": [
+    {
+      "name": "escapes-and-unicode",
+      "note": "Non-ASCII in the BMP and astral (a surrogate pair written raw and escaped), every C0 control character and DEL escaped, U+2028/U+2029, quotes, backslashes and an escaped solidus in keys and values, keys in unsorted order.",
+      "debugSymbols": {
+        "public_dispatch": "JdBBTsMwEIXhq1izRqpfWtokV2FQ5cQOVESEklgI2ko5Rnfdtgv27LlJxQE4As5j89mKNb+U2YkPVXxYb56brpfybicfYXBSikZrQ2G+L+bn69NoXITMm9/TcUx3n899MlgrN+Lal8dpoB7achqyloJmdE4X9JYu6YrmtKCOVrSmngbaTIJ9sA/2wT7YB/tgH+yDfbAP9sE+2Af7YB/sr5r0U1uVJ9XwPvtfw7QP2cZuCF7FqFauTs9GZ33Xbnzs00Tbc2mZzfI9jyJ9fHVvaz5cx/P+Ol7kcH/4Aw=="
+      },
+      "decodedText": "{\"debug_infos\":[{\"zeta\":\"\\u00e9 é 中 \\u4e2d 😀 \\ud83d\\ude00\",\"alpha\":\"ctl:\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\",\"q\\\"k\\\\ey/\\u00e9\":\"\\\"quoted\\\" \\\\back\\\\ \\/solidus\",\"ls\":\"\\u2028|\\u2029\",\"raw_ls\":\" | \"}]}",
+      "fileMap": {
+        "0": {
+          "path": "C:\\dir\\\"q\".nr",
+          "source": "é😀\u0000\u001f ",
+          "function_locations": []
+        }
+      },
+      "expected": {
+        "preimage": "{\"debugInfo\":{\"zeta\":\"é é 中 中 😀 😀\",\"alpha\":\"ctl:\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\",\"q\\\"k\\\\ey/é\":\"\\\"quoted\\\" \\\\back\\\\ /solidus\",\"ls\":\" | \",\"raw_ls\":\" | \"},\"files\":[[0,\"C:\\\\dir\\\\\\\"q\\\".nr\",\"é😀\\u0000\\u001f \",[]]]}",
+        "preimageUtf8Length": 376,
+        "preimageSha256": "1a396eb459d2cc77f620354391ec2c2d3bc42050961bd18f5b04fbd91499354e",
+        "debugDigest": "1a396eb459d2cc77f620354391ec2c2d3bc42050961bd18f5b04fbd91499354e"
+      }
+    },
+    {
+      "name": "lone-surrogate",
+      "note": "A lone high surrogate in a string: JSON.stringify (ES2019 well-formed) writes it back as the escape \\ud800, and its UTF-8 is never emitted raw.",
+      "debugSymbols": {
+        "public_dispatch": "q1ZKSU0qTY/PzEvLL1ayiq5WysnPS1WyUkqMKU2xMDBIUtIBi8Tn5JcDRYGCyQYGSrWxtQA="
+      },
+      "decodedText": "{\"debug_infos\":[{\"lone\":\"a\\ud800b\",\"lone_low\":\"\\udc00\"}]}",
+      "fileMap": {
+        "1": {
+          "path": "p",
+          "source": "s",
+          "function_locations": [
+            {
+              "name": "f",
+              "start": 0
+            }
+          ]
+        }
+      },
+      "expected": {
+        "preimage": "{\"debugInfo\":{\"lone\":\"a\\ud800b\",\"lone_low\":\"\\udc00\"},\"files\":[[1,\"p\",\"s\",[[0,\"f\"]]]]}",
+        "preimageUtf8Length": 85,
+        "preimageSha256": "9ad6eb9812d5d6ec454963eaeae486b7554aa5f79e98e3b705fdb7d26b23214c",
+        "debugDigest": "9ad6eb9812d5d6ec454963eaeae486b7554aa5f79e98e3b705fdb7d26b23214c"
+      }
+    },
+    {
+      "name": "numbers",
+      "note": "Integers, -0, negatives, beyond 2^53, large and tiny exponents, floats with trailing zeros and upper-case exponents, as JavaScript formats them (Number.prototype.toString).",
+      "debugSymbols": {
+        "public_dispatch": "bU7LCgIxDPyXvZqWPJqm8b5fIYsgVvGyHsTTsv++6VUMZEgmM0y26d5v3+f1tT7en+l82aY1ECEhECSCwpCiHdHInbVYQXf6JQSoMw0IX08GxFK0WnP8NwHmEGcN8SzAWXuSSMus84lhbFzibm7VhaS0ykJqXbAB4bDjqBGYamzS49kgl33ZDw=="
+      },
+      "decodedText": "{\"debug_infos\":[{\"n\":[0,-0,1,-1,42,-42,9007199254740991,9007199254740993,1e21,1e20,1e-7,123456789012345678901234567890,0.1,1.50,1E3,2.5e-3,-1.25E+2,5e-324,1.7976931348623157e308,100,0.000001,1e-6,0.3e1,-0.0]}]}",
+      "fileMap": {},
+      "expected": {
+        "preimage": "{\"debugInfo\":{\"n\":[0,0,1,-1,42,-42,9007199254740991,9007199254740992,1e+21,100000000000000000000,1e-7,1.2345678901234568e+29,0.1,1.5,1000,0.0025,-125,5e-324,1.7976931348623157e+308,100,0.000001,0.000001,3,0]},\"files\":[]}",
+        "preimageUtf8Length": 220,
+        "preimageSha256": "73b1bb56b34c40601996bc5897dba62c58aa0f31f92c950364f8be2a039347de",
+        "debugDigest": "73b1bb56b34c40601996bc5897dba62c58aa0f31f92c950364f8be2a039347de"
+      }
+    },
+    {
+      "name": "containers-and-key-order",
+      "note": "Empty and nested containers, literals, whitespace in the stored text, keys in unsorted order, and a DUPLICATE key (JSON.parse keeps the LAST value at the FIRST key's position).",
+      "debugSymbols": {
+        "public_dispatch": "RY/dCsIwDIVf5dBrb9Q7X2WM0blU1NmW/oiz9N1dGqeEknM+kkNaoCYa82W4WuOiwgkdCtSb1R47KHr4tAxuvDEpqH+mQ5D5nplmfWBlKSaaZFyNv8iNkBBZ61pkv1ZtfQuyeZ7ZJDYpZGJj2Bg9R5Iz2pFHVgCi12eacKcFjBWe6/tG0isFPSTn5Vf1Aw=="
+      },
+      "decodedText": "{ \"debug_infos\" : [ { \"z\" : 1 , \"empty_obj\" : { } , \"empty_arr\" : [ ] , \"a\" : 2 , \"nested\" : { \"b\" : [ { \"d\" : { \"e\" : [ [ ] , [ { } ] ] } } ] , \"a\" : null , \"t\" : true , \"f\" : false } , \"z\" : 3 , \"   spaced key \" : \" v \" } ] , \"extra_top\" : 1 }",
+      "fileMap": {
+        "3": {
+          "path": "only",
+          "source": "",
+          "function_locations": []
+        }
+      },
+      "expected": {
+        "preimage": "{\"debugInfo\":{\"z\":3,\"empty_obj\":{},\"empty_arr\":[],\"a\":2,\"nested\":{\"b\":[{\"d\":{\"e\":[[],[{}]]}}],\"a\":null,\"t\":true,\"f\":false},\"   spaced key \":\" v \"},\"files\":[[3,\"only\",\"\",[]]]}",
+        "preimageUtf8Length": 174,
+        "preimageSha256": "4f2cab374989f240a35bc866c8105e45cba8adcde16cb10f3add0090b01f8cdb",
+        "debugDigest": "4f2cab374989f240a35bc866c8105e45cba8adcde16cb10f3add0090b01f8cdb"
+      }
+    },
+    {
+      "name": "file-ids-and-location-order",
+      "note": "File ids whose numeric order (2, 9, 10, 100) differs from lexical; locations unsorted, with equal starts ordered by name in UTF-16 code-unit order (an astral name sorts BEFORE U+FFFF there, though after it by code point); one entry with camelCase functionLocations; one with none; extra location fields ignored.",
+      "debugSymbols": {
+        "public_dispatch": "q1ZKSU0qTY/PzEvLL1ayiq5WSirKzMnJTI/PyU9OLMnMzwOKVtfqKMG48SVFqalAISUk+ejY2trYWgA="
+      },
+      "decodedText": "{\"debug_infos\":[{\"brillig_locations\":{},\"location_tree\":{\"locations\":[]}}]}",
+      "fileMap": {
+        "2": {
+          "path": "two",
+          "source": "w"
+        },
+        "9": {
+          "path": "nine",
+          "source": "y",
+          "function_locations": [
+            {
+              "name": "￿",
+              "start": 0
+            },
+            {
+              "name": "😀",
+              "start": 0
+            },
+            {
+              "name": "é",
+              "start": 0
+            }
+          ]
+        },
+        "10": {
+          "path": "ten",
+          "source": "x",
+          "function_locations": [
+            {
+              "name": "b",
+              "start": 5,
+              "end": 9
+            },
+            {
+              "name": "a",
+              "start": 5
+            },
+            {
+              "name": "B",
+              "start": 5
+            },
+            {
+              "name": "z",
+              "start": 1
+            }
+          ]
+        },
+        "100": {
+          "path": "hundred",
+          "source": "z",
+          "functionLocations": [
+            {
+              "name": "camel",
+              "start": 3
+            },
+            {
+              "name": "case",
+              "start": 2
+            }
+          ]
+        }
+      },
+      "expected": {
+        "preimage": "{\"debugInfo\":{\"brillig_locations\":{},\"location_tree\":{\"locations\":[]}},\"files\":[[2,\"two\",\"w\",[]],[9,\"nine\",\"y\",[[0,\"é\"],[0,\"😀\"],[0,\"￿\"]]],[10,\"ten\",\"x\",[[1,\"z\"],[5,\"B\"],[5,\"a\"],[5,\"b\"]]],[100,\"hundred\",\"z\",[[2,\"case\"],[3,\"camel\"]]]]}",
+        "preimageUtf8Length": 239,
+        "preimageSha256": "8e779895fea45551a2e91d788e5ca4eb113cc01afe0c89484b3ef65950cfb096",
+        "debugDigest": "8e779895fea45551a2e91d788e5ca4eb113cc01afe0c89484b3ef65950cfb096"
+      }
+    }
+  ],
+  "realReleases": {
+    "@aztec-labs/protocol-contracts@6.0.0": {
+      "preimageUtf8Length": 317719,
+      "preimageSha256": "1a8cf8dfa8476a71f975be6cab069543f240b23d2edee7d9c29c533724d587b7",
+      "debugDigest": "1a8cf8dfa8476a71f975be6cab069543f240b23d2edee7d9c29c533724d587b7"
+    },
+    "@aztec/protocol-contracts@5.3.0-nightly.20260819": {
+      "preimageUtf8Length": 324322,
+      "preimageSha256": "9c4f1c54b0c47d7223369d093bd8971107a4947d9e7f0c5b2cb262426eb6ab35",
+      "debugDigest": "9c4f1c54b0c47d7223369d093bd8971107a4947d9e7f0c5b2cb262426eb6ab35"
+    }
+  }
+}

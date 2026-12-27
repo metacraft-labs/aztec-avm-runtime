@@ -4,8 +4,7 @@
 # skip: a check that cannot run in the current environment exits non-zero with
 # a reason, it never prints "SKIP" and reports success.
 #
-# The M0 verification set (see
-# codetracer-specs/Planned-Work/Aztec-AVM-Runtime.milestones.org):
+# The M0 verification set (the Aztec-AVM-Runtime campaign plan's):
 #
 #   just check-repo-hygiene            flake + lock + .envrc + no uncommitted generated files,
 #                                      and verify-advertised-systems
@@ -1021,6 +1020,16 @@ verify-carry-applies:
 # The ledger is what the data renders to, and every entry is complete for its status.
 verify-carry-ledger:
     @verification/verify_carry_ledger_complete.sh
+    @verification/verify_downstream_overlay_recorded.sh
+    @verification/verify_downstream_overlay_recorded.sh --mutate
+
+# The patch-series repository (renamed codetracer-specs -> codetracer-pm) is located only by
+# verification/lib_patch_series.sh and tools/patch_series.py; no other code line joins a path onto
+# the old name. Control: a scratch tree's two hard-coded paths are flagged, its comment is not.
+# Second line: a scanner that takes every line for a comment must be caught. Offline.
+verify-no-hardcoded-patch-series-path:
+    @verification/verify_no_hardcoded_patch_series_path.sh
+    @verification/verify_no_hardcoded_patch_series_path.sh --mutate
 
 # An accepted patch drops out of the carry set; positive and negative controls.
 verify-carry-drop:
@@ -1093,6 +1102,61 @@ verify-reactor-transcripts:
 test-runquota-bridge:
     @verification/test_runquota_bridge.sh
     @verification/test_runquota_bridge.sh --mutate
+
+# The prefix every cargo here runs under (lib_toolchain.sh's tc_rust_ensure) carries Reprobuild's
+# cargo shim in front of rustup's proxies on Linux when the shim ships beside `repro`, so builds
+# record their live sets for `repro cargo gc`; then two mutated copies of the library must fail it.
+# Light: stubs, no toolchain install. The end-to-end part runs through a real shim from
+# REPRO_CARGO_SHIM_REAL or beside the `repro` on PATH, and says so when there is none.
+test-cargo-shim-path:
+    @verification/test_cargo_shim_on_toolchain_path.sh
+    @verification/test_cargo_shim_on_toolchain_path.sh --mutate
+
+# A Rust toolchain's lib/ carries a linker script (`INPUT(<the real libLLVM>)`) among its ELF files:
+# every supplier is classified before its store paths are collected and rooted, refusals do not
+# depend on where the bad file sits, and the interpreter is rooted; then six mutated copies of the
+# library must fail it. Light: a fixture toolchain, no download; patchelf comes from flake.lock.
+test-toolchain-linker-script:
+    @verification/test_toolchain_linker_script_supplier_classified.sh
+    @verification/test_toolchain_linker_script_supplier_classified.sh --mutate
+
+# Every check (lib.sh) hands bb.js the dev shell's locked bb wrapper or no native bb at all: an
+# inherited BB_BINARY_PATH naming any other bb, here a working copy of the wrapper, stops the check
+# by name, while the developer's override still holds outside the checks; the wrapper and an unset
+# variable run, and the transcript's receipt carries the wrapper, loader and payload sha256.
+# A refusal exits with the caller's precondition status (the differential runner's 2), and a stale
+# dev shell (a wrapper built from another bb.js version than diffsim's lock) is refused too. The
+# second line re-runs the test against copies of lib.sh with one guard disabled each; every one
+# must make it fail.
+# Light: a probe check and a few `nix develop` entries, no build. Linux only.
+test-locked-bb:
+    @verification/test_checks_run_only_the_locked_bb.sh
+    @verification/test_checks_run_only_the_locked_bb.sh --mutate
+
+# The replay refuses, by name, a native bb that is not its own bb.js's (the dev shell's v5 diffsim
+# oracle made every v6 body fail to decode), and a body the store's verifier refuses is reported as
+# `body-store-refused`, not as an unreachable node. Controls: unset, bb.js's own bb and a missing
+# path all run; a dead transport is still `replay-node-unreachable`. The second line re-runs the
+# test against copies of the replay with one piece disabled each; every one must make it fail.
+# Light: no network, no build. Linux dev shell (it needs AZTEC_LOCKED_BB).
+# The published avm.wasm's tree has pinned inputs (pins.json, the publish anchor: the v6 base, each
+# patch's sha256 and the patch-series commit five come from, the fork commit, the prepared tree's
+# hash), the digests and both tree hashes are recomputed here without a build, and only the publish
+# tree reads the anchor. The second line runs three negative controls. Light: no build, no checkout.
+# Every package path replay/tools/build_browser_bundle.mjs spells out names a package replay's
+# package-lock.json installs (and exists, when replay/node_modules does). The old @aztec/ scope made
+# the bundle refuse to start after a successful npm ci. Second line: the negative control.
+test-replay-bundle-paths:
+    @verification/test_replay_bundle_paths_are_installed.sh
+    @verification/test_replay_bundle_paths_are_installed.sh --mutate
+
+verify-v6-publish-anchor:
+    @verification/verify_v6_publish_anchor.sh
+    @verification/verify_v6_publish_anchor.sh --mutate
+
+test-replay-foreign-bb:
+    @verification/test_replay_refuses_a_foreign_bb.sh
+    @verification/test_replay_refuses_a_foreign_bb.sh --mutate
 
 # The gate that the step-stream check (and test_observer_disabled_is_free) consult before timing:
 # it must pass where this job is not starved of CPU and refuse (exit 3) where it is, judged by PSI
@@ -1458,6 +1522,14 @@ verify-m16:
     fi
     exit "$rc"
 
+# The input-check step is lifted out of the workflow and run in scratch layouts, where the retired
+# Planned-Work/ path is refused, and the commit that changed it is shown to have changed nothing
+# else. Not part of verify-m16: it reads this repository's history back to a9b8dac, which the job's
+# shallow checkout does not have. Light: no build; YAML via python3's yaml module or yq.
+# The M16 job's input check admits the milestone at milestones/, where the job's clone puts it.
+test-m16-workflow-admission:
+    @verification/test_m16_workflow_admits_canonical_milestone.sh
+
 # ---------------------------------------------------------------------------
 # M17 — the Node host: driving avm.wasm from Node.js
 #
@@ -1469,6 +1541,8 @@ verify-m16:
 #   just verify-node-reuse         verify_wasi_shim_reuse_decision_recorded
 #   just verify-node-steps         test_node_step_stream_batching
 #   just verify-exported-name-guard  test_large_assignment_survives_an_exported_name
+#   just verify-node-wasi-fast-call-gc  test_wasi_fast_call_gc_is_not_a_sigsegv  (on node 22, once)
+#   just verify-node-script-checks-gated  verify_node_script_checks_are_gated
 #   just verify-m17                all of them, in order
 #
 # `verify-node-gate` is the one that BUILDS: M12's nine-patch tree inside M17's own work
@@ -1478,6 +1552,31 @@ verify-m16:
 # `verify-exported-name-guard` is carried from M11 rather than being M17's own: an ambient
 # exported `out` put 738 KB into the environment and made every later exec fail E2BIG. It builds
 # nothing and takes no work directory.
+#
+# `verify-node-wasi-fast-call-gc` MEASURES ON A SECOND ENGINE. Its subject is the loader's
+# `--no-turbo-fast-api-calls` (aztec-avm-runtime#24), and its loader arm means something only when
+# its control arm dies by SIGSEGV. That happens on node 22.23.2 and not on the shell's node 24,
+# where the test exits 77, NOT MEASURABLE. The dev shell exports nixpkgs' nodejs_22 at this
+# flake.lock as NODE22_PATH, off PATH, and the recipe passes it as NODE_UNDER_TEST. It is a Node
+# script, not a `verification/*.sh`, so this gate runs it through its recipe, once per run.
+#   * On Linux x86_64, where the crash was measured, a 77 FAILS the gate: a gate that accepted
+#     "could not measure" would pass without measuring. nodejs_22 follows nixpkgs on purpose, not an
+#     exact pin: after a bump that ships the V8 fix, that 77 is the signal to drop the workaround.
+#   * Anywhere else a 77 is reported as "not reproduced on this platform" and passes: nobody has
+#     seen the crash there, so a control arm that survives says nothing about the loader.
+#   * The control arm dies by SIGSEGV on purpose, so the recipe runs with core dumps off.
+#
+# `verify-node-script-checks-gated` holds the Node-script checks' wiring in place, by BEHAVIOUR: it
+# runs this gate and `verify-replay-working-tree` on a scratch copy of this Justfile with a fake
+# `node`, and fails unless each test it owns is invoked, a failure of any one of them fails its
+# gate, and the fast-call recipe refuses to pass unmeasured or without an engine. It also fails if
+# any Node-script check in verification/ is run by no gate. Of the three tests it owns, only the
+# fast-call one runs in CI, here; the two replay ones run in `verify-replay-working-tree`, which no
+# CI job runs yet. It lives in this gate, not beside M20's `verify_named_checks_exist`, because the
+# gap was this gate's (the fast-call test is node-host's) and M20's check resolves names rather than
+# running gates; it scans all of verification/ regardless. It cannot see its own removal from the
+# list below: that needs a pin from outside this gate. No build and no network; it never runs the
+# measurement itself.
 # ---------------------------------------------------------------------------
 
 # The pinned V8 compiles avm.wasm's try_table, and the guard is shown to be able to fail. BUILDS.
@@ -1512,6 +1611,35 @@ verify-node-steps:
 verify-exported-name-guard:
     @verification/test_large_assignment_survives_an_exported_name.sh
 
+# A GC inside node:wasi's fd_write fast call does not kill the process, MEASURED on the dev shell's node 22.
+# Strict on Linux x86_64, where the crash was measured; elsewhere a 77 is "not reproduced on this platform".
+verify-node-wasi-fast-call-gc:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -x "${NODE22_PATH:-}" ]; then
+      echo "verify-node-wasi-fast-call-gc: no pinned node 22 (NODE22_PATH='${NODE22_PATH:-}')." >&2
+      echo "  Remedy: run it in this repository's dev shell (nix develop, or direnv), which exports it." >&2
+      exit 2
+    fi
+    # The control arm dies by SIGSEGV on purpose: core dumps off, so no core file lands in the checkout.
+    ulimit -c 0
+    NODE_UNDER_TEST="$NODE22_PATH" node verification/test_wasi_fast_call_gc_is_not_a_sigsegv.mjs
+    st=$?
+    if [ "$st" -eq 77 ]; then
+      platform="$(uname -s)-$(uname -m)"
+      if [ "$platform" != "Linux-x86_64" ]; then
+        echo "verify-node-wasi-fast-call-gc: not reproduced on this platform ($platform). The crash was measured on Linux x86_64 only, so a control arm that survives here is not a failure." >&2
+        exit 0
+      fi
+      echo "verify-node-wasi-fast-call-gc: NOT MEASURED on $NODE22_PATH ($("$NODE22_PATH" --version 2>/dev/null)): the control arm did not die by SIGSEGV." >&2
+      echo "  After a nixpkgs bump that ships the V8 fix, this 77 is the signal to drop node-host's --no-turbo-fast-api-calls workaround (aztec-avm-runtime#24); nodejs_22 follows nixpkgs because an exact pin would hide that. Until then a gate does not pass unmeasured." >&2
+    fi
+    exit "$st"
+
+# Every Node-script check is run by something, the regression tests by their gates, the fast-call one measured.
+verify-node-script-checks-gated:
+    @verification/verify_node_script_checks_are_gated.sh
+
 # Run the whole M17 verification set; every check runs even if an earlier one fails.
 verify-m17:
     #!/usr/bin/env bash
@@ -1525,11 +1653,15 @@ verify-m17:
       test_node_loader_instance_reuse \
       test_node_step_stream_batching \
       verify_node_peak_memory_budget \
-      test_large_assignment_survives_an_exported_name
+      test_large_assignment_survives_an_exported_name \
+      verify_node_script_checks_are_gated
     do
       echo "=== $check"
       verification/"$check".sh || rc=1
     done
+    # The Node-script check, through its own recipe, which passes it the pinned node 22.
+    echo "=== verify-node-wasi-fast-call-gc"
+    "{{just_executable()}}" --justfile "{{justfile()}}" verify-node-wasi-fast-call-gc || rc=1
     if [ "$rc" -ne 0 ]; then
       echo "verify-m17: FAILED" >&2
     else
@@ -2320,6 +2452,13 @@ verify-m26:
 avm-wasm-build-m27:
     @verification/build_avm_wasm_m27.sh
 
+# L1-to-L2 message reads: M27's thirteen overlays plus verification/l7/0001-*.patch, which records
+# each L1TOL2MSGEXISTS check (index, hash, answer) and adds a seed export for the resident L1-to-L2
+# tree. Builds under $L7_WORK (default ~/.cache/aztec-l7-l1-to-l2) and runs the overlay's seven C++
+# tests under V8. HEAVY: run it on a build host under heavy-slot.
+avm-wasm-build-l7:
+    @verification/build_avm_wasm_l7.sh
+
 # Build the browser bundles. FAILS if a chunk exceeds its recorded gzipped budget.
 browser-build:
     @node browser/build.mjs
@@ -2801,8 +2940,8 @@ verify-m32:
 # ---------------------------------------------------------------------------
 # L0 — the node client, and what it is allowed to reach
 #
-# THE FIRST MILESTONE OF A DIFFERENT CAMPAIGN. `codetracer-specs/Planned-Work/
-# Aztec-Live-Chain-Replay.milestones.org` produces a CodeTracer `.ct` recording from a transaction
+# THE FIRST MILESTONE OF A DIFFERENT CAMPAIGN. The Aztec-Live-Chain-Replay
+# campaign produces a CodeTracer `.ct` recording from a transaction
 # that has ALREADY SETTLED on a live Aztec chain. It shares this repository, this Justfile and
 # CAMPAIGN-BRIEF.md's discipline with Aztec-AVM-Runtime, and almost nothing else: that campaign
 # executes transactions it produced itself, this one executes transactions someone else produced.
@@ -2824,7 +2963,8 @@ verify-m32:
 #
 # The replay tree these checks EXECUTE is the pinned historical runtime (below), on `npm.current`,
 # NOT on `npm.deletion_era` like `orchestration/`, and the two are not interchangeable. The working
-# tree's `replay/node_modules` (`@aztec-labs/*` 6.0.0) is what `typecheck-replay` reads.
+# tree's `replay/node_modules` (`@aztec-labs/*` 6.0.0) is what `typecheck-replay` reads, and what
+# `verify-replay-working-tree`'s first test imports; neither is a floor.
 # ---------------------------------------------------------------------------
 
 # THE PINNED HISTORICAL REPLAY RUNTIME the Live-Chain-Replay floors execute (pins.json
@@ -2833,7 +2973,8 @@ verify-m32:
 # on this one and the checks assert they ran against exactly that commit. It is a no-op when the
 # directory already verifies; otherwise it `git archive`s the commit (fetching that one commit from
 # origin in a shallow checkout) and runs `npm ci` from the commit's own lockfile. The checks never
-# do this themselves: run directly, a floor check DIES naming this recipe.
+# do this themselves: run directly, a floor check DIES naming this recipe. `verify-replay-working-tree`
+# is not a floor and does not depend on it: it runs the working tree's replay/ and reads no fixture.
 materialize-historical-replay:
     @python3 tools/historical_replay.py materialize
 
@@ -3085,6 +3226,506 @@ replay-settled fixture='replay/fixtures/testnet_replay_tx.json' module=avm_wasm_
     cd "{{justfile_directory()}}/replay" \
       && node tools/replay_settled_transaction.mjs \
            --fixture "{{justfile_directory()}}/{{fixture}}" --module "{{module}}"
+
+# ---------------------------------------------------------------------------
+# The working tree's replay/ — two regression tests that need no fixture and no module
+#
+#   just verify-l2-l1-to-l2-refusal  test_l1_to_l2_message_read_refuses_by_name
+#   just verify-l2-signal-death      test_replay_driver_names_a_signal_death
+#   just verify-l2-hydration-bound   test_hydration_bound_lets_a_long_run_converge
+#   just verify-l2-replay-budget     test_replay_budget_refuses_a_slow_run
+#   just verify-l2-leaf-index        test_leaf_index_is_exact
+#   just verify-historical-guards    test_historical_replay_guards
+#   just verify-l6-overlay-construction  verify_intra_block_overlay_construction
+#   just verify-l6-overlay-refusals      verify_intra_block_overlay_inconsistency_refuses
+#   just verify-l6-note-hash-refusal     verify_note_hash_read_refuses_not_absent
+#   just verify-l6-note-hash-placement   verify_note_hash_placement_and_own_index
+#   just verify-l2-l1-to-l2-seed     test_l1_to_l2_message_seed_decides_by_node
+#   just verify-l2-body-store-binding  verify_body_store_payload_binding
+#   just verify-l6-history-selector  verify_history_selector_reaches_below_the_window
+#   just verify-l6-body-store        verify_block_body_store_verifies_each_body
+#   just verify-l6-deploy-and-call   verify_deploy_and_call_row_is_separate
+#   just verify-l6-live-run-script   verify_intra_block_live_run_selects_and_exits
+#   just verify-l5-debug-binding     verify_aztec_debug_info_binding
+#   just verify-replay-working-tree  all of them, in order
+#
+# THE THREE L6 CHECKS (2026-12-19, proposed milestone L6 "Intra-Block Prestate") run the working
+# tree's replay/ the same way: a hand-built block, a node model derived from it and a fake AVM, so
+# no fixture, no module and no network. They are the offline floor of L6's verification; its P1/N1/N6
+# over live-captured blocks needs avm.wasm (`verification/run_intra_block_live.sh`, capable host).
+# THE L6 PLACEMENT CHECK (2026-12-19, L6 note-hash deliverable) runs the hosts' shipped
+# `placeNoteHash` / `padNoteHashTreeTo` over a modelled module note-hash tree, through the same loop.
+# With AVM_WASM_PATH set it also runs its real-module arm: the shipped Node host instantiated on that
+# avm.wasm, placing, refusing and padding through the instance it returns (and the browser host the
+# same way when the module carries the poseidon2 exports; otherwise its wiring). Unset, that arm
+# prints NOT RUN and the check passes on its offline arms; a set path naming no module fails it.
+# Its real-module timing is `replay/tools/measure_place_note_hash.mjs`, which needs avm.wasm and is
+# run by hand, in no gate.
+# THE FOUR L6 v3 CHECKS (2026-12-19, plan items 1-4) are that run's offline floor: the history
+# selector over a stub node, the keyless body store over a stub store and a stub node (each body
+# verified, or refused by name), the deploy-and-call row, and the run script's block choice and exit codes
+# with a fake `node` standing in for its drivers. No module, no network.
+#
+# THE DEBUG-BINDING CHECK (2026-12-19) resolves the installed FeeJuice artifact against the class it
+# registers and drives the working tree's resolver, providers and recorder seam: source-level debug
+# information only for a `pinned-package` (or `rebuilt`) binding, `debug-conflict` refusing in either
+# provider order, corroboration counted by source type. An explorer's answer comes from a stand-in
+# fetch and the ct writer is a stand-in that records positions, so no network and no module. CI runs
+# it: the `noir-call-frames` job of .github/workflows/avm-wasm.yml calls `just verify-l5-debug-binding`
+# after its replay/ `npm ci`.
+#
+# NOT A FLOOR. The Live-Chain-Replay floors execute the pinned historical runtime over the committed
+# v5 corpus (DRIFT.md D36), and neither of these is in one. These two execute the WORKING TREE's
+# replay/, the v6 runtime the follower ships, because what they guard is newer than that pin: a
+# converged replay that READ the L1->L2 message tree is refused by name (00307f1), and a replay
+# driver killed by a signal is reported as RuntimeCrashed, exit 128 + signo (fc4d012). They read no
+# fixture and need no module (a fake host plays the AVM's hints back, and a tiny entry script takes
+# the signal), so they are not a v6 floor either: that still needs a corpus captured from a v6
+# chain. Whether a floor should also run them is a D36 question for the owner; until it is decided
+# they have this gate, and no floor's subject changes.
+#
+# THE FIRST NEEDS replay/'s OWN INSTALL, `(cd replay && npm ci)` (AGENTS.md), because it imports
+# replay/src; without it the recipe exits 2 naming that remedy, and the gate fails. No CI job runs
+# this gate as a whole yet; of its recipes only verify-l5-debug-binding is in CI (the
+# noir-call-frames job). `verify_node_script_checks_are_gated`, which verify-m17 runs, holds the
+# wiring: it runs this gate on a scratch copy of this Justfile with a fake `node`, and fails unless
+# both tests are invoked and a failure of either one fails the gate.
+# ---------------------------------------------------------------------------
+
+# A converged replay that READ the L1->L2 message tree is refused by name, not reported. Working tree.
+verify-l2-l1-to-l2-refusal:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-l1-to-l2-refusal: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_message_read_refuses_by_name.mjs
+
+# An L1->L2 read the node does not confirm is refused only on a round that changed nothing else; on a
+# round that also seeded state it is decided again next round. Both live-captured bridge claims in
+# replay/fixtures replay offline and reproduce, each after a deferral; the second line runs them
+# against a copy of the replay that confirms on every round, which must refuse both. Needs a module
+# with the L1-to-L2 overlay: AVM_WASM_PATH=<avm.wasm> just verify-l7-converged-round. Working tree.
+verify-l7-converged-round:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-converged-round: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_read_decided_on_converged_round.mjs || exit $?
+    node verification/test_l1_to_l2_read_decided_on_converged_round.mjs --mutate
+
+# A mainnet call that reaches a chain of 20 undeclared callees (replay/fixtures/
+# mainnet_discovery_chain_tx.json) converges in about 22 rounds and reproduces; the second line runs
+# it with the bound at 12, which must refuse HydrationDidNotConverge. Needs a module:
+# AVM_WASM_PATH=<avm.wasm> just verify-hydration-discovery-chain. Working tree.
+verify-hydration-discovery-chain:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-hydration-discovery-chain: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_hydration_converges_a_discovery_chain.mjs || exit $?
+    node verification/test_hydration_converges_a_discovery_chain.mjs --mutate
+
+# An undeclared callee whose address is a SET_FF constant in a resolved contract's bytecode (testnet
+# 0x0b18421d, replay/fixtures/testnet_bytecode_constant_callee_tx.json) is discovered and reproduces;
+# a constant that is no contract costs no node question; one round asks the node about at most
+# MAX_DISCOVERED_PER_ROUND contracts. The second line runs three mutants (no bytecode source, no
+# bound, every window), each of which must fail its own arm. Needs a module:
+# AVM_WASM_PATH=<avm.wasm> just verify-discovery-bytecode-constants. Working tree.
+verify-discovery-bytecode-constants:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-discovery-bytecode-constants: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_discovery_reads_bytecode_constants.mjs || exit $?
+    node verification/test_discovery_reads_bytecode_constants.mjs --mutate
+
+# A --body-file is recorded in the replay report (and so in captured fixtures) by its sha256 and
+# length, never by its path; the second line runs a copy of the writer that records the path, which
+# must be caught. Offline, no module.
+verify-body-file-by-hash:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-body-file-by-hash: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_body_file_recorded_by_hash.mjs || exit $?
+    node verification/test_body_file_recorded_by_hash.mjs --mutate
+
+# L7 R3 at the module's export: avm_merkle_db_seed_l1_to_l2_message refuses a zero hash, an index below
+# the tree's size and one past its capacity (depth 36) with status 1, and a refusal leaves the instance
+# usable; an index past 32 bits seeds. Second line: the host methods from a copy that sends the index
+# as a JS number must fail it. AVM_WASM_PATH=<module with the overlay> just verify-l7-seed-export.
+verify-l7-seed-export:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-seed-export: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_seed_export_refuses.mjs || exit $?
+    node verification/test_l1_to_l2_seed_export_refuses.mjs --mutate
+
+# L7's negative controls over the live-captured bridge claims, offline: N1 (the node holds the
+# message under another hash: not confirmed, no trace), N2 (index i+1: not confirmed), N3 (the
+# recorded hash perturbed: not confirmed), N4 (the seed skipped by `--control skip-l1-to-l2-seed`:
+# the replay diverges, reported as a control; the flag refused beside any production flag) and N5
+# (a module without the record export: unanswerable), with the unedited fixture reproducing as the
+# control. Second line: the spec's mutations (drop the index comparison; accept a missing witness as
+# absent) and one for N4 (the loop ignores the control option) must each turn their arm red.
+# AVM_WASM_PATH=<module with the overlay> AVM_WASM_NO_OVERLAY_PATH=<module without it, e.g. the
+# published 0f2fb11e> just verify-l7-negative-controls.
+verify-l7-negative-controls:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-negative-controls: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l7_negative_controls.mjs || exit $?
+    node verification/test_l7_negative_controls.mjs --mutate
+
+# L7's offline checks in one: the decision over the node's answer (seed test), the refusal by name
+# (refusal test), P1 over both captured bridge claims (converged round), N1-N3 and N5 over the
+# captures, R3 at the module's export, that no fixture names a local path, and R1/R2 on the
+# module from the natively generated inputs, each with its mutations where it has one. Every leg runs and the recipe
+# fails if any did. R1/R2's native half and their mutation need a build: build-l7-reactor-r1r2.
+# AVM_WASM_PATH=<module with the overlay> AVM_WASM_NO_OVERLAY_PATH=<module without it> just verify-l7
+verify-l7:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    for v in AVM_WASM_PATH AVM_WASM_NO_OVERLAY_PATH; do
+      if [ -z "${!v:-}" ] || [ ! -f "${!v}" ]; then
+        echo "verify-l7: $v names no module (${!v:-unset})." >&2
+        exit 2
+      fi
+    done
+    failed=()
+    for r in verify-l2-l1-to-l2-seed verify-l2-l1-to-l2-refusal verify-l7-converged-round \
+             verify-l7-negative-controls verify-l7-seed-export verify-fixtures-no-local-paths \
+             verify-l7-reactor-r1r2 verify-refusal-facts; do
+      echo "== $r"
+      just "$r" || failed+=("$r")
+    done
+    if [ ${#failed[@]} -gt 0 ]; then
+      echo "verify-l7: FAILED: ${failed[*]}" >&2
+      exit 1
+    fi
+    echo "verify-l7: all legs pass"
+
+# tools/measure_protocol_contract_rung.mjs finds its inputs from its own location, --artifacts or
+# PROTOCOL_CONTRACT_ARTIFACTS, and measures FeeJuice at rung 1 from any working directory; the second
+# line runs a copy with a hard-coded path, which must fail. Offline, no module.
+verify-measure-rung-paths:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    node verification/test_measure_protocol_contract_rung_paths.mjs || exit $?
+    node verification/test_measure_protocol_contract_rung_paths.mjs --mutate
+
+# No committed fixture names a local path or host (absolute, Windows, ~/, ../, *.home.arpa, *.local,
+# file://): verification/scan_local_paths.py over every fixture, which FAILS when a file cannot be
+# read or parsed. Controls: every injected kind is found; a file that does not parse fails the scan.
+# Second line: a scanner that ignores a parse failure must be caught. Offline, no module.
+verify-fixtures-no-local-paths:
+    @verification/verify_fixtures_carry_no_local_paths.sh
+    @verification/verify_fixtures_carry_no_local_paths.sh --mutate
+
+# L7's R1 and R2 on avm.wasm, through the replay's own host methods: seed (i, h) and ask (h, i) ->
+# one record (i, h, true); ask (h', i) -> (i, h', false); no seed -> (i, h, false). The inputs are
+# the ones build-l7-reactor-r1r2 generated natively from the published tree
+# (verification/l7-r/reactor_r1r2_inputs.txt). AVM_WASM_PATH=<module with the overlay>. Offline.
+verify-l7-reactor-r1r2:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l7-reactor-r1r2: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l7_reactor_r1r2.mjs
+
+# HEAVY (a native and a wasm build of the published tree, about 20 minutes on 12 cores): verify-m12,
+# then R1/R2 and the no-seed control on the NATIVE reactor (writing the inputs the recipe above
+# reads), the same on the avm.wasm just built, and the mutation "record msg_hash as 0", which must
+# fail R1. Results in <out>.
+build-l7-reactor-r1r2 out:
+    @verification/build_l7_reactor_r1r2.sh {{out}}
+
+# A hydration run still converging past 12 rounds is reported; one that never converges is refused by
+# name at the bound. Working tree.
+verify-l2-hydration-bound:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-hydration-bound: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_hydration_bound_lets_a_long_run_converge.mjs
+
+# An L1->L2 message read is seeded only when the node confirms the tested hash at the tested index at
+# the settling block, and refused by name otherwise (replay/src/l1_to_l2_message_seed.ts). Working tree.
+verify-l2-l1-to-l2-seed:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-l1-to-l2-seed: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_l1_to_l2_message_seed_decides_by_node.mjs
+
+# Each body the single-transaction driver reads from the body store is verified against its
+# recomputed transaction hash and its calldata hashes, or refused by name. Working tree.
+verify-l2-body-store-binding:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-body-store-binding: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_body_store_payload_binding.mjs
+
+# A replay over its wall-clock budget is refused by name, ReplayBudgetExceeded, with no outcome; one
+# inside it is reported as before. Working tree.
+verify-l2-replay-budget:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-replay-budget: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_replay_budget_refuses_a_slow_run.mjs
+
+# The historical runtime's cache cannot be pointed anywhere, deletes only what is its own, and is
+# vouched for by a record outside itself. Working tree.
+verify-historical-guards:
+    @node verification/test_historical_replay_guards.mjs
+
+# releases/avm-wasm-ce867cfb.json is pins.json's anchors.cpp_v6_publish, and, given a module, the
+# module's bytes: `just verify-release-manifest path/to/avm.wasm`.
+verify-release-manifest module='':
+    @python3 verification/test_release_manifest_matches_pins.py {{ if module != '' { '--module ' + module } else { '' } }}
+
+# A tree leaf index becomes a number only when that is exact; otherwise it is refused by name. Working
+# tree.
+verify-l2-leaf-index:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l2-leaf-index: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_leaf_index_is_exact.mjs
+
+# A replay driver killed by a signal still names the death: RuntimeCrashed, exit 128 + signo. Working tree.
+verify-l2-signal-death:
+    @node verification/test_replay_driver_names_a_signal_death.mjs
+
+# L6: the intra-block overlay O_k and its per-block boundary checks (C2), unit by unit. Working tree.
+verify-l6-overlay-construction:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-overlay-construction: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_intra_block_overlay_construction.mjs
+
+# L6: N2-N5 refuse as IntraBlockOverlayInconsistent before any outcome; P1/N1 through the real loop.
+verify-l6-overlay-refusals:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-overlay-refusals: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_intra_block_overlay_inconsistency_refuses.mjs
+
+# L6 N7: a note-hash read the overlay cannot place is refused by name, never answered "absent".
+verify-l6-note-hash-refusal:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-note-hash-refusal: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_note_hash_read_refuses_not_absent.mjs
+
+# L6: placeNoteHash's three named guards, and the own note hashes at parent + k*MAX_NOTE_HASHES_PER_TX.
+verify-l6-note-hash-placement:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-note-hash-placement: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_note_hash_placement_and_own_index.mjs
+
+# An Aztec class's debug information is shown at source level only when it is bound (pinned package
+# or rebuild); conflicts refuse, corroboration counts source types. Working tree, offline.
+# It also runs verify_source_display_commit_label_is_unread with its controls (--mutate): the
+# source-display list's `commit` provenance label is read by nothing and fetched by nothing; only
+# its sha256 is compared (T17). Both always run; the recipe exits with the first failing status.
+verify-l5-debug-binding:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l5-debug-binding: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_aztec_debug_info_binding.mjs
+    rc=$?
+    node verification/verify_source_display_commit_label_is_unread.mjs --mutate
+    guard=$?
+    if [ "$rc" -eq 0 ]; then rc=$guard; fi
+    exit "$rc"
+
+# A class the node no longer serves is bound by recomputation from a pinned artifact, with the
+# stdlib of the artifact's own release loaded only from a read-only Nix-built install, only when
+# its recomputed preimage hashes to the executed class id; a node naming another class is refused,
+# an unresolved class carries no class source, and the container states it
+# (verification/verify_class_recomputation.mjs). The second line runs five mutations, each of which
+# must turn its arm red. Dev shell (AZTEC_PINNED_RELEASE_FETCHES, AZTEC_RECOMPUTER_INSTALL).
+verify-class-recomputation:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ -z "${AZTEC_RECOMPUTER_INSTALL:-}" ] || [ ! -d "$AZTEC_RECOMPUTER_INSTALL/node_modules/@aztec/stdlib" ] \
+       || [ -z "${AZTEC_RECOMPUTER_PIN:-}" ] || [ ! -f "$AZTEC_RECOMPUTER_PIN" ] \
+       || [ -z "${AZTEC_RECOMPUTER_RELEASE_RUNTIME:-}" ] || [ ! -x "$AZTEC_RECOMPUTER_RELEASE_RUNTIME/bin/recompute-node" ]; then
+      echo "verify-class-recomputation: no Nix-built recomputer install and pin (AZTEC_RECOMPUTER_INSTALL, AZTEC_RECOMPUTER_PIN)." >&2
+      echo "  Remedy: enter this repository's dev shell (nix develop)." >&2
+      exit 2
+    fi
+    node --experimental-strip-types verification/verify_class_recomputation.mjs || exit $?
+    node --experimental-strip-types verification/verify_class_recomputation.mjs --mutate
+
+# A replay that refuses after resolving its contracts prints one `replay: refusal-facts` stderr line
+# naming their classes, each resolved as of the settling block; a refusal before resolution prints
+# none (verification/test_refusal_facts.mjs). The second line runs the driver without the line, which
+# must be caught. Needs AVM_WASM_PATH (a module with the L1-to-L2 overlay); a leg of verify-l7.
+verify-refusal-facts:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    node --experimental-strip-types verification/test_refusal_facts.mjs || exit $?
+    node --experimental-strip-types verification/test_refusal_facts.mjs --mutate
+
+# L6 v3: the history selector finds multi-transaction blocks below the window, within --max-scan.
+verify-l6-history-selector:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-history-selector: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_history_selector_reaches_below_the_window.mjs
+
+# L6 v3: the block driver's body store verifies every body, and refuses one that does not by name.
+verify-l6-body-store:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-body-store: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_block_body_store_verifies_each_body.mjs
+
+# L6 finding 5: deploy-and-call subjects are tagged, and reported in their own row, not the totals.
+verify-l6-deploy-and-call:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-deploy-and-call: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_deploy_and_call_row_is_separate.mjs
+
+# L6 v3: run_intra_block_live.sh honours explicit lists, selects history by default, exits 2 on none.
+verify-l6-live-run-script:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-l6-live-run-script: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/verify_intra_block_live_run_selects_and_exits.mjs
+
+# Run them all; every check runs even if an earlier one fails. No fixture, no module, no network.
+# THE RECOMPUTER RUNTIME BUILDS FROM THIS SOURCE ALONE: nix/replay-recomputer-runtime.nix, built
+# from a store copy of the source with the locked nixpkgs (as blocktracer builds it), gives the
+# flake's own derivations; a changed launcher byte makes the check red.
+verify-recomputer-runtime-standalone:
+    @verification/verify_recomputer_runtime_standalone.sh
+    @verification/verify_recomputer_runtime_standalone.sh --mutate
+
+# THE RECOMPUTATION TOOL A SERVICE UNIT RUNS (replay/tools/recompute_executed_classes.mjs), run
+# through the release runtime's launcher with fixed arguments and requests on stdin.
+verify-recompute-executed-classes:
+    @node --experimental-strip-types verification/verify_recompute_executed_classes.mjs
+    @node --experimental-strip-types verification/verify_recompute_executed_classes.mjs --mutate
+
+verify-replay-working-tree:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    rc=0
+    for recipe in \
+      verify-l2-l1-to-l2-refusal \
+      verify-l2-signal-death \
+      verify-l2-hydration-bound \
+      verify-l2-replay-budget \
+      verify-l2-leaf-index \
+      verify-historical-guards \
+      verify-l6-overlay-construction \
+      verify-l6-overlay-refusals \
+      verify-l6-note-hash-refusal \
+      verify-l6-note-hash-placement \
+      verify-l2-l1-to-l2-seed \
+      verify-l2-body-store-binding \
+      verify-l6-history-selector \
+      verify-l6-body-store \
+      verify-l6-deploy-and-call \
+      verify-l6-live-run-script \
+      verify-l5-debug-binding \
+      verify-class-recomputation \
+      verify-recomputer-runtime-standalone \
+      verify-recompute-executed-classes
+    do
+      echo "=== $recipe"
+      "{{just_executable()}}" --justfile "{{justfile()}}" "$recipe" || rc=1
+    done
+    if [ "$rc" -ne 0 ]; then
+      echo "verify-replay-working-tree: FAILED" >&2
+    else
+      echo "verify-replay-working-tree: all checks passed"
+    fi
+    exit "$rc"
 
 # THE ONE L2 RECIPE THAT NEEDS A LIVE CHAIN. With no `tx=` it walks back from the tip, bounded by
 # `getBlockNumber('finalized')` rather than by a guessed depth, and takes the first transaction that
@@ -3345,7 +3986,7 @@ verify-l5-browser engine='/tmp/l5engine': materialize-historical-replay
 # The mutation harness. Restores by digest and refuses to start over a tree a previous run left
 # mutated — see the script's header for the two red lines it obeys.
 l5-mutations *arms:
-    @scratchpad/campaign/l5-mutations.sh {{arms}}
+    @verification/l5_mutations.sh {{arms}}
 
 verify-browser-replay-dd9: materialize-historical-replay
     @verification/verify_browser_replay_dd9_clean.sh
@@ -3583,6 +4224,19 @@ m36-arms:
 # inside one measurement.
 verify-m37-noir:
     @verification/verify_noir_base_is_reconciled.sh
+
+# verify_noir_base_is_reconciled takes its publication verdicts (ZERO wasm/webpage refs, the
+# codetracer positive control, the working branch and its tip) from one successful
+# `git ls-remote --heads` of the Noir remote: a listing that fails, is empty or does not parse is
+# `publication unverified`, never zero, and the local remote-tracking refs never decide one. Runs
+# the check against a scratch Noir checkout whose origin is clean, leaked, diverged, unreachable,
+# missing, empty, or answered by a git shim with a failed, hung, cut-short or unparseable listing;
+# then an unmutated copy of the check must pass it and ten mutated copies must each fail it on
+# their own arm. Light: scratch repositories and the loopback only, no Noir clone. Not part of
+# `verify-m37`, whose total counts the checks themselves.
+test-m37-publication-verdict:
+    @verification/test_m37_publication_verdict_needs_ls_remote.sh
+    @verification/test_m37_publication_verdict_needs_ls_remote.sh --mutate
 
 verify-m37-anchor:
     @verification/verify_aztec_ts_anchor_current.sh

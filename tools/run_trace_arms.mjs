@@ -466,6 +466,13 @@ if (ARTIFACT) {
 // ARM: unit — the two pure functions, on inputs whose answers are checkable by hand.
 // ---------------------------------------------------------------------------
 {
+  const refusalOf = (f) => {
+    try {
+      return { accepted: f() };
+    } catch (e) {
+      return { refused: e?.name ?? 'unknown' };
+    }
+  };
   const src = 'let a = 1;\nlet bb = 22;\n\nlet ccc = 333;\n';
   out.unit = {
     lineLengths: lineLengths(src),
@@ -475,9 +482,11 @@ if (ARTIFACT) {
     at11: lineColumnOf(src, 11),
     at24: lineColumnOf(src, 24),
     atEnd: lineColumnOf(src, src.length),
-    // Past the end is clamped rather than throwing: a debug span pointing outside a file is an
-    // artifact defect, and a resolver that throws on one loses the whole recording.
-    pastEnd: lineColumnOf(src, src.length + 1000),
+    // Past the end, and before the start, is REFUSED by name rather than clamped to the last line:
+    // a clamped offset would be a position the debug information never named. `ContractSourceMap`
+    // catches the refusal per location, so the step is unpositioned and the recording survives.
+    pastEnd: refusalOf(() => lineColumnOf(src, src.length + 1000)),
+    beforeStart: refusalOf(() => lineColumnOf(src, -1)),
     // Non-ASCII: Noir's span is a BYTE offset and a JS string is UTF-16, so byte offset 2 lands
     // AFTER the two-byte 'é' — column 2. Both answers are computed rather than described, because
     // upstream's own TypeScript resolver (`simulator/src/common/errors.ts:120-127`) uses

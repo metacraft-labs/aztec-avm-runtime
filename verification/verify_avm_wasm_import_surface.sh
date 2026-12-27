@@ -53,8 +53,8 @@ note "work directory: $M12_WORK"
 m12_tree >/dev/null
 note "tree: $M12_TREE ($(git -C "$M12_TREE" rev-parse --short HEAD))"
 
-assert_eq "the tree is $M6_BASE_REV + exactly nine patches" \
-  9 "$(git -C "$M12_TREE" rev-list --count "$M6_BASE_REV..HEAD")"
+assert_eq "the tree is $M12_BASE_REV (the publish base) + exactly $M12_PATCH_COUNT patches" \
+  "$M12_PATCH_COUNT" "$(git -C "$M12_TREE" rev-list --count "$M12_BASE_REV..HEAD")"
 assert_file "M12's overlay patch is the artefact under test" "$M12_PATCH_9"
 
 # The option's DEFAULT comes from the patch, not from a cache. Asserting what the thing SETS,
@@ -307,9 +307,9 @@ for back in path_open path_create_directory path_unlink_file fd_readdir sock_acc
   assert_ge "the no-gc control DOES import $back" 1 \
     "$(printf '%s\n' "$nogc_imports" | grep -cx "wasi_snapshot_preview1\.$back")"
 done
-assert_eq "and its export list is still the thirty-nine the link line names — only the collector changed" \
+assert_eq "and its export list is still the $M12_EXPECTED_EXPORT_COUNT the link line names — only the collector changed" \
   "$M12_EXPECTED_EXPORT_COUNT" "$(m12_wasm_module_exports "$NOGC" | grep -c .)"
-note "no-gc control: $NOGC_WASI WASI imports against the reactor's $M12_EXPECTED_WASI_IMPORT_COUNT, with the same 39 exports"
+note "no-gc control: $NOGC_WASI WASI imports against the reactor's $M12_EXPECTED_WASI_IMPORT_COUNT, with the same $M12_EXPECTED_EXPORT_COUNT exports"
 
 # --- the OTHER artefact in this tree, so M7's number and this one are measured together ---------
 SIMTESTS="$M12_TREE/barretenberg/cpp/$M12_WASM_BUILD/bin/vm2_sim_tests"

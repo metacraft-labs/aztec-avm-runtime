@@ -102,6 +102,7 @@ export {
 
 export {
   ContractSourceMap,
+  SourceLocationOutOfRange,
   lineColumnOf,
   lineLengths,
   locationsOf,

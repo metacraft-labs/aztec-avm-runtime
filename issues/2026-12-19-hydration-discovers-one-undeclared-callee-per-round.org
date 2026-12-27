@@ -1,0 +1,68 @@
+#+TITLE: The hydration loop discovers one undeclared callee per round, so a transaction calling N such contracts costs N full re-simulations
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-19
+  :observed_in: aztec-avm-runtime @ 7022c3d
+  :area: replay/src/replay_execution.ts, discoverContractsFromSeed
+  :END:
+
+* Observed
+
+  Replaying aztec mainnet transactions with the follower's runtime (abd5aade, which has the same
+  `replay_execution.ts` as 7022c3d apart from the bound), every round of the hydration loop in
+  `replaySettledTransaction` added exactly one leaf and discovered exactly one undeclared callee,
+  never the same one twice. For example, mainnet tx 0x1f8947f8… (block 89,250):
+
+  #+begin_example
+  replay: round 20 — 42 quer(y|ies) reported, 1 leaf/leaves seeded, 3 skipped, DISCOVERED 1 undeclared callee(s): 0x24184…
+  seeded per round: 0,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1   (19 discoveries, 19 distinct)
+  #+end_example
+
+  Rows that converged took 22 rounds (11 rows at blocks 89,250–89,321, 317–902 s each) or 27–29
+  rounds (4 rows at blocks 60,641–74,828, 251–293 s each). Each round re-runs the transaction on a
+  fresh instance: 5.6–14 s per round (29 s at the worst) from the round's start to the AVM's halt,
+  against 0.8–2.9 s answering that round's queries and discovering the callee. The re-simulations,
+  not the node reads, are the cost.
+
+  Each round stops at the first callee the resident tree does not hold yet (the AVM halts with
+  "Contract … is not deployed"), so it can reveal at most one.
+
+* Expected
+
+  Not specified. Proposed: a transaction whose execution reaches N undeclared callees should not
+  need N full re-simulations to find them. The loop should seed several callees per round when they
+  can be found without executing past the first one.
+
+* Evidence
+
+  The probe that produced these numbers: blocktracer's 20-row sample, `hdnc-probe.sh` on
+  high-mem-server (2026-12-19), with `DEFAULT_MAX_ROUNDS` raised by environment and nothing else
+  changed. Each row's stderr was timestamped line by line, and the per-round split was taken
+  between the "halted via" or "Revertible failure" line and the "replay: round N" line. The
+  timings are measured. The mechanism (one callee per round because the AVM halts at the first
+  missing one) is read from the logs ("Contract … is not deployed!" precedes each discovery); it
+  is not traced in the AVM.
+
+* Suggested direction
+
+  Two options, with different costs:
+  - Speculative prefetch. When a callee's address is found in a public-data value at slot S,
+    also read the neighbouring slots of the same contract and resolve any address-shaped values
+    as candidate callees, so one round seeds several. It is cheap, but it guesses at the storage
+    layout, and it could seed contracts the transaction never calls. That is harmless to
+    correctness (an unused registered contract changes nothing) but costs node reads.
+  - Keep executing past a missing callee in a discovery-only mode, recording every
+    contract-not-deployed address the run reaches, then seed them all. It is exact, but needs the
+    AVM or host to continue after a missing contract, which upstream does not do today.
+
+  The first is a runtime-only change. The second probably needs a host or module change.
+
+* Related
+
+  - aztec-avm-runtime 7022c3d raised `DEFAULT_MAX_ROUNDS` from 12 to 64 so these runs are reported,
+    not refused. This issue is about their cost, not their outcome.
+  - 2026-12-19-transient-node-error-mid-hydration-fails-the-whole-replay.org: long runs make many
+    node calls, so the two issues compound.
+  - First issue in this repository: there is no `issues/` history to search.

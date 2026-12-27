@@ -31,7 +31,8 @@ M3_SPLIT_REV=d15ada03646a7af28ab4a275901909d41877f381
 
 # The prepared upstream contribution. Named `-split`, not `-coupling`: see the
 # M3 notes in the milestone file for the reconciliation.
-M3_PATCH_DIR="$WORKSPACE_ROOT/codetracer-specs/upstream-bugs/aztec-merkle-tree-lmdb-split"
+. "$(dirname "${BASH_SOURCE[0]}")/lib_patch_series.sh"
+M3_PATCH_DIR="$(patch_series_root "$WORKSPACE_ROOT")/upstream-bugs/aztec-merkle-tree-lmdb-split"
 M3_PATCH_FILE="$M3_PATCH_DIR/0001-refactor-crypto-split-crypto_merkle_tree-from-its-LMD.patch"
 
 # Where the two worktrees and their build directories live. Deliberately outside

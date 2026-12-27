@@ -26,7 +26,7 @@ TEST_NAME="verify_accepted_patches_dropped_from_carry"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SERIES="$REPO_ROOT/carry/series.json"
-SPECS="$WORKSPACE_ROOT/codetracer-specs"
+SPECS="$PATCH_SERIES_ROOT"
 assert_file "the carry set manifest exists" "$SERIES"
 [ -d "$FORK_ROOT/.git" ] || die "the fork is not at $FORK_ROOT"
 

@@ -1,0 +1,48 @@
+From c03fafde48e575365d98a4d0ce9af0c4e3464f73 Mon Sep 17 00:00:00 2001
+From: Metacraft Labs <dev@metacraft-labs.com>
+Date: Sat, 19 Dec 2026 16:02:37 +0200
+Subject: [PATCH 3/3] fix(vm2): report L1-to-L2 message reads on the
+ hint-collection path
+
+MerkleDB::l1_to_l2_msg_exists (gadgets, the witness-generation world
+state that hint collection runs) now reports (leaf_index, msg_hash,
+exists) to the L1-to-L2 read observer, exactly as
+PureMerkleDB::l1_to_l2_msg_exists does on the fast path. The answer
+reported is the one the tree check returns. With no observer installed
+nothing changes.
+---
+ .../vm2/simulation/gadgets/concrete_dbs.cpp            | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/concrete_dbs.cpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/concrete_dbs.cpp
+index cd12e5d6d7..f33f6cf1b4 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/concrete_dbs.cpp
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/gadgets/concrete_dbs.cpp
+@@ -3,6 +3,7 @@
+ #include "barretenberg/vm2/common/aztec_types.hpp"
+ #include "barretenberg/vm2/simulation/events/indexed_tree_check_event.hpp"
+ #include "barretenberg/vm2/simulation/interfaces/db.hpp"
++#include "barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp"
+ #include "barretenberg/vm2/simulation/lib/merkle.hpp"
+ 
+ namespace bb::avm2::simulation {
+@@ -324,8 +325,15 @@ bool MerkleDB::l1_to_l2_msg_exists(uint64_t leaf_index, const FF& msg_hash) cons
+ {
+     auto leaf_value = raw_merkle_db.get_leaf_value(MerkleTreeId::L1_TO_L2_MESSAGE_TREE, leaf_index);
+     auto path = raw_merkle_db.get_sibling_path(MerkleTreeId::L1_TO_L2_MESSAGE_TREE, leaf_index);
+-    return l1_to_l2_msg_tree_check.exists(
++    const bool exists = l1_to_l2_msg_tree_check.exists(
+         msg_hash, leaf_value, leaf_index, path, raw_merkle_db.get_tree_roots().l1_to_l2_message_tree);
++    // The witness-generation path is the one hint collection runs (simulate_for_witgen_internal),
++    // which is how a replay of a settled transaction simulates. Report the read here too, exactly
++    // as PureMerkleDB does on the fast path; see l1_to_l2_message_read_observer.hpp.
++    if (g_l1_to_l2_message_read_observer != nullptr) [[unlikely]] {
++        g_l1_to_l2_message_read_observer->on_l1_to_l2_msg_exists(leaf_index, msg_hash, exists);
++    }
++    return exists;
+ }
+ 
+ void MerkleDB::pad_trees()
+-- 
+2.56.0
+

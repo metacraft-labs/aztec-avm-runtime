@@ -14,96 +14,15 @@ name: AVM_WASM
 # fails the job. `just verify-m7` runs all six checks even if an earlier one
 # fails, and exits non-zero if any did, so one run reports everything that broke.
 
-# THE CI TOKEN, DIAGNOSED — 2026-08-25
+# THE CI TOKEN — SEC-996, 2026-12-20
 #
-# Every job in this file and in `carry.yml` has aborted at `Generate CI token`
-# on `Input required and not supplied: app-id` since the workflows were written.
-# M11 recorded it as undiagnosed; M20 measured it. The account below is the
-# measurement, so that the next reader does not re-run the refuted hypotheses.
-#
-# WHAT THE ERROR HID. The action names only the FIRST required input it finds
-# missing. The `with:` echo one line above the stack trace is the datum, and it
-# read:
-#
-#     ##[group]Run actions/create-github-app-token@v1
-#     with:
-#       owner: metacraft-labs
-#       github-api-url: https://api.github.com
-#
-# `private-key` is absent there TOO. So it was never "one variable spelled
-# wrong": nothing organisation-level was arriving at all.
-#
-# WHAT THE RUNNER SAID. A probe on branch `ci/token-probe` printed the contexts
-# themselves (run 32841097268): `toJSON(vars)` was `{}` and `toJSON(secrets)`
-# was `{"github_token": "***"}`, with `secrets.GITHUB_TOKEN != ''` as the
-# control, green. A green control is what makes that a fact about the
-# organisation-to-repository grant rather than about the probe.
-#
-# WHY THE OBVIOUS COMPARISON MISLED. `metacraft-labs/codetracer-ci` is private,
-# in the same organisation, on the same runner group and label, using the same
-# `@v1` action and the same `vars.` spelling — and its token step succeeds. That
-# looked like a refutation of every organisation-level explanation. It is not,
-# because `codetracer-ci` does not read the organisation variable: it has a
-# REPOSITORY variable of the same name, and a repository secret for the key.
-# So does `codetracer-native-recorder`; `codetracer-launcher` carries repository
-# secrets for both. Every private repository in this organisation that mints a
-# token carries its own copies. `aztec-avm-runtime`, created 2026-08-21, is the
-# one that never got them.
-#
-# WHY THE REST API DID NOT CATCH IT. `GET /repos/{owner}/{repo}/actions/
-# organization-variables` lists `CI_TOKEN_PROVIDER_APP_ID` for this repository,
-# and `organization-secrets` lists both organisation secrets. Those endpoints
-# report what the organisation DECLARED (`visibility: all`) and not what the
-# runner DELIVERS. Read as "what this repository will get", they are a question
-# asked of a tree that cannot answer it the other way. `toJSON(vars)` on the
-# runner is the tree that can.
-#
-# THE RULE THAT FITS EVERY OBSERVATION. `metacraft-labs` is on the `free` plan,
-# where organisation variables and secrets reach PUBLIC repositories only. Every
-# private repository here works around it with repository-level copies.
-#
-# PROVED BOTH WAYS. A repository variable `CI_TOKEN_PROVIDER_APP_ID = 3115338`
-# was then set on this repository and the identical probe re-run at the same
-# commit (run 32841465463): `toJSON(vars)` became non-empty, the action echoed
-# `app-id: 3115338`, `toJSON(secrets)` was unchanged, and the error moved to
-# `Input required and not supplied: private-key`. One variable changed; the
-# failure moved exactly one input along.
-#
-# WHAT IS STILL MISSING, AND WHO CAN SUPPLY IT. A REPOSITORY secret
-# `CI_TOKEN_PROVIDER_PRIVATE_KEY` holding the CI app's private key. Secret
-# plaintext is not readable through the API by anyone, organisation owners
-# included, so this is the user's step and no agent can take it:
-#
-#     gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY \
-#       --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem
-#
-# The `Assert the CI-token inputs are present` step in front of each
-# `Generate CI token` says so in those words rather than as a node stack trace.
-#
-# RESOLVED. The repository secret was set, and `Generate CI token` first succeeded
-# in run 33489777448 (2026-09-01). Every job in this file has since passed; each
-# job's STATUS comment below names its first green run.
-#
-# NOT THE FIX: `.github/sibling-repos`. M7 and M8 recorded its absence as a
-# deterministic failure. It is not one, and adding it would BREAK these jobs:
-# `clone-siblings` resolves each sibling's revision from a workspace lock in
-# `metacraft-labs/metacraft-manifests` keyed by the host commit, that repository
-# declares no `aztec-avm-runtime` project and holds no lock for any commit of
-# it, and the action fails loudly on a commit with no lock rather than falling
-# back to a branch tip. These jobs clone their two siblings explicitly with
-# `clone-repo` at refs they name, which is why `clone-siblings` prints
-# "no cross-repo siblings to clone" and succeeds today.
-
-# THE CREDENTIAL BROKER — 2026-11-26
-#
-# Every `Setup Dev Environment` step passes `app-id` and `app-private-key` as well as
-# `gh-token`. The App installation token `Generate CI token` mints expires one hour later, and
-# most jobs here run longer than that (`timeout-minutes: 180`). With both App inputs,
-# `setup-dev-env` starts its job credential broker, which re-mints the Nix GitHub credential
-# before it expires (metacraft-github-actions `setup-dev-env/README.md`, "How long the job's
-# Nix credential lives"). Without them the broker step is skipped, and run 45111948416 (job
-# 137486073639) failed a Nix tarball fetch with `401 Bad credentials` 69 minutes after the mint.
-# The same App values are already passed to `create-github-app-token` in each job.
+# No job in this workflow mints or receives the CI App's credentials any more. Each job runs on its
+# own GITHUB_TOKEN with `permissions: contents: read`, which reads this repository and the public
+# repositories it clones (aztec-packages, codetracer-trace-format, codetracer-trace-format-nim).
+# `setup-dev-env` gets no token: the dev shell's flake inputs are public. GITHUB_TOKEN lives as
+# long as the job, so the one-hour expiry the credential broker existed for does not arise. The
+# PRIVATE codetracer-specs cannot be read with it: every job that clones it carries a TODO for a
+# deploy-side minted, short-lived, read-only token, and fails at that clone until one exists.
 
 # THE x86_64 BASELINE, AND WHY MOST OF THIS FILE NO LONGER RUNS ON `eph-linux-x64` — 2026-09-07
 #
@@ -218,10 +137,20 @@ env:
   GIT_COMMITTER_NAME: aztec-avm-runtime CI
   GIT_COMMITTER_EMAIL: ci@aztec-avm-runtime.invalid
 
+# THE WORKFLOW'S TOKEN GETS NOTHING BY DEFAULT (SEC-996). Each job states the one scope it needs
+# (`contents: read`); a job added without a `permissions:` block gets none, rather than the
+# repository's default token scope.
+permissions: {}
+
 jobs:
   vm2-suite-under-wasm:
     name: vm2 suite under wasm32-wasip1
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # A cold run is ~35 min (two full barretenberg configures, the native
     # proving-stack build behind upstream's own vm2_tests, three wasm builds and
     # two deliberate build failures). The cap is generous rather than tight so a
@@ -244,68 +173,23 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       # The harness assumes the workspace layout: aztec-packages and
       # codetracer-specs are SIBLINGS of aztec-avm-runtime (verification/lib.sh
       # resolves FORK_ROOT that way and fails if it is not there). Reproduce it
       # inside the runner's workspace rather than teaching the checks a second
       # layout.
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       # The four prepared patches and M7's overlay reference is here; the checks
       # apply them with `git am` and refuse to run without them.
@@ -314,21 +198,22 @@ jobs:
       # `latest` is its GitHub default branch and the only one the series is
       # published on. `main` is 292 commits behind it and carries no
       # `upstream-bugs/` at all, which made this step fail deterministically.
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       # The base commit the whole series applies to. A shallow clone does not
       # have it, and `git am` onto a missing base is the failure mode that reads
@@ -352,8 +237,25 @@ jobs:
             test -f "$p" || { echo "::error::missing prepared patch: $p" >&2; exit 1; }
           done
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # The same cache, path and key as the M14 and M15 jobs. This job builds barretenberg for
           # wasm32 and natively from an empty work tree, and on a 6-vCPU ephemeral runner with an
@@ -362,9 +264,7 @@ jobs:
           # entry cannot stand in for a changed translation unit. Both dev shells read CCACHE_DIR
           # from outside and put ccache on CMAKE_<LANG>_COMPILER_LAUNCHER.
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build AVM_WASM and run upstream's vm2 suite
         working-directory: aztec-avm-runtime
@@ -400,7 +300,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-vm2-suite-transcripts
           path: artifacts
@@ -409,6 +309,11 @@ jobs:
   native-vs-wasm-differential:
     name: native-versus-wasm differential, including tree roots
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M8. Two builds of ONE differential driver -- x86-64 and wasm32-wasip1 from the same
     # translation unit -- plus upstream's own `world_state_tests`, which carries the seven
     # `MemoryMerkleDBEquivalenceTest` cases that are the standing reference-versus-real fidelity
@@ -431,8 +336,8 @@ jobs:
     #     `working-directory: aztec-avm-runtime`, which is where `flake.nix` is.
     #
     # A FOURTH failure, which nobody had recorded, showed up on the first real run: `app-id`
-    # read `secrets.CI_TOKEN_PROVIDER_APP_ID` where the organisation holds a VARIABLE of that
-    # name. The spelling was changed to `vars.CI_TOKEN_PROVIDER_APP_ID` and it did not help,
+    # read the CI App id as a SECRET where the organisation holds it as a VARIABLE. The
+    # spelling was changed to the variable and it did not help,
     # because — as the FIFTH below records — neither spelling resolves here. Note that the claim
     # written beside that change, that `vars.` is "what every other repository in the
     # organisation uses", is FALSE: `codetracer-launcher` spells both inputs `secrets.`, and
@@ -443,13 +348,12 @@ jobs:
     # A FIFTH, and it was the last one blocking, though it was no longer undiagnosed: this
     # repository receives NO organisation variable and NO organisation secret. Runners do pick
     # every job up (group `nixos self-hosted`) and `Set up job` succeeds; the token step then
-    # finds both of its inputs empty. The full measurement, its control, and the one step the
-    # user must take are under THE CI TOKEN, DIAGNOSED at the top of this file. `visibility:
-    # all` on the organisation variable is a declaration, not a delivery, and reading it as one
-    # is what kept this open.
+    # finds both of its inputs empty. `visibility: all` on the organisation variable is a
+    # declaration, not a delivery, and reading it as one is what kept this open.
     #
     # The repository secret was then set, and the CI token step first succeeded in run
-    # 33489777448 (2026-09-01).
+    # 33489777448 (2026-09-01). Since SEC-996 (2026-12-20) no job mints that token at all; see
+    # THE CI TOKEN at the top of this file.
     #
     # STATUS, STATED PLAINLY (from the GitHub API, 2026-11-26): this job has run green in CI. It
     # first passed in run 34152022353 (2026-09-07, job 101836102325), and all thirteen jobs in this
@@ -475,81 +379,37 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       # `latest` for the same reason as the job above: it is that repository's
       # default branch and the only one carrying `upstream-bugs/`.
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       # The pinned commit. The fidelity gate is only a gate if it runs against the tree the rest of
       # the campaign measures, so this is asserted before anything is built rather than after.
@@ -584,7 +444,7 @@ jobs:
           # is a "cannot run", which the harness counts as a failure. It was the
           # ONLY red in this job: the other six suites passed, 457 assertions, 0
           # failures.
-          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
         # See the M7 job: `shell: bash` supplies `-o pipefail`, which the default
         # `bash -e {0}` does not, so `| tee` cannot swallow a divergence.
         shell: bash
@@ -607,7 +467,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-native-vs-wasm-differential
           path: artifacts-m8
@@ -616,6 +476,11 @@ jobs:
   avm-reactor:
     name: avm.wasm reactor, host ABI and size budget
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M12. ONE worktree carrying NINE patches, and two builds inside it: the wasm-avm one, which
     # produces `avm.wasm`, its unpruned control, the msgpack enumeration and `barretenberg.wasm`
     # (built only so the size comparison is a measurement from this tree rather than a figure
@@ -653,79 +518,35 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -779,7 +600,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-reactor
           path: artifacts-m12
@@ -788,6 +609,11 @@ jobs:
   avm-contract-db:
     name: shippable contract DB and checkpoint coordination
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M13. ONE worktree carrying TEN patches — the reactor job's nine plus M13's own overlay — and
     # the same two builds inside it. It is a SEPARATE worktree and a separate work directory from
     # the reactor job's on purpose: M13's overlay takes the export list from thirty-nine names to
@@ -821,79 +647,35 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -970,7 +752,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-contract-db
           path: artifacts-m13
@@ -979,6 +761,11 @@ jobs:
   world-state-block-coverage:
     name: block-level world-state coverage and the compiler cache
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M14. TWO worktrees of the pinned anchor, and the only difference between them is M14's ONE
     # patch — the archive tree on the in-memory reference world state. Deliberately NOT the
     # AVM_WASM stack: the patch changes a component the AVM does not use, so it is built against
@@ -1017,63 +804,18 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       # WITHOUT THIS, `verify_block_level_gap_audit_complete` CANNOT RUN, AND b55fdcb SAID IT COULD.
       # That commit scanned for exactly this shape, flagged this job, and cleared it on the grounds
@@ -1091,21 +833,22 @@ jobs:
       # `ref: latest`, not `main`, for the reason spelled out at the M7 job: `latest` is that
       # repository's default branch and the only one the series is published on, and `main` carries
       # no `upstream-bugs/` at all.
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -1138,16 +881,31 @@ jobs:
           test -d codetracer-specs/upstream-bugs \
             || { echo "::error::missing M14 input: codetracer-specs/upstream-bugs (the gap audit enumerates it)" >&2; exit 1; }
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # The cache the dev shells' CCACHE_DIR points at when it is set from outside. A miss here
           # costs time and nothing else: verify_compiler_cache_effective measures cold and warm in
           # a PRIVATE cache directory of its own, so its result does not depend on this restoring.
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build both trees and run the M14 checks
         working-directory: aztec-avm-runtime
@@ -1178,7 +936,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm-world-state-block-coverage
           path: artifacts-m14
@@ -1187,6 +945,11 @@ jobs:
   boundary-shape:
     name: the integration shape across the wasm boundary, and the checkpoint cost
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M15. ONE worktree of the pinned anchor carrying M13's TEN patches — M15 adds no eleventh,
     # because the module M12 built and M13 completed already contains BOTH candidate entry points
     # and M12's own REACTOR-ABI.md recorded that "the choice between them is M15's". Plus the two
@@ -1222,63 +985,18 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       # WITHOUT THIS, FIVE OF M15's SIX CHECKS CANNOT RUN. `lib_avm_wasm.sh` resolves the four
       # prepared patches under `$WORKSPACE_ROOT/codetracer-specs/upstream-bugs`, and
@@ -1292,21 +1010,22 @@ jobs:
       # `ref: latest`, not `main`, for the reason spelled out at the M7 job: `latest` is that
       # repository's default branch and the only one the series is published on, and `main` carries
       # no `upstream-bugs/` at all.
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -1365,13 +1084,28 @@ jobs:
           # exact defect this step exists to catch, so it does not get to have one.
           [ "$n" -ge 16 ] || { echo "::error::the input list holds only $n entries, so the check above cannot have been measuring anything" >&2; exit 1; }
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build the trees and run the M15 checks
         working-directory: aztec-avm-runtime
@@ -1402,7 +1136,7 @@ jobs:
 
       - name: Upload the M15 artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: boundary-shape
           path: artifacts-m15
@@ -1410,6 +1144,11 @@ jobs:
   fallback-triggers:
     name: the TypeScript-trees fallback — triggers evaluated, cost priced, not taken
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M16. THIS JOB BUILDS NOTHING AND TAKES NO WORK DIRECTORY, which is what makes it the cheapest
     # job in this workflow and the only one that needs neither the fork's build nor a compiler
     # cache. It does need the fork checked out, because the two checks read the pinned anchor with
@@ -1446,63 +1185,18 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       # WITHOUT THIS, ONE OF M16's TWO CHECKS REFUSES TO RUN, AND b55fdcb SAID IT WOULD NOT.
       # That commit cleared this job on the grounds that "verify-m16 passes locally at 78
@@ -1520,21 +1214,22 @@ jobs:
       #
       # `ref: latest`, not `main`, for the reason spelled out at the M7 job: `latest` is that
       # repository's default branch and the only one this content is published on.
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the milestone record the triggers are read from)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the anchor is present
         working-directory: aztec-packages
@@ -1580,13 +1275,20 @@ jobs:
 
       - name: Upload the M16 log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fallback-triggers
           path: aztec-avm-runtime/verify-m16.log
 
   node-host:
     name: the Node host — avm.wasm from TypeScript, and the trap/revert distinction
+    # A self-hosted runner runs only this repository's own code: a pull request from a fork never
+    # reaches it. And this job publishes the module and clones two private repositories with the
+    # App token, which is minted only for a push or a dispatch, so it runs only for those: on a
+    # pull request or the weekly schedule there is no token to clone with.
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, x86-64-v3, gpu]
     # M17. It builds what M12's job builds — the same nine-patch tree, the same two build
     # directories — because the host has to be driven against a real module and compared against a
@@ -1610,6 +1312,9 @@ jobs:
     # is GitHub's to report, not this comment's: `verify_upstream_world_state_reference_gate_green`
     # (verify-m8) compares this file's claim with the run history and fails when the two disagree.
     timeout-minutes: 180
+    # The job only reads the repository; the token GitHub mints for it gets nothing more.
+    permissions:
+      contents: read
     steps:
       # THE FIRST STEP IN THE JOB, ON PURPOSE — it prints even when the job dies at the CI token
       # or part-way through a build, which is exactly when the reading is wanted. See
@@ -1627,81 +1332,41 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
-      - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+      # BY COMMIT, NOT BY BRANCH: the published module's toolchain is the fork's flake, pinned in
+      # pins.json anchors.cpp_v6_publish.fork; m12_tree refuses any other commit and any local edit.
+      - name: Clone the aztec-packages fork at its pinned commit
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
-          ref: aztec-avm-runtime
+          ref: 68e3265edec08567f358c0cf1469af44dc782d05
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
-      - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+      # BY COMMIT, NOT BY THE MOVING `latest`: pins.json anchors.cpp_v6_publish.patch_source, and every
+      # patch read from it is held to its pinned sha256 by m12_tree.
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
+      - name: Clone codetracer-specs (the prepared patch series) at its pinned commit
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
-          ref: latest
+          ref: a7607eb1ddb88c73282fb05b1c7ed79f0a1102f9
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
-      - name: Assert the series base commit is present
+      - name: Assert the publish base is present and the fork is the pinned, clean commit
         working-directory: aztec-packages
         run: |
           set -euo pipefail
@@ -1709,7 +1374,13 @@ jobs:
           # `git show` at this commit; a shallow clone would make it fail for a reason that has
           # nothing to do with the reuse question.
           git fetch --unshallow 2>/dev/null || true
-          git rev-parse --verify 233d8e0993^{commit}
+          # The published tree's base is anchors.cpp_v6_publish (v6), not anchors.cpp (v5).
+          git rev-parse --verify 0219f11d8133970df3974fe5ae65e006bf8c193a^{commit}
+          test "$(git rev-parse HEAD)" = 68e3265edec08567f358c0cf1469af44dc782d05
+          test -z "$(git status --porcelain)"
+          # The two commits this job clones by are written out above because `uses:` inputs cannot
+          # read a file; they must equal pins.json's, or this job would pin something else silently.
+          dev-exec python3 -c 'import json,sys; a=json.load(open(sys.argv[1]))["anchors"]["cpp_v6_publish"]; assert a["fork"]["commit"]=="68e3265edec08567f358c0cf1469af44dc782d05", a["fork"]["commit"]; assert a["patch_source"]["commit"]=="a7607eb1ddb88c73282fb05b1c7ed79f0a1102f9", a["patch_source"]["commit"]; assert a["commit"]=="0219f11d8133970df3974fe5ae65e006bf8c193a", a["commit"]' "${{ github.workspace }}/aztec-avm-runtime/pins.json"
 
       - name: Assert M17's own inputs are present
         run: |
@@ -1754,12 +1425,29 @@ jobs:
         shell: bash
         run: dev-exec just verify-m17 2>&1 | tee verify-m17.log
 
+      # The L1-to-L2 overlay's ten C++ tests, on the SAME tree the module above was built from, in a
+      # separate build directory so the module's bytes are not touched; then the RED arm, the tree
+      # without the overlay's fix (verification/l7-v6/0003), on which exactly the two hint-path tests
+      # must fail. `always()` so a failing M17 check does not hide whether the overlay's tests pass.
+      - name: Run the L1-to-L2 overlay's C++ tests on the module's tree, and the RED arm
+        if: always()
+        working-directory: aztec-avm-runtime
+        env:
+          M17_WORK: ${{ github.workspace }}/m17-work
+        shell: bash
+        run: |
+          set -o pipefail
+          dev-exec bash verification/test_l7_v6_sim_tests.sh 2>&1 | tee l7-v6-sim-tests.log; green=$?
+          dev-exec bash verification/test_l7_v6_sim_tests.sh --red 2>&1 | tee l7-v6-sim-tests-red.log; red=$?
+          [ "$green" = 0 ] && [ "$red" = 0 ]
+
       - name: Collect the transcripts and the engine probes
         if: always()
         run: |
           set -uo pipefail
           mkdir -p artifacts-m17
           cp aztec-avm-runtime/verify-m17.log artifacts-m17/ 2>/dev/null || true
+          cp aztec-avm-runtime/l7-v6-sim-tests.log aztec-avm-runtime/l7-v6-sim-tests-red.log "${{ github.workspace }}"/m17-work/l7-v6-sim-tests.out "${{ github.workspace }}"/m17-work/l7-v6-sim-tests-red.out artifacts-m17/ 2>/dev/null || true
           for f in "${{ github.workspace }}"/m17-work/node-host.* \
                    "${{ github.workspace }}"/m17-work/engine-*.txt \
                    "${{ github.workspace }}"/m17-work/reuse-sites.txt \
@@ -1771,7 +1459,7 @@ jobs:
 
       - name: Upload the node-host transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: node-host
           path: artifacts-m17
@@ -1817,8 +1505,11 @@ jobs:
       # there, this step lists the build directory it looked in AND every `*.wasm` anywhere under
       # the work directory, so the red distinguishes "the build never ran" from "the build ran and
       # produced nothing" from "it landed somewhere else".
+      #
+      # ONLY FROM A PUSH TO A PROTECTED BRANCH (dev or main), and, like every step without a
+      # status function, only when every earlier step succeeded.
       - name: Stage avm.wasm and its provenance for publication
-        if: always()
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
         shell: bash
         run: |
           set -uo pipefail
@@ -1966,8 +1657,9 @@ jobs:
       # `dev-exec node` — `node` is `nodejs_24` in the dev shell (flake.nix), and
       # `verify_devshell_provides_ci_commands` joins the set of commands the workflows hand to
       # `dev-exec` against that shell's PATH, so this spelling is covered by an existing check.
+      # Under the same condition as the staging above.
       - name: Assert the staged avm.wasm is a reactor that imports its memory and defines none
-        if: always()
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
         working-directory: aztec-avm-runtime
         shell: bash
         run: |
@@ -1976,10 +1668,9 @@ jobs:
           import { readFileSync } from "node:fs";
 
           const path = process.argv[2];
-          // `if: always()` means this step also runs when STAGING failed, and an unguarded
-          // readFileSync then prints a node ENOENT stack — a red about this script rather than
-          // about the artefact, and one that reads as if the check itself is broken. Say which
-          // it is.
+          // This step runs only after staging succeeded, but staging can still leave no module (a
+          // build that produced none), and an unguarded readFileSync then prints a node ENOENT
+          // stack — a red about this script rather than about the artefact. Say which it is.
           let bytes;
           try {
             bytes = readFileSync(path);
@@ -2112,11 +1803,15 @@ jobs:
 
       # `if-no-files-found: error` is the whole point: a publication step that silently uploads an
       # empty artifact is the same failure as having no publication step, which is the state this
-      # workflow has been in for all 131 of its runs. `if: always()` so that a job which fails
-      # AFTER the build still ships the module it built.
+      # workflow has been in for all 131 of its runs. It runs only when every earlier step
+      # succeeded: with `always()`, a failed build on a persistent runner could publish a module an
+      # earlier run left in the work directory.
+      #
+      # HELD until the job builds the published module from a pinned toolchain; it is re-enabled
+      # together with that pin, under the staging condition above.
       - name: Publish avm.wasm
-        if: always()
-        uses: actions/upload-artifact@v4
+        if: false
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: avm-wasm
           path: avm-wasm-dist
@@ -2126,6 +1821,11 @@ jobs:
   orchestration:
     name: TypeScript orchestration over the wasm interpreter
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M18. Four of the five checks build nothing: they read the fork at the TypeScript anchor
     # 3a68d68ac2, the published @aztec/* packages, and orchestration/. The fifth builds what M12's
     # job builds — the same nine-patch tree — in ITS OWN work directory, and runs the whole corpus
@@ -2167,79 +1867,35 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert both anchors are present
         working-directory: aztec-packages
@@ -2347,7 +2003,7 @@ jobs:
 
       - name: Upload the orchestration artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: orchestration
           path: artifacts-m18
@@ -2356,6 +2012,11 @@ jobs:
   differential-oracle:
     name: three-way differential — wasm AVM vs native C++ AVM vs TypeScript interpreter
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M19. A SEPARATE FAILURE DOMAIN, and that is a requirement rather than a convenience.
     #
     # This job compares the shipped wasm AVM against an oracle that is DELIBERATELY OUT OF DATE:
@@ -2398,79 +2059,35 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      # PREFLIGHT, and it is here because its absence cost this campaign nine
-      # milestones of CI. `create-github-app-token` fails with a node stack
-      # trace naming only the FIRST input it finds missing, which read for
-      # months as a problem with `app-id` when both inputs were empty. This
-      # step names both, and names the remedy.
-      #
-      # THE CONTROL. `secrets.GITHUB_TOKEN` is minted by the runner for every
-      # job and cannot be empty. Without it, "the repository secret is empty"
-      # would be indistinguishable from "the secrets context is not being
-      # populated" and from "these expressions are misspelled" — three
-      # explanations with three different remedies. With it green, an empty
-      # `CI_TOKEN_PROVIDER_*` is a statement about this repository's
-      # configuration; with it red, this step says so and refuses to blame the
-      # configuration.
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       # WITHOUT THIS, `just version-gap` CANNOT RESOLVE ITS OWN TIP, AND THAT IS THE WHOLE OF DD-12's RED.
       # `tools/version_gap.py:85` does `git rev-parse upstream/next` in the fork. The clone above adds
@@ -2526,8 +2143,25 @@ jobs:
         # is the worst kind of decay available, and this is the thing that makes the decay visible.
         run: dev-exec just version-gap
 
+      # THE CACHE IS KEYED EXACTLY BY THE BUILD'S INPUTS, and restored only on an exact match: the
+      # fork's checked-out commit, this repository's flake.lock and pins.json (the toolchain), and
+      # every patch file the job may apply. A prefix `restore-keys` would hand this build a cache
+      # written by a build of other inputs, which makes the cache an untrusted input to the result.
+      # An exact key still hits on a rerun and on every change that leaves these inputs alone.
+      - name: Key the compiler cache by its exact build inputs
+        id: ccache-key
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            git -C aztec-packages rev-parse HEAD
+            sha256sum aztec-avm-runtime/flake.lock aztec-avm-runtime/pins.json
+            find codetracer-specs/upstream-bugs aztec-avm-runtime/verification -name '*.patch' -type f 2>/dev/null \
+              | LC_ALL=C sort | xargs -r sha256sum
+          } | sha256sum | cut -c1-64 | sed 's/^/digest=/' >> "$GITHUB_OUTPUT"
+
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # The same cache, path and key as the M14 and M15 jobs. This job builds barretenberg for
           # wasm32 and natively from an empty work tree, and on a 6-vCPU ephemeral runner with an
@@ -2536,9 +2170,7 @@ jobs:
           # entry cannot stand in for a changed translation unit. Both dev shells read CCACHE_DIR
           # from outside and put ccache on CMAKE_<LANG>_COMPILER_LAUNCHER.
           path: ${{ github.workspace }}/ccache
-          key: avm-wasm-ccache-${{ runner.os }}-${{ github.sha }}
-          restore-keys: |
-            avm-wasm-ccache-${{ runner.os }}-
+          key: avm-wasm-ccache-${{ runner.os }}-${{ steps.ccache-key.outputs.digest }}
 
       - name: Build avm.wasm and run the three-way differential
         working-directory: aztec-avm-runtime
@@ -2608,7 +2240,7 @@ jobs:
 
       - name: Upload the differential artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: differential-oracle
           path: artifacts-m19
@@ -2617,6 +2249,11 @@ jobs:
   form-a-external-transactions:
     name: Form A — a transaction whose private half ran elsewhere
     runs-on: [self-hosted, x86-64-v3, gpu]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M20. Accept a serialized `Tx` and execute only its public half.
     #
     # WHAT THIS JOB IS ACTUALLY GUARDING, because most of the subject is not ours. Upstream moved
@@ -2658,64 +2295,35 @@ jobs:
               echo "  cpu flag $feat: ABSENT — barretenberg's x86_64 baseline needs it and never checks for it"
             fi
           done
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -2829,7 +2437,7 @@ jobs:
 
       - name: Upload the Form A artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: form-a-external-transactions
           path: artifacts-m20
@@ -2837,6 +2445,9 @@ jobs:
 
   noir-call-frames:
     name: Noir call frames — the tree the recorder writes, and the subtrees a view folds
+    # A self-hosted runner runs only this repository's own code: a pull request from a fork
+    # never reaches it. Pushes, the schedule and manual runs are unaffected.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64, ephemeral, incus]
     # THE CHEAPEST JOB IN THIS FILE, ON PURPOSE. It builds no wasm, launches no browser and reaches
     # no network at run time. `test_noir_frames_open_at_function_boundaries` drives
@@ -2868,52 +2479,22 @@ jobs:
     # is GitHub's to report, not this comment's: `verify_upstream_world_state_reference_gate_green`
     # (verify-m8) compares this file's claim with the run history and fails when the two disagree.
     timeout-minutes: 30
+    # The job only reads the repository; the token GitHub mints for it gets nothing more.
+    permissions:
+      contents: read
     steps:
-      - name: Preflight — is the secrets context populated at all?
-        env:
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       # The sibling layout `verification/lib.sh` resolves against. Only this repository is needed
       # here, but the path is kept identical to every other job so the checks see one layout.
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        # Pinned by commit: metacraft-github-actions agents at 34504b1d.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the gate's inputs are present
         shell: bash
@@ -2970,12 +2551,22 @@ jobs:
         shell: bash
         run: dev-exec just verify-noir-frames 2>&1 | tee verify-noir-frames.log
 
+      # The contract debug-information binding check. Offline, like the rest of this job: it reads
+      # the FeeJuice artifact from replay/'s own install (the `npm ci` step above), drives the
+      # working tree's resolver and recorder with a stand-in explorer answer and a stand-in writer,
+      # and builds nothing. It is in this job because this job already installs replay/.
+      - name: Contract debug information is shown only when bound
+        working-directory: aztec-avm-runtime
+        shell: bash
+        run: dev-exec just verify-l5-debug-binding 2>&1 | tee verify-l5-debug-binding.log
+
       - name: Collect transcripts
         if: always()
         run: |
           set -uo pipefail
           mkdir -p artifacts
           cp aztec-avm-runtime/verify-noir-frames.log artifacts/ 2>/dev/null || true
+          cp aztec-avm-runtime/verify-l5-debug-binding.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/typecheck-*.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/materialize-historical-replay.log artifacts/ 2>/dev/null || true
           cp aztec-avm-runtime/npm-ci-orchestration.log artifacts/ 2>/dev/null || true
@@ -2985,7 +2576,7 @@ jobs:
 
       - name: Upload transcripts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: noir-call-frames-transcripts
           path: artifacts
@@ -2994,6 +2585,11 @@ jobs:
   browser-gate:
     name: the browser gate — no Node.js dependencies
     runs-on: [self-hosted, linux, x64, ephemeral, incus]
+    # FORK GUARD (SEC-996): a pull request from a fork never runs on this self-hosted runner.
+    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository
+    # The job reads this repository and nothing else; the job token gets nothing more.
+    permissions:
+      contents: read
     # M28, and it is the campaign's LAST milestone. Every other job in this file gates a
     # capability; this one gates an ABSENCE, which is a different thing to get right. It runs on
     # every push and every pull request to `dev` and `main` (see the `on:` block at the top of this
@@ -3019,9 +2615,9 @@ jobs:
     # CHROMIUM COMES FROM NIXPKGS, NOT FROM THE RUNNER IMAGE. `lib_m27_browser.sh` takes chromium
     # from PATH and records the version it ran against rather than assuming one, which is right for
     # a developer's box and not enough for a runner whose image may have no browser at all. `nix
-    # shell nixpkgs#chromium` makes the provisioning explicit and reproducible. Demonstrated
-    # locally: `nix shell nixpkgs#chromium --command chromium --version` prints
-    # `Chromium 151.0.7922.137`, and the gate runs green under it.
+    # shell --inputs-from . nixpkgs#chromium` makes the provisioning explicit and reproducible:
+    # the version is the one of the nixpkgs in flake.lock. The gate runs green under
+    # `Chromium 151.0.7922.137`.
     #
     # STATUS, STATED PLAINLY (from the GitHub API, 2026-11-26): this job has run green in CI. It
     # first passed in run 43020850685 (2026-11-11, job 130753581055), and all thirteen jobs in this file passed
@@ -3030,57 +2626,30 @@ jobs:
     # (verify-m8) compares this file's claim with the run history and fails when the two disagree.
     timeout-minutes: 120
     steps:
-      - name: Assert the CI-token inputs are present
-        shell: bash
-        env:
-          APP_ID_PRESENT: ${{ vars.CI_TOKEN_PROVIDER_APP_ID != '' }}
-          PRIVATE_KEY_PRESENT: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY != '' }}
-          CONTROL_PRESENT: ${{ secrets.GITHUB_TOKEN != '' }}
-        run: |
-          set -euo pipefail
-          if [ "${CONTROL_PRESENT}" != "true" ]; then
-            echo "::error::CONTROL FAILED: secrets.GITHUB_TOKEN is empty, so the secrets context is not being populated at all. Nothing this step says about repository configuration is trustworthy; fix the runner or the workflow before reading the messages below."
-            exit 2
-          fi
-          rc=0
-          if [ "${APP_ID_PRESENT}" != "true" ]; then
-            echo "::error::vars.CI_TOKEN_PROVIDER_APP_ID is empty. Organisation variables do not reach private repositories in this organisation (see THE CI TOKEN, DIAGNOSED at the top of this workflow); set a REPOSITORY variable: gh variable set CI_TOKEN_PROVIDER_APP_ID --repo metacraft-labs/aztec-avm-runtime --body 3115338"
-            rc=1
-          fi
-          if [ "${PRIVATE_KEY_PRESENT}" != "true" ]; then
-            echo "::error::secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY is empty. Organisation secrets do not reach private repositories in this organisation; set a REPOSITORY secret: gh secret set CI_TOKEN_PROVIDER_PRIVATE_KEY --repo metacraft-labs/aztec-avm-runtime < ci-app-private-key.pem"
-            rc=1
-          fi
-          exit "$rc"
-
-      - name: Generate CI token
-        id: app-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
-          owner: metacraft-labs
-
       - name: Checkout aztec-avm-runtime
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           path: aztec-avm-runtime
 
       - name: Clone the aztec-packages fork
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/aztec-packages
           ref: aztec-avm-runtime
           path: aztec-packages
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
+      # TODO(SEC-996): codetracer-specs is PRIVATE and this job no longer mints the CI App's token,
+      # so with only the job's GITHUB_TOKEN (which reads this repository alone) this clone FAILS.
+      # It needs a deploy-side minted, short-lived, read-only token for codetracer-specs, scoped to
+      # this job, delivered without a long-lived App key in this repository's secrets.
       - name: Clone codetracer-specs (the prepared patch series)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-specs
           ref: latest
           path: codetracer-specs
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       # THE READER THE FULL-FLOW SMOKE DECODES ITS TRACE WITH. `smoke_browser_headless_full_flow`
       # calls `m24_require_readers`, which runs `verification/build_ct_print.sh`, which does
@@ -3091,32 +2660,29 @@ jobs:
       # failed" (run 42994775110). The pins sit on `agents` (`branch_at_pin`), not on `dev`, and the
       # clone is full-depth, so the control commits (ancestors of the pin) resolve too.
       - name: Clone codetracer-trace-format-nim (the trace reader's source)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-trace-format-nim
           ref: agents
           path: codetracer-trace-format-nim
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       # THE WRITER THE SAME SMOKE BUILDS AND SERVES. After the reader was provided the smoke went on
       # to `m24_require_module`, which runs `verification/build_ct_writer_wasm.sh`, which
       # `git archive`s `$WORKSPACE_ROOT/codetracer-trace-format` at `pins.json`'s `trace_format`
       # anchor. Same branch (`agents`, `branch_at_pin`), same full-depth clone.
       - name: Clone codetracer-trace-format (the trace writer's source)
-        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
         with:
           repo: metacraft-labs/codetracer-trace-format
           ref: agents
           path: codetracer-trace-format
-          gh-token: ${{ steps.app-token.outputs.token }}
+          gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ steps.app-token.outputs.token }}
-          app-id: ${{ vars.CI_TOKEN_PROVIDER_APP_ID }}
-          app-private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -3211,7 +2777,8 @@ jobs:
           # Chromium from nixpkgs rather than from the runner image: the gate drives a REAL
           # browser over the DevTools protocol and there is no substitute for that which would be
           # evidence. `M27_CHROMIUM` is what `lib_m27_browser.sh` reads.
-          nix shell nixpkgs#chromium --command bash -c '
+          # `--inputs-from .` takes the nixpkgs that flake.lock pins, not the flake registry's.
+          nix shell --inputs-from . nixpkgs#chromium --command bash -c '
             export M27_CHROMIUM="$(command -v chromium)"
             dev-exec just ci-browser-gate' 2>&1 | tee ci-browser-gate.log
 
@@ -3241,7 +2808,7 @@ jobs:
 
       - name: Upload the gate's artefacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: browser-gate
           path: artifacts-m28

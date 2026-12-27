@@ -197,8 +197,12 @@ assert_true "…and on push too, so a merge is gated as well as a proposal" \
 # The schedule exists for the OTHER jobs; what matters is that this job is not restricted to it.
 assert_true "the workflow also has a schedule, which is what this job must NOT be limited to" \
   str_has_line "$TRIGGERS" "  schedule:"
-assert_eq "the browser-gate job carries no event filter, so it runs on every trigger including PRs" \
-  "0" "$(printf '%s\n' "$JOB" | grep -cE "^    if:" || true)"
+# Its ONE condition is the fork guard (SEC-996): every trigger still runs it, including a pull
+# request from a branch of this repository; only a pull request from a FORK is kept off the
+# self-hosted runner. Anything else in its `if:` would be an event filter.
+assert_eq "the browser-gate job's only condition is the fork guard, so it runs on every trigger including this repository's PRs" \
+  "    if: github.event.pull_request == null || github.event.pull_request.head.repo.full_name == github.repository" \
+  "$(printf '%s\n' "$JOB" | grep -E "^    if:" || true)"
 
 # NOT SKIPPABLE.
 gate_escapes() { # <text> -> one line per escape hatch found
@@ -256,36 +260,26 @@ assert_true "the gate step uses shell: bash, because the default has no pipefail
   str_has_sub "$JOB" "shell: bash"
 assert_true "…and it does pipe to tee, which is why that matters" str_has_sub "$JOB" "tee ci-browser-gate.log"
 
-echo "== 4b. the job can REACH the gate: every dev-shell step is given the token it needs"
+echo "== 4b. the job can REACH the gate: no dev-shell step passes a token the action refuses"
 
 # ==============================================================================================
 # WHY THIS SECTION EXISTS, AND WHAT IT IS NOT.
 # ==============================================================================================
 #
 # Section 4 asserts that nothing can SKIP the gate. It says nothing about whether the job ever
-# gets to it, and on 2026-09-01 that distinction cost this repository its first real run.
+# gets to it. In run 33489777448 (2026-09-01) three jobs failed one step before their gates, at
+# `Setup Dev Environment`, over that step's token; the gate steps after it were `skipped`, and the
+# job's reporting step printed "no gate run to report" and exited 0: a gate that is wired,
+# unskippable, correctly composed, and never reached.
 #
-# Run 33489777448 was the first in which `Generate CI token` succeeded — the repository secret
-# THE CI TOKEN, DIAGNOSED asked for had been set, and the comment at the top of this workflow
-# (and §8 of `BROWSER-GATE.md`) was stale the moment it was. Three jobs then failed one step
-# later, at `Setup Dev Environment`, with
+# The version of `setup-dev-env` this workflow pins needs no token: every flake input of the dev
+# shell is public, and no job here has it clone a private repository. It REFUSES a `gh-token` that
+# comes without `repositories`, the list that token is limited to, and the job's own token is not
+# limited to such a list. So a step that passes one stops its job right there. Nothing upstream of
+# the runner reports it, so it is asserted here.
 #
-#     configure-git-auth.sh: line 88: GH_TOKEN: configure-git-auth: GH_TOKEN is required
-#
-# and the runner's own `env:` echo above it read `GH_TOKEN:` — empty. `browser-gate`,
-# `form-a-external-transactions` and `differential-oracle` are the three most recently added
-# jobs in this file and each omitted `gh-token:` from its `setup-dev-env` step; the other nine
-# pass it. `setup-dev-env`'s own `action.yml` declares the input `required: false` while its
-# description says "Required for `env-flavor: nix`", so nothing upstream of here refuses it —
-# the omission is silent until a runner reaches `configure-git-auth.sh`.
-#
-# THE GATE STEPS THAT FOLLOWED WERE `skipped`, AND THE JOB'S REPORTING STEP PRINTED
-# "no gate run to report" AND EXITED 0. So the shape this section forbids is the campaign's
-# most-repeated one wearing yet another hat: a gate that is wired, unskippable, correctly
-# composed, and never reached.
-#
-# It is asserted over EVERY job rather than only `browser-gate`, because the defect is a
-# copy-paste omission in a new job and the next new job is the one that will carry it.
+# It is asserted over EVERY job rather than only `browser-gate`, because a new job is written by
+# copying a step, and the next new job is the one that will carry a mistake in it.
 
 STEP_TOKENS="$(python3 - "$M28_WORKFLOW" <<'PY'
 import re
@@ -293,10 +287,9 @@ import sys
 
 # One line per `setup-dev-env` step: "<job> <line> <env-flavor> <yes|no> <yes|no>".
 # A step is a `- ` block at the six-space indent Actions uses inside `steps:`; it ends at the
-# next `      - ` or at the next job header. `gh-token` counts only when it has a VALUE, so a
-# key present and empty is reported as missing — which is exactly what the runner saw. The
-# fifth field is the same test over BOTH `app-id` and `app-private-key`, the pair that starts
-# setup-dev-env's credential broker.
+# next `      - ` or at the next job header. The fourth field is `yes` when the action accepts the
+# step's token inputs: no `gh-token` value, or one with a `repositories` value beside it. The
+# fifth is `yes` when BOTH `app-id` and `app-private-key` have a value.
 lines = open(sys.argv[1], encoding="utf-8").read().split("\n")
 job, out, i = "<none>", [], 0
 while i < len(lines):
@@ -313,10 +306,11 @@ while i < len(lines):
         if "setup-dev-env@" in text:
             fm = re.search(r"^\s+env-flavor:\s*(\S+)\s*$", text, re.M)
             tm = re.search(r"^\s+gh-token:\s*(\S.*?)\s*$", text, re.M)
+            rm = re.search(r"^\s+repositories:\s*(\S.*?)\s*$", text, re.M)
             am = re.search(r"^\s+app-id:\s*(\S.*?)\s*$", text, re.M)
             km = re.search(r"^\s+app-private-key:\s*(\S.*?)\s*$", text, re.M)
             out.append("%s %d %s %s %s" % (job, start + 1, fm.group(1) if fm else "none",
-                                           "yes" if tm and tm.group(1) else "no",
+                                           "no" if tm and not rm else "yes",
                                            "yes" if am and am.group(1) and km and km.group(1) else "no"))
         i = j
         continue
@@ -370,40 +364,62 @@ assert_eq "the workflow declares one setup-dev-env step per job" "$JOB_COUNT" \
 assert_eq "…every one of them asks for the nix dev shell" "$JOB_COUNT" \
   "$(printf '%s\n' "$STEP_TOKENS" | awk '$3 == "nix"' | grep -c . || true)"
 # THE RESIDUE, NOT THE COUNT: the failing rows are printed, so a failure names the job.
-assert_eq "…and every one of them is handed the CI token, which env-flavor: nix requires" "" \
+assert_eq "…and none of them passes a gh-token without repositories, which the action refuses" "" \
   "$(printf '%s\n' "$STEP_TOKENS" | awk '$4 != "yes" { print $1 " (line " $2 ")" }' | tr '\n' ' ' | sed 's/ *$//')"
-# THE BROKER, asserted the same way and for the same reason. The App installation token behind
-# `gh-token` expires an hour after it is minted. Without `app-id` and `app-private-key`,
-# setup-dev-env skips its credential broker, and a Nix fetch more than an hour into the job gets
-# `401 Bad credentials`. That happened to this gate's own job in run 45111948416 (job
-# 137486073639), 69 minutes after the mint, when all 13 steps lacked both inputs.
-assert_eq "…and every one of them starts the credential broker (app-id and app-private-key)" "" \
-  "$(printf '%s\n' "$STEP_TOKENS" | awk '$5 != "yes" { print $1 " (line " $2 ")" }' | tr '\n' ' ' | sed 's/ *$//')"
+# AND NO JOB ANYWHERE IS HANDED A GITHUB APP'S CREDENTIALS, AND NO FORK REACHES A SELF-HOSTED
+# RUNNER (SEC-996). This used to be the fifth field above, which needed BOTH app-id and
+# app-private-key on a setup-dev-env step of this one workflow before it said anything: the key alone
+# passed, and so did a quoted key, an inline `with: {...}`, an anchor, carry.yml, any other step and
+# any new workflow. `ci_app_credential_scan.py` PARSES every workflow and local action and flags any
+# App input on any step, and any self-hosted job a fork's pull_request can reach without the fork
+# guard. Its residue is printed, so a failure names the file and the YAML path.
+CRED_SCAN="$(python3 "$VERIFY_DIR/ci_app_credential_scan.py" "$REPO_ROOT" 2>&1)"
+CRED_RC=$?
+assert_eq "no workflow or local action hands a job an App credential, every self-hosted job a fork's pull_request reaches is guarded, every action is pinned by commit, and no cache is restored by prefix" \
+  "0" "$CRED_RC$(printf '%s\n' "$CRED_SCAN" | grep -E '^(FOUND|UNPARSED)|NOTHING SCANNED' | sed 's/^/ /' | tr -d '\n')"
+# THE SCANNER'S OWN INSTRUMENT CHECK: every form it must catch, injected one at a time into a copy
+# of this tree, turns it red; the tree as it is stays green; an empty scan is red.
+CRED_TEST="$(python3 "$VERIFY_DIR/test_ci_app_credential_scan.py" "$REPO_ROOT" 2>&1)"
+CRED_TEST_RC=$?
+assert_eq "…and the scanner is red on every injected form and green on this tree (its own test)" \
+  "0" "$CRED_TEST_RC$(printf '%s\n' "$CRED_TEST" | grep -E '^  FAIL' | tr -d '\n')"
+# THE WORKFLOW TOKEN'S DEFAULT (SEC-996 F4): both workflows grant nothing at the top level, and every
+# job states its own `permissions:`, so a job added without one gets no scope rather than the
+# repository's default.
+PERMS="$(python3 - "$REPO_ROOT" <<'PY'
+import sys, yaml
+for wf in ("avm-wasm.yml", "carry.yml"):
+    d = yaml.safe_load(open(f"{sys.argv[1]}/.github/workflows/{wf}", encoding="utf-8"))
+    if d.get("permissions", "MISSING") != {}:
+        print(f"{wf}: top-level permissions is {d.get('permissions', 'MISSING')!r}, not {{}}")
+    for job, v in d["jobs"].items():
+        if "permissions" not in v:
+            print(f"{wf}: job {job} has no permissions:")
+PY
+)"
+assert_eq "both workflows grant nothing at the top level, and every job states its own permissions" "" \
+  "$(printf '%s' "$PERMS" | tr '\n' ' ' | sed 's/ *$//')"
 assert_true "the browser-gate job's own dev-shell step is among them" \
   str_has_sub "$STEP_TOKENS" "$M28_GATE_JOB "
-assert_eq "…and it is one of the rows that carries a token" "1" \
+assert_eq "…and it is one of the rows the action accepts" "1" \
   "$(printf '%s\n' "$STEP_TOKENS" | awk -v j="$M28_GATE_JOB" '$1 == j && $4 == "yes"' | grep -c . || true)"
 
-# THE CONTROL IS THE HISTORICAL DEFECT ITSELF, not a plausible one. The three steps are put
-# back the way run 33489777448 found them, in a scratch copy, and the same scanner is required
-# to name all three. An absence check whose instrument has never reported a presence is not a
-# measurement — and this one has a real presence to report.
+# THE CONTROL: three steps of a scratch copy are given the job's token without `repositories`, and
+# the same scanner is required to name all three. An absence check whose instrument has never
+# reported a presence is not a measurement.
 WF_BROKEN="$(mktemp)"
 python3 - "$M28_WORKFLOW" "$WF_BROKEN" <<'PY'
 import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 fixed = ("      - name: Setup Dev Environment\n"
-         "        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev\n"
+         "        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26\n"
          "        with:\n"
-         "          env-flavor: nix\n"
-         "          gh-token: ${{ steps.app-token.outputs.token }}\n")
-broken = fixed.replace("          gh-token: ${{ steps.app-token.outputs.token }}\n", "")
-# THIS IS A POSITIONAL MUTATION, NOT A NAMED ONE: it strips the token from whichever three
-# occurrences come LAST in file order, so the expected set below moves whenever a job lands near
-# the end of the workflow. In file order the last three are now form-a-external-transactions
-# (2123), noir-call-frames (2341) and browser-gate (2464) — `noir-call-frames` landed in 255a61e
-# and displaced `differential-oracle` (1921) out of the window. That is the same commit whose
-# thirteenth job made the count below stale; cf5afd8 moved the count and left this list behind.
+         "          env-flavor: nix\n")
+broken = fixed + "          gh-token: ${{ github.token }}\n"
+# THIS IS A POSITIONAL MUTATION, NOT A NAMED ONE: it adds the token to whichever three occurrences
+# come LAST in file order, so the expected set below moves whenever a job lands near the end of the
+# workflow. `noir-call-frames` is not among them: a comment stands between its step's `- name:` and
+# `uses:`, so the step does not match the literal block.
 parts = src.split(fixed)
 if len(parts) >= 4:
     src = fixed.join(parts[:-3]) + broken.join([parts[-4]] + list(parts[-3:]))
@@ -428,8 +444,9 @@ while i < len(lines):
         if "setup-dev-env@" in text:
             fm = re.search(r"^\s+env-flavor:\s*(\S+)\s*$", text, re.M)
             tm = re.search(r"^\s+gh-token:\s*(\S.*?)\s*$", text, re.M)
+            rm = re.search(r"^\s+repositories:\s*(\S.*?)\s*$", text, re.M)
             out.append("%s %d %s %s" % (job, start + 1, fm.group(1) if fm else "none",
-                                        "yes" if tm and tm.group(1) else "no"))
+                                        "no" if tm and not rm else "yes"))
         i = j
         continue
     i += 1
@@ -437,16 +454,10 @@ print("\n".join(out))
 PY
 )"
 rm -f "$WF_BROKEN"
-# THIRTEEN, NOT TWELVE, AND THE NUMBER IS RAISED BECAUSE THE FILE GREW.
-# `noir-call-frames` landed in 255a61e as the workflow's thirteenth job, correctly carrying its own
-# `gh-token:`. Every neighbouring assertion in this section reads the count dynamically and passed
-# at 13; only this control kept a frozen copy of it and failed at `expected [12], got [13]`. The
-# scanner is right and the literal was stale — so the literal moves to meet the scanner, never the
-# other way round.
-assert_eq "the same scanner still sees thirteen steps in the reverted copy" "13" \
+assert_eq "the same scanner still sees one step per job in the mutated copy" "$JOB_COUNT" \
   "$(printf '%s\n' "$STEP_TOKENS_BROKEN" | grep -c . || true)"
-assert_eq "…and names exactly the three jobs whose token the mutation removed" \
-  "browser-gate form-a-external-transactions noir-call-frames" \
+assert_eq "…and names exactly the three jobs the mutation gave a token" \
+  "browser-gate differential-oracle form-a-external-transactions" \
   "$(printf '%s\n' "$STEP_TOKENS_BROKEN" | awk '$4 != "yes" { print $1 }' | LC_ALL=C sort | tr '\n' ' ' | sed 's/ *$//')"
 
 echo "== 5. no check in the gate can report success without having run"

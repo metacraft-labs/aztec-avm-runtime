@@ -18,7 +18,7 @@ TEST_NAME="verify_carry_set_complete"
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 
 SERIES="$REPO_ROOT/carry/series.json"
-SPECS="$WORKSPACE_ROOT/codetracer-specs"
+SPECS="$PATCH_SERIES_ROOT"
 BUGS="$SPECS/upstream-bugs"
 
 assert_file "the carry set manifest exists" "$SERIES"

@@ -42,7 +42,8 @@ M4_BASE_REV="$(pins_anchor_commit cpp)"
 # The prepared upstream contribution. Named `aztec-wasi-sdk-33`, not
 # `aztec-wasi-sdk-33-exceptions`: see the M4 notes in the milestone file for the
 # reconciliation. There is exactly one directory for this patch.
-M4_PATCH_DIR="$WORKSPACE_ROOT/codetracer-specs/upstream-bugs/aztec-wasi-sdk-33"
+. "$(dirname "${BASH_SOURCE[0]}")/lib_patch_series.sh"
+M4_PATCH_DIR="$(patch_series_root "$WORKSPACE_ROOT")/upstream-bugs/aztec-wasi-sdk-33"
 M4_PATCH_FILE="$M4_PATCH_DIR/0001-build-move-the-wasm-toolchain-from-wasi-sdk-27-to-33.patch"
 
 # The five files the patch touches. Re-derived from the patch by

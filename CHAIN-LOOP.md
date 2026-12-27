@@ -296,16 +296,46 @@ check has already returned a partial answer. It has, and the rest of it is here.
 
 **DECISION: the carrier is a REPLAY LOG made of upstream's own serialisation.** `ChainSnapshot`
 records, per block, the block's timestamp, its L1-to-L2 messages and its transactions as
-`Tx.toBuffer()` hex, plus the fee-juice funding that preceded them. Import replays them in order
-at their recorded timestamps into a fresh world state. Defining a state format instead would mean
-inventing a serialisation for somebody else's merkle trees, which is the parallel-type mistake one
-level up from the one the `TreeSnapshot` deliverable names.
+`Tx.toBuffer()` hex. It also records every facade-side input — each `fundFeeJuice` and each
+`registerContract`, the latter in upstream's JSON-RPC encoding — in call order, tagged with the
+block it preceded, and the unsealed tail: the queued transactions as `Tx.toBuffer()` hex in queue
+order, and the L1-to-L2 messages injected since the last block, in injection order. Import replays
+the blocks in order at their recorded timestamps into a fresh world state — each recorded
+transaction executed once, by its own block, as a submission is — applying before each block the
+inputs that preceded it; then it applies the inputs that followed the last block,
+re-queues the queued transactions without executing them, and restores the pending messages. So
+the next block the restored runtime produces is the one the exporter would have produced, PROVIDED
+it produces blocks by the same rules: import refuses a snapshot whose protocol version, `automine`,
+`maxTxsPerBlock`, `produceEmptyBlocks` or `minBlockSpacingSeconds` differs from the target's,
+naming the field, and an automine target refuses any snapshot with a transaction in it, because
+every resubmission there would seal a block of its own. `intervalMs` is not compared: it paces the
+timer and decides nothing about what a block holds. Every
+entry is decoded before the first is applied, so a snapshot that does not decode is refused with the
+runtime still fresh; a registered class is recorded with its bytecode as base64 whether the caller
+handed it a Buffer or a plain `Uint8Array`, which upstream's encoder would otherwise write as an
+object the class schema refuses. Version 1
+of the format carried the blocks and a funding list only, and applied all of the funding before
+block 1; import refuses it. Defining a state format instead would mean inventing a serialisation for
+somebody else's merkle trees, which is the parallel-type mistake one level up from the one the
+`TreeSnapshot` deliverable names.
 
 The cost is stated rather than hidden: a replay re-executes, so it costs what the original run
 cost, and a chain whose transactions are not reproducible is not exportable this way.
 `e2e_chain_snapshot_export_import_roundtrip` measures the property that matters — a fresh runtime
 reloaded from a snapshot reaches an identical block number, archive root and four-tree state
-reference.
+reference — and, for funding after the first block, a facade-registered contract, queued
+transactions (one returned `unprocessed`) and messages not yet sealed, one arm each, the same queue,
+pending messages, registry and receipts, the same processed transactions in every block, and an
+identical next block.
+
+**A block's FAILED transactions do not survive a restore.** A sealed block keeps only the
+transactions it processed (`block.txs`), and that is all the snapshot records of it. A transaction
+a block failed is in no field of the format, so on the restored runtime that block's
+`failedTxHashes` is empty and the transaction's receipt reads `queued` — for ever, since it is in
+no queue either — where the source's reads `failed`. The trees and the archive still match: a
+failed transaction leaves no effect a header commits to. No arm contains a failed transaction, so
+the arms' failed-list comparisons compare two empty lists. Carrying each block's failed
+transactions (they fail again on identical state), or their hashes, is an open decision.
 
 ---
 

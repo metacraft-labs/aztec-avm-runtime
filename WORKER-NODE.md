@@ -326,9 +326,10 @@ Four workers in one page:
 
 **Why path B differs, stated rather than avoided.** A `ChainSnapshot` is M23's replay log: it records
 what the runtime DID through its facade. `runTokenTransfer` registers a contract class and instance
-in the module's contract DB and seeds a deployment nullifier, an initialisation nullifier and a token
-balance **directly into the trees** — none of them a facade call, so none of them in the log. This is
-`CHAIN-LOOP.md` §5's stated cost, measured on a real transaction for the first time.
+through the facade — a call the log records, since the snapshot's version 2 — and then seeds a
+deployment nullifier, an initialisation nullifier and a token balance **directly into the trees** —
+none of them a facade call, so none of them in the log. This is `CHAIN-LOOP.md` §5's stated cost,
+measured on a real transaction for the first time.
 
 Path B is also the **control**: without it, "the archive roots are equal" is a comparison that has
 never been seen to come out unequal. With it, the same comparison over the same code answers both

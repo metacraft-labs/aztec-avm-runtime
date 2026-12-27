@@ -113,6 +113,7 @@ export async function replayInPage(options: ReplayInPageOptions): Promise<Replay
 
   say('hydrating');
   const hydrated = await replaySettledTransaction(host, client, settled, encodeReplayInputs, {
+    l1ToL2MessageSource: client,
     onRound: (r) => say('hydration round', `${r.round}: ${r.queries} queries, ${r.added} seeded`),
   });
 

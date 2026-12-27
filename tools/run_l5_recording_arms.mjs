@@ -49,13 +49,14 @@ if (!RUNTIME_ROOT) {
     + '(verification/lib_historical_replay.sh sets it)');
 }
 const runtime = (rel) => import(pathToFileURL(join(RUNTIME_ROOT, rel)).href);
+const replay = await runtime('replay/src/index.ts');
 const {
   RUNG_BYTECODE_VALUE,
   buildSettledRecording,
   packageArtifactProvider,
   recordingIdFor,
   resolveContractArtifact,
-} = await runtime('replay/src/index.ts');
+} = replay;
 const {
   ContractSourceMap,
   CtWriter,
@@ -91,7 +92,41 @@ if (!resolution.resolved) {
     + `a subject: ${resolution.reason}`);
   process.exit(3);
 }
-const artifact = resolution.artifact;
+
+// THE SOURCES ARE BUILT ONLY BY THE RUNTIME'S BINDING-AWARE HELPER, `contractSourcesFor`.
+//
+// A runtime with the binding (it exports `ARTIFACT_BINDINGS`) must export `contractSourcesFor` and
+// `sourceLevelResolutions`: the source list handed to `buildSettledRecording` is what
+// `contractSourcesFor` returns, so it carries the resolution's binding, and an unbound resolution
+// yields no source (and no subject: see below). A runtime that predates the binding (the pinned v5
+// runtime the Live-Chain-Replay floors execute, lib_historical_replay.sh) has neither, and its
+// `buildSettledRecording` reads no binding: there the source is built as that runtime's own driver
+// built it. `bindingAware` in the output says which case ran.
+const BINDING_AWARE = Array.isArray(replay.ARTIFACT_BINDINGS);
+if (BINDING_AWARE && (typeof replay.contractSourcesFor !== 'function'
+  || typeof replay.sourceLevelResolutions !== 'function')) {
+  throw new Error('the replay runtime declares ARTIFACT_BINDINGS and does not export both '
+    + 'contractSourcesFor and sourceLevelResolutions');
+}
+const bound = BINDING_AWARE ? replay.sourceLevelResolutions([resolution])[0] ?? null : resolution;
+if (bound === null) {
+  // A DEATH, for the reason above: every arm below needs a class whose debug information may be
+  // recorded, and an unbound one may not be.
+  console.error(`run_l5_recording_arms: the FeeJuice artifact resolved with binding=${resolution.binding}, `
+    + `so its debug information may not be recorded and no arm here has a subject: ${resolution.reason}`);
+  process.exit(3);
+}
+/** The contract sources for the subject, each map built by `makeMap`. */
+const sourcesFor = (makeMap) => (BINDING_AWARE
+  ? replay.contractSourcesFor([resolution], makeMap)
+  : [{
+    address: feeJuice.address,
+    map: makeMap(bound.artifact.debugInfo, bound.artifact.bytecode.length, bound.artifact.files),
+    proof: resolution.reason,
+    corroboration: resolution.corroboration,
+    origin: bound.artifact.origin,
+  }]);
+const artifact = bound.artifact;
 const mappedPcs = [...new Set(
   Object.values(artifact.debugInfo.brillig_locations).flatMap(o => Object.keys(o).map(Number)),
 )].sort((a, b) => a - b);
@@ -175,16 +210,9 @@ async function openWriter(rung) {
 async function arm(name, { rung, steps, addresses, withSource }) {
   const writer = await openWriter(rung);
   const interned = [];
-  const map = new ContractSourceMap(artifact.debugInfo, artifact.bytecode.length, artifact.files,
-    (p, ll) => { interned.push(p); return writer.internPath(p, ll); });
   const sources = withSource
-    ? [{
-      address: feeJuice.address,
-      map,
-      proof: resolution.reason,
-      corroboration: resolution.corroboration,
-      origin: artifact.origin,
-    }]
+    ? sourcesFor((debugInfo, length, files) => new ContractSourceMap(debugInfo, length, files,
+      (p, ll) => { interned.push(p); return writer.internPath(p, ll); }))
     : [];
 
   // THE EXPECTATION, COMPUTED BEFORE THE CONTAINER IS WRITTEN AND FROM THE SAME RESOLVER.
@@ -202,8 +230,8 @@ async function arm(name, { rung, steps, addresses, withSource }) {
   // in the ids they were handed, which is the whole reason this one exists rather than reusing the
   // first: an id is a fact about a writer and a path is a fact about the artifact.
   const namedPaths = [];
-  const namingMap = new ContractSourceMap(artifact.debugInfo, artifact.bytecode.length,
-    artifact.files, (p) => { namedPaths.push(p); return namedPaths.length - 1; });
+  const namingMap = sourcesFor((debugInfo, length, files) => new ContractSourceMap(debugInfo,
+    length, files, (p) => { namedPaths.push(p); return namedPaths.length - 1; }))[0].map;
   const traced = feeJuice.address.toLowerCase().replace(/^0x/, '').padStart(64, '0');
   const expected = steps.map((s) => {
     if (!withSource) return '-';
@@ -256,6 +284,8 @@ const subjectPcs = mappedPcs.slice(0, 64);
 
 const out = {
   ctWriter: CT_WRITER,
+  bindingAware: BINDING_AWARE,
+  binding: resolution.binding ?? null,
   artifact: {
     origin: artifact.origin, artifactHash: artifact.artifactHash,
     bytecodeBytes: artifact.bytecode.length, sourceFiles: artifact.files.size,

@@ -1,0 +1,497 @@
+From 7486f2303c4444be755f6148fbf868dabe1923e3 Mon Sep 17 00:00:00 2001
+From: Metacraft Labs <dev@metacraft-labs.com>
+Date: Sat, 19 Dec 2026 03:08:11 +0200
+Subject: [PATCH] test(vm2): record L1-to-L2 message reads and seed the leaves
+ a replay confirmed
+
+L1TOL2MSGEXISTS reaches the world state as l1_to_l2_msg_exists(leaf_index,
+msg_hash). The hinting layer records the leaf it read but not the hash the
+program compared it with, and a node serves L1-to-L2 messages only by value,
+so a host replaying a settled transaction could not answer the read.
+
+* PureMerkleDB::l1_to_l2_msg_exists reports (leaf_index, msg_hash, exists)
+  to a process-global observer, installed like the per-instruction one.
+* The reactor records the reports of each simulation and returns them from
+  avm_l1_to_l2_message_reads.
+* avm_merkle_db_seed_l1_to_l2_message writes one leaf at a chosen index into
+  the resident L1-to-L2 tree (sparse, so O(depth)). It refuses a zero hash,
+  an index below the tree's size and one past its capacity. pad_tree keeps
+  refusing the tree, as upstream does.
+
+No upstream type changes. The reactor gains two exports.
+---
+ .../cpp/src/barretenberg/vm2/CMakeLists.txt   |   2 +
+ .../barretenberg/vm2/reactor/avm_reactor.cpp  |  68 ++++++++
+ .../l1_to_l2_message_read_observer.hpp        |  32 ++++
+ .../vm2/simulation/lib/memory_merkle_db.hpp   |   6 +
+ .../simulation/standalone/concrete_dbs.cpp    |  10 +-
+ .../standalone/l1_to_l2_message_read.test.cpp | 150 ++++++++++++++++++
+ .../memory_merkle_db.cpp                      |   9 ++
+ .../memory_merkle_db.hpp                      |  37 +++++
+ 8 files changed, 313 insertions(+), 1 deletion(-)
+ create mode 100644 barretenberg/cpp/src/barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp
+ create mode 100644 barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read.test.cpp
+
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/CMakeLists.txt b/barretenberg/cpp/src/barretenberg/vm2/CMakeLists.txt
+index d2830784c1..12f2136b71 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/CMakeLists.txt
++++ b/barretenberg/cpp/src/barretenberg/vm2/CMakeLists.txt
+@@ -155,6 +155,7 @@ if(AVM_REACTOR)
+             avm_simulate_with_hinted_dbs
+             avm_steps_count
+             avm_steps_batch
++            avm_l1_to_l2_message_reads
+             avm_contract_db_create
+             avm_contract_db_destroy
+             avm_contract_db_get_contract_instance
+@@ -184,6 +185,7 @@ if(AVM_REACTOR)
+             avm_merkle_db_revert_checkpoint
+             avm_merkle_db_update_archive
+             avm_merkle_db_get_archive_snapshot
++            avm_merkle_db_seed_l1_to_l2_message
+             avm_poseidon2_hash
+             avm_poseidon2_permutation
+             avm_grumpkin_mul
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/reactor/avm_reactor.cpp b/barretenberg/cpp/src/barretenberg/vm2/reactor/avm_reactor.cpp
+index ea498099d5..0460a681b0 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/reactor/avm_reactor.cpp
++++ b/barretenberg/cpp/src/barretenberg/vm2/reactor/avm_reactor.cpp
+@@ -85,6 +85,7 @@
+ #include "barretenberg/vm2/common/avm_io.hpp"
+ #include "barretenberg/vm2/common/aztec_types.hpp"
+ #include "barretenberg/vm2/simulation/interfaces/db.hpp"
++#include "barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp"
+ #include "barretenberg/vm2/simulation/lib/memory_merkle_db.hpp"
+ #include "barretenberg/vm2/simulation/standalone/checkpoint_coordinator.hpp"
+ #include "barretenberg/vm2/simulation/standalone/memory_contract_db.hpp"
+@@ -126,6 +127,44 @@ std::vector<uint8_t> g_result;
+ // re-encoded per call. See avm_steps_batch.
+ std::vector<ExecutionStep> g_steps;
+ 
++// The L1-to-L2 message checks of the most recent simulation, in execution order. ONE TYPE OF OURS,
++// like AvmReactorError: upstream records the leaf a check read (`GetLeafValueHint`) but not the hash
++// it compared, and a replay needs the hash because a node serves L1-to-L2 messages only by value.
++struct L1ToL2MessageRead {
++    uint64_t leaf_index;
++    FF msg_hash;
++    bool exists;
++
++    bool operator==(const L1ToL2MessageRead& other) const = default;
++    MSGPACK_CAMEL_CASE_FIELDS(leaf_index, msg_hash, exists);
++};
++
++std::vector<L1ToL2MessageRead> g_l1_to_l2_reads;
++
++class L1ToL2MessageReadRecorder final : public simulation::L1ToL2MessageReadObserverInterface {
++  public:
++    void on_l1_to_l2_msg_exists(uint64_t leaf_index, const FF& msg_hash, bool exists) override
++    {
++        g_l1_to_l2_reads.push_back({ .leaf_index = leaf_index, .msg_hash = msg_hash, .exists = exists });
++    }
++};
++
++L1ToL2MessageReadRecorder g_l1_to_l2_recorder;
++
++// Installs the recorder for exactly one simulation and removes it on every exit path, an exception
++// included, so a later simulation can never record into a stale observer. The records are cleared
++// FIRST: a simulation that throws leaves an empty list, never the previous transaction's.
++struct L1ToL2MessageReadScope {
++    L1ToL2MessageReadScope()
++    {
++        g_l1_to_l2_reads.clear();
++        simulation::g_l1_to_l2_message_read_observer = &g_l1_to_l2_recorder;
++    }
++    ~L1ToL2MessageReadScope() { simulation::g_l1_to_l2_message_read_observer = nullptr; }
++    L1ToL2MessageReadScope(const L1ToL2MessageReadScope&) = delete;
++    L1ToL2MessageReadScope& operator=(const L1ToL2MessageReadScope&) = delete;
++};
++
+ void set_result(const msgpack::sbuffer& buf)
+ {
+     g_result.assign(buf.data(), buf.data() + buf.size());
+@@ -261,6 +300,7 @@ WASM_EXPORT int32_t avm_simulate_with_hinted_dbs(const uint8_t* inputs, uint32_t
+         std::vector<uint8_t> bytes(inputs, inputs + len);
+         const AvmProvingInputs parsed = AvmProvingInputs::from(bytes);
+         AvmSimAPI api;
++        const L1ToL2MessageReadScope l1_to_l2_reads;
+         const TxSimulationResult result = api.simulate_with_hinted_dbs(parsed);
+         g_steps = result.execution_steps.has_value() ? *result.execution_steps : std::vector<ExecutionStep>{};
+         pack_result(result);
+@@ -281,6 +321,7 @@ WASM_EXPORT int32_t avm_simulate(const uint8_t* inputs, uint32_t len, uint32_t c
+         std::vector<uint8_t> bytes(inputs, inputs + len);
+         const AvmFastSimulationInputs parsed = AvmFastSimulationInputs::from(bytes);
+         AvmSimAPI api;
++        const L1ToL2MessageReadScope l1_to_l2_reads;
+         const TxSimulationResult result = api.simulate(parsed, *cdb, *mdb, nullptr);
+         g_steps = result.execution_steps.has_value() ? *result.execution_steps : std::vector<ExecutionStep>{};
+         pack_result(result);
+@@ -324,6 +365,19 @@ WASM_EXPORT int32_t avm_steps_batch(uint32_t from, uint32_t count)
+     });
+ }
+ 
++// ===========================================================================
++// The L1-to-L2 message checks of the last simulation
++// ===========================================================================
++//
++// result: msgpack array of { leafIndex, msgHash, exists }, one per `L1TOL2MSGEXISTS` that reached
++// the world state, in execution order. Empty after a simulation that made none, and after one that
++// threw. A host decides each read from `msgHash` (the node's by-value witness at the settling block)
++// and seeds the leaf with `avm_merkle_db_seed_l1_to_l2_message`.
++WASM_EXPORT int32_t avm_l1_to_l2_message_reads()
++{
++    return guarded([&] { pack_result(g_l1_to_l2_reads); });
++}
++
+ // ===========================================================================
+ // ContractDBInterface — the eight methods, plus create/destroy and the two population entry
+ // points the raw in-memory implementation needs. The eight are named for the interface methods
+@@ -653,6 +707,20 @@ WASM_EXPORT int32_t avm_merkle_db_get_archive_snapshot(uint32_t handle)
+     return guarded([&] { pack_result(db->get_archive_snapshot()); });
+ }
+ 
++// args: msgpack [uint64, FF] — the leaf index and the message hash. no result.
++// Writes one L1-to-L2 leaf at that index, leaving the gap below it empty. Refuses (status 1, the
++// reference DB's message) a zero hash, an index below the tree's size and an index past its capacity.
++// The seeded tree's ROOT IS NOT THE CHAIN'S, and nothing should read it as one.
++WASM_EXPORT int32_t avm_merkle_db_seed_l1_to_l2_message(uint32_t handle, const uint8_t* args, uint32_t len)
++{
++    AVM_MERKLE_DB(handle)
++    return guarded([&] {
++        const auto [leaf_index, msg_hash] = unpack_args<std::tuple<uint64_t, FF>>(args, len);
++        db->seed_l1_to_l2_message(leaf_index, msg_hash);
++        clear_result();
++    });
++}
++
+ // result: msgpack uint32.
+ WASM_EXPORT int32_t avm_merkle_db_get_checkpoint_id(uint32_t handle)
+ {
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp
+new file mode 100644
+index 0000000000..a8e76464ed
+--- /dev/null
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp
+@@ -0,0 +1,32 @@
++#pragma once
++
++// L1-to-L2 message reads, as the AVM performed them.
++//
++// `L1TOL2MSGEXISTS(msgHash, leafIndex)` reaches the world state as
++// `l1_to_l2_msg_exists(leaf_index, msg_hash)`. The hinting layer records the leaf it read
++// (`GetLeafValueHint`: index and value) but not the hash the program compared it with, and the
++// execution step stream carries no operands. A host replaying a settled transaction needs that hash:
++// it is the only key a node can look an L1-to-L2 message up by.
++//
++// So the fast path reports each check here: the index, the hash and the answer. Shaped like the
++// per-instruction ExecutionObserverInterface, and installed the same way, through a process-global,
++// so no constructor between the reactor and PureMerkleDB changes.
++
++#include <cstdint>
++
++#include "barretenberg/vm2/common/field.hpp"
++
++namespace bb::avm2::simulation {
++
++class L1ToL2MessageReadObserverInterface {
++  public:
++    virtual ~L1ToL2MessageReadObserverInterface() = default;
++
++    // Called once per l1_to_l2_msg_exists, after the answer is known.
++    virtual void on_l1_to_l2_msg_exists(uint64_t leaf_index, const FF& msg_hash, bool exists) = 0;
++};
++
++// nullptr unless a host installed a recorder for the current simulation.
++extern L1ToL2MessageReadObserverInterface* g_l1_to_l2_message_read_observer;
++
++} // namespace bb::avm2::simulation
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/memory_merkle_db.hpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/memory_merkle_db.hpp
+index a34816bca6..ca115b7606 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/memory_merkle_db.hpp
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/lib/memory_merkle_db.hpp
+@@ -79,6 +79,12 @@ class MemoryMerkleDB final : public LowLevelMerkleDBInterface {
+     }
+     void pad_tree(MerkleTreeId tree_id, size_t num_leaves) override { inner_.pad_tree(tree_id, num_leaves); }
+ 
++    // A REPLAY PRIMITIVE, AND DELIBERATELY NOT PART OF `LowLevelMerkleDBInterface`: the AVM only
++    // reads the L1-to-L2 tree, and only a host replaying a settled transaction writes a leaf into it
++    // at a chosen index. Forwards to the reference DB, which refuses a zero hash, an index below the
++    // tree's size and an index past its capacity.
++    void seed_l1_to_l2_message(index_t index, const FF& msg_hash) { inner_.seed_l1_to_l2_message(index, msg_hash); }
++
+     // ------------------------------------------------------------------------------------------
+     // BLOCK-LEVEL, AND DELIBERATELY NOT PART OF `LowLevelMerkleDBInterface`.
+     //
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/concrete_dbs.cpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/concrete_dbs.cpp
+index a1053a095c..89f17bd570 100644
+--- a/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/concrete_dbs.cpp
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/concrete_dbs.cpp
+@@ -2,11 +2,15 @@
+ 
+ #include "barretenberg/vm2/common/aztec_types.hpp"
+ #include "barretenberg/vm2/simulation/interfaces/db.hpp"
++#include "barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp"
+ #include "barretenberg/vm2/simulation/interfaces/written_public_data_slots_tree_check.hpp"
+ #include "barretenberg/vm2/simulation/lib/merkle.hpp"
+ 
+ namespace bb::avm2::simulation {
+ 
++// See l1_to_l2_message_read_observer.hpp.
++L1ToL2MessageReadObserverInterface* g_l1_to_l2_message_read_observer = nullptr;
++
+ // Contracts DB starts.
+ std::optional<ContractInstance> PureContractDB::get_contract_instance(const AztecAddress& address) const
+ {
+@@ -175,7 +179,11 @@ void PureMerkleDB::unique_note_hash_write(const FF& unique_note_hash)
+ bool PureMerkleDB::l1_to_l2_msg_exists(uint64_t leaf_index, const FF& msg_hash) const
+ {
+     auto leaf_value = raw_merkle_db.get_leaf_value(MerkleTreeId::L1_TO_L2_MESSAGE_TREE, leaf_index);
+-    return (msg_hash == leaf_value);
++    const bool exists = (msg_hash == leaf_value);
++    if (g_l1_to_l2_message_read_observer != nullptr) [[unlikely]] {
++        g_l1_to_l2_message_read_observer->on_l1_to_l2_msg_exists(leaf_index, msg_hash, exists);
++    }
++    return exists;
+ }
+ 
+ void PureMerkleDB::pad_trees()
+diff --git a/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read.test.cpp b/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read.test.cpp
+new file mode 100644
+index 0000000000..2b5bbefb30
+--- /dev/null
++++ b/barretenberg/cpp/src/barretenberg/vm2/simulation/standalone/l1_to_l2_message_read.test.cpp
+@@ -0,0 +1,150 @@
++// L1-to-L2 message reads: the record PureMerkleDB reports, and the seed a replay places.
++//
++// Real objects throughout: the reference MemoryMerkleDB through the vm2 adapter, and PureMerkleDB,
++// which is the fast path's own implementation of the opcode's world-state check. The ONE stand-in
++// is `UnusedWrittenSlots`, which exists only because PureMerkleDB's constructor takes a written-slots
++// set. `l1_to_l2_msg_exists` never touches it, and every method of the stand-in fails the test if
++// it is called, so it cannot make a check pass by answering.
++
++#include "barretenberg/vm2/simulation/interfaces/l1_to_l2_message_read_observer.hpp"
++#include "barretenberg/vm2/simulation/interfaces/written_public_data_slots_tree_check.hpp"
++#include "barretenberg/vm2/simulation/lib/memory_merkle_db.hpp"
++#include "barretenberg/vm2/simulation/standalone/concrete_dbs.hpp"
++
++#include <cstdint>
++#include <gtest/gtest.h>
++#include <stdexcept>
++#include <vector>
++
++namespace bb::avm2::simulation {
++namespace {
++
++using bb::world_state::MerkleTreeId;
++
++class UnusedWrittenSlots final : public WrittenPublicDataSlotsInterface {
++  public:
++    bool contains(const AztecAddress&, const FF&) override { return fail("contains"), false; }
++    void insert(const AztecAddress&, const FF&) override { fail("insert"); }
++    uint32_t size() const override { return fail("size"), 0; }
++    void create_checkpoint() override { fail("create_checkpoint"); }
++    void commit_checkpoint() override { fail("commit_checkpoint"); }
++    void revert_checkpoint() override { fail("revert_checkpoint"); }
++
++  private:
++    static void fail(const char* what) { ADD_FAILURE() << "the L1-to-L2 path called written-slots " << what; }
++};
++
++struct Read {
++    uint64_t leaf_index;
++    FF msg_hash;
++    bool exists;
++};
++
++class Recorder final : public L1ToL2MessageReadObserverInterface {
++  public:
++    std::vector<Read> reads;
++    void on_l1_to_l2_msg_exists(uint64_t leaf_index, const FF& msg_hash, bool exists) override
++    {
++        reads.push_back({ leaf_index, msg_hash, exists });
++    }
++};
++
++// Installs a recorder for one test and always removes it, so no test can leak an observer into
++// the next one.
++class L1ToL2MessageReadTest : public ::testing::Test {
++  protected:
++    void SetUp() override { g_l1_to_l2_message_read_observer = &recorder; }
++    void TearDown() override { g_l1_to_l2_message_read_observer = nullptr; }
++
++    Recorder recorder;
++    MemoryMerkleDB raw;
++    UnusedWrittenSlots slots;
++    PureMerkleDB db{ FF(1), raw, slots };
++};
++
++const FF HASH = FF(0x1234567890abcdefULL);
++const FF OTHER_HASH = HASH + FF(1);
++
++// R1: a seeded leaf answers true, and the record carries the hash the check compared.
++TEST_F(L1ToL2MessageReadTest, SeededLeafExistsAndIsRecorded)
++{
++    raw.seed_l1_to_l2_message(5, HASH);
++
++    EXPECT_TRUE(db.l1_to_l2_msg_exists(5, HASH));
++
++    ASSERT_EQ(recorder.reads.size(), 1U);
++    EXPECT_EQ(recorder.reads[0].leaf_index, 5U);
++    EXPECT_EQ(recorder.reads[0].msg_hash, HASH);
++    EXPECT_TRUE(recorder.reads[0].exists);
++}
++
++// R2: a different hash at the seeded index, and the right hash at another index, both answer false,
++// and both are recorded with the hash the check actually compared.
++TEST_F(L1ToL2MessageReadTest, WrongHashOrIndexIsFalseAndRecorded)
++{
++    raw.seed_l1_to_l2_message(5, HASH);
++
++    EXPECT_FALSE(db.l1_to_l2_msg_exists(5, OTHER_HASH));
++    EXPECT_FALSE(db.l1_to_l2_msg_exists(4, HASH));
++
++    ASSERT_EQ(recorder.reads.size(), 2U);
++    EXPECT_EQ(recorder.reads[0].leaf_index, 5U);
++    EXPECT_EQ(recorder.reads[0].msg_hash, OTHER_HASH);
++    EXPECT_FALSE(recorder.reads[0].exists);
++    EXPECT_EQ(recorder.reads[1].leaf_index, 4U);
++    EXPECT_EQ(recorder.reads[1].msg_hash, HASH);
++    EXPECT_FALSE(recorder.reads[1].exists);
++}
++
++// The unseeded tree answers false, which is the wrong answer a replay gave before this overlay:
++// the reason the record and the seed exist.
++TEST_F(L1ToL2MessageReadTest, EmptyTreeAnswersFalse)
++{
++    EXPECT_FALSE(db.l1_to_l2_msg_exists(5, HASH));
++    ASSERT_EQ(recorder.reads.size(), 1U);
++    EXPECT_FALSE(recorder.reads[0].exists);
++}
++
++// Seeding moves the tree's size to index + 1 in one step, whatever the gap.
++TEST_F(L1ToL2MessageReadTest, SeedSetsSizeAndLeaf)
++{
++    const uint64_t far = 1'000'000;
++    raw.seed_l1_to_l2_message(far, HASH);
++    EXPECT_EQ(raw.get_tree_roots().l1_to_l2_message_tree.next_available_leaf_index, far + 1);
++    EXPECT_EQ(raw.get_leaf_value(MerkleTreeId::L1_TO_L2_MESSAGE_TREE, far), HASH);
++    EXPECT_EQ(raw.get_leaf_value(MerkleTreeId::L1_TO_L2_MESSAGE_TREE, far - 1), FF(0));
++}
++
++// R3: the seed refuses what would be a lie about the tree.
++TEST_F(L1ToL2MessageReadTest, SeedRefusesZeroBelowSizeAndPastCapacity)
++{
++    EXPECT_THROW(raw.seed_l1_to_l2_message(3, FF(0)), std::runtime_error);
++
++    raw.seed_l1_to_l2_message(5, HASH);
++    EXPECT_THROW(raw.seed_l1_to_l2_message(5, OTHER_HASH), std::runtime_error);
++    EXPECT_THROW(raw.seed_l1_to_l2_message(2, OTHER_HASH), std::runtime_error);
++    EXPECT_EQ(raw.get_leaf_value(MerkleTreeId::L1_TO_L2_MESSAGE_TREE, 5), HASH);
++
++    EXPECT_THROW(raw.seed_l1_to_l2_message(1ULL << 63, OTHER_HASH), std::runtime_error);
++}
++
++// pad_tree keeps refusing the L1-to-L2 tree: upstream never pads it, and the seed is a separate,
++// narrower primitive rather than a widening of padding.
++TEST_F(L1ToL2MessageReadTest, PadTreeStillRefusesL1ToL2)
++{
++    EXPECT_THROW(raw.pad_tree(MerkleTreeId::L1_TO_L2_MESSAGE_TREE, 1), std::runtime_error);
++}
++
++// With no observer installed the check runs unchanged and nothing is recorded anywhere.
++TEST(L1ToL2MessageReadNoObserver, CheckRunsWithoutObserver)
++{
++    ASSERT_EQ(g_l1_to_l2_message_read_observer, nullptr);
++    MemoryMerkleDB raw;
++    UnusedWrittenSlots slots;
++    PureMerkleDB db{ FF(1), raw, slots };
++    raw.seed_l1_to_l2_message(0, HASH);
++    EXPECT_TRUE(db.l1_to_l2_msg_exists(0, HASH));
++}
++
++} // namespace
++} // namespace bb::avm2::simulation
+diff --git a/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.cpp b/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.cpp
+index e2b7ab3bf3..015a7125f3 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.cpp
++++ b/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.cpp
+@@ -182,6 +182,15 @@ void MemoryMerkleDB::pad_tree(MerkleTreeId tree_id, size_t num_leaves)
+     }
+ }
+ 
++void MemoryMerkleDB::seed_l1_to_l2_message(index_t index, const FF& msg_hash)
++{
++    if (msg_hash == FF::zero()) {
++        // An empty leaf IS zero, so seeding zero would change nothing and claim something.
++        throw std::runtime_error("seed_l1_to_l2_message: a zero message hash cannot be seeded");
++    }
++    state_.l1_to_l2_message_tree.seed_leaf_at(index, msg_hash);
++}
++
+ void MemoryMerkleDB::update_archive(const TreeRoots& block_state_ref, const FF& block_header_hash)
+ {
+     if (!get_tree_roots().state_reference_equals(block_state_ref)) {
+diff --git a/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp b/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp
+index 2d7ed5d3f5..da3d906808 100644
+--- a/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp
++++ b/barretenberg/cpp/src/barretenberg/world_state_reference/memory_merkle_db.hpp
+@@ -4,6 +4,8 @@
+ #include <cstdint>
+ #include <span>
+ #include <stack>
++#include <stdexcept>
++#include <string>
+ #include <vector>
+ 
+ #include "barretenberg/aztec/aztec_constants.hpp"
+@@ -81,6 +83,31 @@ template <typename HashingPolicy> class MemoryAppendOnlyTree {
+     // since zero leaves collapse to the zero-subtree roots).
+     void pad_leaves(size_t num_leaves) { size_ += num_leaves; }
+ 
++    // Writes ONE leaf at `index` and makes the tree's size `index + 1`, leaving every leaf between
++    // the old size and `index` empty. The tree is sparse, so this costs one path update whatever the
++    // gap: O(depth), not O(index).
++    //
++    // A replay seeds the leaves a transaction read, discovered from its own execution, and nothing
++    // else (see the reactor's `avm_merkle_db_seed_l1_to_l2_message`). The root this produces is NOT
++    // the chain's: the leaves in the gap are absent here and present there. A reader that needs the
++    // chain's root must not take it from a seeded tree.
++    //
++    // Refuses an index below the current size (that leaf is already decided, and append-only means
++    // it stays decided) and an index the tree's depth cannot hold.
++    void seed_leaf_at(index_t index, const FF& leaf)
++    {
++        if (index < size_) {
++            throw std::runtime_error("seed_leaf_at: index " + std::to_string(index) +
++                                     " is below the tree's next available index " + std::to_string(size_));
++        }
++        if (tree_.depth() < 64 && (index >> tree_.depth()) != 0) {
++            throw std::runtime_error("seed_leaf_at: index " + std::to_string(index) + " does not fit a tree of depth " +
++                                     std::to_string(tree_.depth()));
++        }
++        tree_.update_element(index, leaf);
++        size_ = index + 1;
++    }
++
+     SiblingPath get_sibling_path(index_t leaf_index) const { return tree_.get_sibling_path(leaf_index); }
+ 
+     FF get_leaf_value(index_t leaf_index) const { return tree_.get_node(0, leaf_index); }
+@@ -291,6 +318,16 @@ class MemoryMerkleDB {
+     void append_leaves(MerkleTreeId tree_id, std::span<const FF> leaves);
+     void pad_tree(MerkleTreeId tree_id, size_t num_leaves);
+ 
++    /**
++     * @brief Places one L1-to-L2 message leaf at `index`, leaving the gap below it empty.
++     *
++     * Deliberately NOT a case of pad_tree: upstream never pads the L1-to-L2 tree (messages are
++     * appended compactly), and pad_tree refusing it is asserted. This is a replay primitive. It seeds
++     * a leaf a transaction read, after the caller has confirmed that leaf against a node, and it
++     * refuses a zero leaf, an index below the tree's size, and an index past its capacity.
++     */
++    void seed_l1_to_l2_message(index_t index, const FF& msg_hash);
++
+     /**
+      * @brief Appends a block-header hash to the archive, after checking the block's state reference.
+      *
+-- 
+2.56.0
+

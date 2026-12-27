@@ -14,7 +14,9 @@
 #
 # WHAT THIS DOES NOT COVER, SAID SO IT IS NOT DISCOVERED: the v6 `replay/` the follower ships has
 # no offline floor here. A v6 floor needs fixtures captured from a v6 chain; that is follow-up work
-# recorded against the campaign, not something a redirection can supply.
+# recorded against the campaign, not something a redirection can supply. Some of its changes since
+# the pin have fixture-free regression tests, which are not a floor and do not come through here
+# (`verify-replay-working-tree`, `verify-node-wasi-fast-call-gc`; DRIFT.md D36, note of 2026-12-11).
 #
 # A REDIRECTION THAT CAN SILENTLY POINT ELSEWHERE IS WORSE THAN NONE, so `historical_replay_prepare`
 # asserts, on every run, that the directory IS the declared commit — every tracked blob re-hashed
@@ -95,6 +97,10 @@ historical_replay_prepare() {
     "0" "$(hist_field "$out" untracked_runtime_files)"
   assert_eq "…and its install is on the npm pin it declares" \
     "$HIST_REPLAY_NPM_VERSION" "$(hist_field "$out" installed_stdlib)"
+  # THE INSTALL IS A PERSISTENT CACHE, made without install scripts and re-hashed on every use
+  # (tools/historical_replay.py header): it must be byte-for-byte the one materialise recorded.
+  assert_eq "…and its install is byte-identical to the one materialise recorded (scripts ignored)" \
+    "yes" "$(hist_field "$out" install_digest_matches)"
   assert_eq "…and the verifier reports no problem at all" "0" "$rc"
   if [ "$rc" -ne 0 ]; then
     printf '%s\n' "$out" | sed -n 's/^problem /  verifier: /p' >&2
@@ -116,6 +122,15 @@ historical_replay_prepare() {
   ctl_rc=$?
   assert_false "control: one changed byte in replay/src/index.ts does NOT verify" test "$ctl_rc" -eq 0
   assert_eq "…and exactly that one file is reported" "1" "$(hist_field "$ctl" mismatched_files)"
+  # The same control for the install: one changed byte in one installed file is a refusal.
+  local probe
+  probe="$(cd "$HIST_ROOT/replay/node_modules" 2>/dev/null && find . -path ./.bin -prune -o -type f -name package.json -print 2>/dev/null | sort | head -1)"
+  probe="${probe#./}"
+  assert_true "control: the install has a file to tamper with" test -n "$probe"
+  ctl="$(python3 "$HIST_REPLAY_TOOL" verify --name "$HIST_REPLAY_NAME" --tamper-install "$probe" 2>&1)"
+  ctl_rc=$?
+  assert_false "control: one changed byte in the installed $probe does NOT verify" test "$ctl_rc" -eq 0
+  assert_eq "…and the install is what is reported" "no" "$(hist_field "$ctl" install_digest_matches)"
 }
 
 # hist_committed <path> — the file is in the declared historical commit (the historical runtime's

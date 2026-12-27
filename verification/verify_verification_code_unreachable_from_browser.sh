@@ -38,7 +38,7 @@
 #      same scanner, in the same process tree, must be reported. Section 6.
 #   4. And the real thing: the mutation matrix plants
 #      `import '../../diffsim/src/public/public_tx_simulator/differential/fault_injection.ts'` in
-#      `entry_browser.ts` and rebuilds. That is recorded in `scratchpad/campaign/m28-impl-log.md`
+#      `entry_browser.ts` and rebuilds. That was measured during M28
 #      rather than run here, because it edits a tracked source.
 #
 # Run: just verify-browser-no-verification-code   (or: just ci-browser-gate)

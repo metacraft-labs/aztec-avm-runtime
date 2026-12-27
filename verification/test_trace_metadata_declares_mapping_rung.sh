@@ -277,8 +277,12 @@ assert_eq "line lengths are characters + 1, so the position past a line's end is
 assert_eq "byte offset 0 is line 1 column 1" "{'line': 1, 'column': 1}" "$(m25_arm 'd["unit"]["at0"]')"
 assert_eq "byte offset 4 is line 1 column 5" "{'line': 1, 'column': 5}" "$(m25_arm 'd["unit"]["at4"]')"
 assert_eq "byte offset 11 is the start of line 2" "{'line': 2, 'column': 1}" "$(m25_arm 'd["unit"]["at11"]')"
-assert_eq "a span past the end is CLAMPED rather than throwing away the recording" \
-  "$(m25_arm 'd["unit"]["atEnd"]')" "$(m25_arm 'd["unit"]["pastEnd"]')"
+assert_eq "the end of the file itself is a position (an empty span at EOF): line 5 column 1" \
+  "{'line': 5, 'column': 1}" "$(m25_arm 'd["unit"]["atEnd"]')"
+assert_eq "a span past the end is REFUSED by name, not clamped to the last line" \
+  "{'refused': 'SourceLocationOutOfRange'}" "$(m25_arm 'd["unit"]["pastEnd"]')"
+assert_eq "…and so is a span before the start" \
+  "{'refused': 'SourceLocationOutOfRange'}" "$(m25_arm 'd["unit"]["beforeStart"]')"
 # THE BYTE-VERSUS-UTF16 DIFFERENCE IS MEASURED, NOT DESCRIBED. Noir's span is a byte offset and a
 # JS string is UTF-16; upstream's own resolver uses `substring` and answers differently.
 assert_eq "a byte offset into non-ASCII source resolves by BYTES: column 2 after a two-byte é" \

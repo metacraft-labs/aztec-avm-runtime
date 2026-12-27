@@ -13,10 +13,17 @@
 # THE ENUMERATION IS OVER THE WHOLE FORK, BY SUBDIRECTORY. Every one of this campaign's reuse misses
 # was a directory PARALLEL to the one being searched, so the question asked is not "what is in
 # barretenberg/ts/bb.js/" but "which files in the whole tree build a WebAssembly import object or
-# instantiate a module". That question finds two candidates a walk of bb.js would not have:
+# instantiate a module". That question finds a candidate a walk of bb.js would not have:
 # `barretenberg/cpp/scripts/run_wasm_bench_node.mjs`, which is UPSTREAM'S OWN node:wasi host for a
-# --import-memory module and is the precedent this loader follows, and
-# `yarn-project/sqlite3mc-wasm/`, whose vendored Emscripten glue covers eight of the eleven.
+# --import-memory module and is the precedent this loader follows.
+#
+# THE FORK IS READ AT THE COMMIT THE SHIPPED MODULE IS BUILT FROM: pins.json anchors.cpp_v6_publish,
+# the v6.0.0 base of the published avm.wasm, through m12_publish_pin. The reuse decision is about
+# that module, so the tree it is decided over is that module's. At v6.0.0 the enumeration is five
+# files in five directories. The earlier `cpp` anchor (a `next` commit) also held
+# `yarn-project/sqlite3mc-wasm/` and two docs examples, eight in eight; the control in section 2
+# enumerates that anchor too and requires it to differ, so the count is a property of the tree read,
+# not of the grep. sqlite3mc-wasm remains a candidate through the PUBLISHED packages (section 5).
 #
 # AND THE ELEVEN ARE READ OUT OF REACTOR-ABI.md, not restated here. The milestone says in as many
 # words not to restate M12's list from memory.
@@ -31,13 +38,15 @@ TEST_NAME="verify_wasi_shim_reuse_decision_recorded"
 assert_file "the decision is recorded" "$M17_DOC"
 DOC="$(cat "$M17_DOC")"
 
-# The pinned anchor, taken from M6's library rather than restated: it is the same commit every
-# other milestone reads the fork at, and a second copy of it here could drift from that one.
-ANCHOR="${M6_BASE_REV:-}"
-[ -n "$ANCHOR" ] || die "the pinned anchor is not defined; lib_avm_wasm.sh should have set M6_BASE_REV"
+# The base the SHIPPED module is built from, read from pins.json through M12's library rather than
+# restated: anchors.cpp_v6_publish, the same commit m12_tree prepares the published tree on.
+ANCHOR="$(m12_publish_pin base)" || die "pins.json has no anchors.cpp_v6_publish"
+[ -n "$ANCHOR" ] || die "pins.json's anchors.cpp_v6_publish names no commit"
 git -C "$FORK_ROOT" rev-parse --verify --quiet "$ANCHOR^{commit}" >/dev/null \
-  || die "the pinned anchor $ANCHOR is not in $FORK_ROOT"
-note "enumerating over the fork at $ANCHOR"
+  || die "the published module's base $ANCHOR is not in $FORK_ROOT"
+# The other anchor, for section 2's control only: M6's `cpp` anchor, which this check read before.
+OTHER_ANCHOR="${M6_BASE_REV:-}"
+note "enumerating over the fork at $ANCHOR (the published module's base)"
 
 # ---------------------------------------------------------------------------
 echo "== 1. the eleven, read from the artefact"
@@ -58,8 +67,11 @@ echo "== 2. the enumeration: every wasm instantiation site in the WHOLE fork, by
 # ---------------------------------------------------------------------------
 SITES="$M17_WORK/reuse-sites.txt"
 mkdir -p "$M17_WORK"
-git -C "$FORK_ROOT" grep -lE 'WebAssembly\.(instantiate|Module|compile|Memory)|getImportObject|importObject|instantiateStreaming' \
-  "$ANCHOR" -- '*.ts' '*.js' '*.mjs' '*.cjs' 2>/dev/null | sed "s|^$ANCHOR:||" | LC_ALL=C sort >"$SITES"
+enumerate_sites() { # <commit> -> the instantiation sites at that commit, sorted
+  git -C "$FORK_ROOT" grep -lE 'WebAssembly\.(instantiate|Module|compile|Memory)|getImportObject|importObject|instantiateStreaming' \
+    "$1" -- '*.ts' '*.js' '*.mjs' '*.cjs' 2>/dev/null | sed "s|^$1:||" | LC_ALL=C sort
+}
+enumerate_sites "$ANCHOR" >"$SITES"
 N_SITES="$(grep -c . "$SITES" || true)"
 N_DIRS="$(sed 's|/[^/]*$||' "$SITES" | LC_ALL=C sort -u | grep -c . || true)"
 note "$N_SITES file(s) in $N_DIRS director(ies)"
@@ -67,8 +79,21 @@ assert_ge "the enumeration found instantiation sites at all" 5 "$N_SITES"
 # The two PARALLEL directories a walk of bb.js would have missed, named individually.
 assert_true "upstream's own node:wasi host is in the enumeration" \
   grep -qx "$M17_UPSTREAM_NODE_WASI_HOST" "$SITES"
-assert_true "…and so is yarn-project/sqlite3mc-wasm, the other parallel candidate" \
-  grep -q '^yarn-project/sqlite3mc-wasm/' "$SITES"
+# v6.0.0 has no yarn-project/sqlite3mc-wasm. It is a candidate through the published packages only.
+assert_eq "yarn-project/sqlite3mc-wasm is not in the published module's base" "0" \
+  "$(grep -c '^yarn-project/sqlite3mc-wasm/' "$SITES" || true)"
+# CONTROL: the same enumeration over the other anchor finds it, and finds a different count, so the
+# five below is a property of the tree read and the absence above is a measurement.
+if [ -n "$OTHER_ANCHOR" ] && [ "$OTHER_ANCHOR" != "$ANCHOR" ] \
+  && git -C "$FORK_ROOT" rev-parse --verify --quiet "$OTHER_ANCHOR^{commit}" >/dev/null; then
+  OTHER_SITES="$(enumerate_sites "$OTHER_ANCHOR")"
+  assert_true "control: the same enumeration at the earlier anchor $OTHER_ANCHOR finds sqlite3mc-wasm" \
+    str_has_line "$OTHER_SITES" 'yarn-project/sqlite3mc-wasm/src/index.ts'
+  assert_true "control: …and a different number of sites than the published module's base" \
+    test "$(printf '%s\n' "$OTHER_SITES" | grep -c .)" != "$(grep -c . "$SITES")"
+else
+  die "the control anchor (M6_BASE_REV) is missing, equal to the published base, or not in $FORK_ROOT"
+fi
 assert_true "bb.js's shim is in it too, or the enumeration missed the file the deliverable names" \
   grep -qx "$M17_BBJS_SHIM" "$SITES"
 # The enumeration is over more than one directory, which is the whole point of asking it this way.
@@ -89,7 +114,7 @@ assert_eq "…and the count of directories it records is the one measured" \
   "$N_DIRS" "$(number_of "${DOC_COUNTS#* }")"
 assert_eq "the enumeration's file count is the one the document records" \
   "$N_SITES" "$(number_of "${DOC_COUNTS%% *}")"
-assert_eq "…and that is the eight this milestone recorded" "8" "$N_SITES"
+assert_eq "…and that is the five recorded for the published module's base" "5" "$N_SITES"
 
 # ---------------------------------------------------------------------------
 echo "== 3. what bb.js's shim actually covers, measured name by name"

@@ -340,9 +340,10 @@ async function armTransferable(): Promise<Record<string, unknown>> {
 // ===========================================================================================
 //
 // A snapshot here is M23's REPLAY LOG, not a state dump: it records what the runtime DID through
-// its facade — the fee-juice funding, the transactions in their blocks, the L1-to-L2 messages at
-// their boundaries — and a fresh runtime re-derives the state by replaying them. `CHAIN-LOOP.md` §5
-// states the cost of that choice; this arm measures it.
+// its facade — the fee-juice funding and the contract registrations at the boundaries they
+// preceded, the transactions in their blocks, the L1-to-L2 messages at their boundaries, and what
+// was still queued or pending — and a fresh runtime re-derives the state by replaying them.
+// `CHAIN-LOOP.md` §5 states the cost of that choice; this arm measures it.
 //
 //   path A   funding, an L1-to-L2 message and three blocks, all through the facade. Everything the
 //            state depends on is IN the log, so the replay must reach the SAME archive root, the
@@ -350,10 +351,10 @@ async function armTransferable(): Promise<Record<string, unknown>> {
 //            the restarted chain is a chain and not a reconstruction that cannot move.
 //
 //   path B   the same, plus a token transfer. `runTokenTransfer` registers a contract class and an
-//            instance in the MODULE's contract DB, and seeds a deployment nullifier, an
-//            initialisation nullifier and a token balance DIRECTLY into the trees — none of which is
-//            a facade call, so none of it is in the replay log. The replay therefore reaches a
-//            DIFFERENT root, and this arm records that rather than avoiding it.
+//            instance through the facade — which the log records — and seeds a deployment
+//            nullifier, an initialisation nullifier and a token balance DIRECTLY into the trees —
+//            none of which is a facade call, so none of it is in the replay log. The replay therefore
+//            reaches a DIFFERENT root, and this arm records that rather than avoiding it.
 //
 // Path B is a limitation and it is also the control: without it, "the archive roots are equal" is a
 // comparison that has never been seen to come out unequal. With it, the same comparison over the
@@ -461,10 +462,10 @@ async function armRestart(options: { blocks?: number } = {}): Promise<Record<str
       blockNumberBefore: unreplayableBefore.blockNumber,
       blockNumberAfter: unreplayableAfter === null ? null : unreplayableAfter.blockNumber,
       reason:
-        'runTokenTransfer registers a contract class and instance in the module contract DB and '
-        + 'seeds a deployment nullifier, an initialisation nullifier and a token balance directly '
-        + 'into the trees. None of those is a facade call, so none of them is in the replay log '
-        + 'ChainSnapshot records — see CHAIN-LOOP.md section 5.',
+        'runTokenTransfer registers a contract class and instance through the facade, which the '
+        + 'replay log records, and seeds a deployment nullifier, an initialisation nullifier and a '
+        + 'token balance directly into the trees. None of those three is a facade call, so none of '
+        + 'them is in the replay log ChainSnapshot records — see CHAIN-LOOP.md section 5.',
     },
   }) as Record<string, unknown>;
 }

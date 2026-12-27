@@ -43,12 +43,12 @@ import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
-import { defaultFetch } from '@aztec-labs/foundation/json-rpc/client';
+import { boundedJsonRpcFetch } from '../src/bounded_rpc_fetch.ts';
 import { TxHash } from '@aztec-labs/stdlib/tx/tx-hash';
 
-import { createReplayNodeClient, fetchSettledTransaction, resolveContractArtifact }
+import { admittedOf, createReplayNodeClient, fetchSettledTransaction, resolveContractArtifact }
   from '../src/index.ts';
-import { artifactCrypto, contractClassPublicLike, liveChainProviders }
+import { artifactLoaders, contractClassPublicLike, liveChainProviders }
   from './artifact_sources.mjs';
 
 const argv = process.argv.slice(2);
@@ -73,8 +73,9 @@ if (!modulePath || !ctWriterPath) {
 }
 
 await mkdir(outDir, { recursive: true });
-const client = createReplayNodeClient({ url, fetchImpl: defaultFetch });
+const client = createReplayNodeClient({ url, fetchImpl: boundedJsonRpcFetch() });
 const providers = liveChainProviders({ chain });
+const loaders = await artifactLoaders();
 
 const startedAt = Date.now();
 const seen = new Set();
@@ -129,8 +130,11 @@ while (found === null && Date.now() - startedAt < deadlineMinutes * 60_000) {
     for (const contract of settled.contracts) {
       if (!contract.resolved || contract.contractClass === undefined) continue;
       const resolution = await resolveContractArtifact(contract.address,
-        contractClassPublicLike(contract.contractClass), providers, artifactCrypto);
-      if (resolution.resolved) proved.push(resolution);
+        contractClassPublicLike(contract.contractClass), providers, loaders);
+      // A subject has to record at source level, so only a class the resolver recorded as admitted
+      // (bound AND on the source-display list; `admittedOf`) counts; any other is recorded at the
+      // bytecode level only.
+      if (admittedOf(resolution)) proved.push(resolution);
       else unproved.push(`${contract.contractClassId.slice(0, 14)}…`);
     }
     // EVERY contract must be proved, not merely one: `SettledRecording.sourceLevel` is a
@@ -159,7 +163,7 @@ if (found === null) {
 }
 
 note(`FOUND ${found.hash} in block ${found.blockNumber}: `
-  + found.proved.map(p => `${p.address.slice(0, 12)}… <- ${p.artifact.origin} (${p.corroboration})`).join('; '));
+  + found.proved.map(p => `${p.address.slice(0, 12)}… <- ${p.artifact.origin} (${p.binding}, ${p.corroboration})`).join('; '));
 
 // Hand off to the driver rather than re-implementing it. The recording this produces has to be the
 // one the shipped path produces or the demonstration is of this file instead of of that one.
