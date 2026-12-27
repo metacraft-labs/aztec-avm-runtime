@@ -22,12 +22,14 @@
 //   E. the real subject replays from its recording and discovers 0x120bf1fe…;
 //   F. 9 constants whose nullifiers were asked about but which nobody deployed, all sorting before
 //      1 deployed callee: the callee is still discovered, by round 3, and none of the 10 is asked
-//      about twice (an undeployed match is remembered, so it does not take the bound every round).
+//      about twice (an undeployed match is remembered, so it does not take the bound every round);
+//   G. a node that FAILS on round 1 and answers on round 2: the callee is found in round 2 (a
+//      failed question is not remembered as "not deployed").
 //
 // MUTATION (--mutate): three copies of replay/src, each with one piece removed, under replay/ so
 // imports resolve, removed afterwards. Each must fail the arm that names it:
 //   no-bytecode-source -> A and E; no-bound -> C; no-sort -> C; every-window -> D;
-//   no-unresolved-memory -> F.
+//   no-unresolved-memory -> F; failure-remembered -> G.
 //
 // Usage: test_discovery_reads_bytecode_constants.mjs [--mutate]
 import { spawnSync } from 'node:child_process';
@@ -69,6 +71,11 @@ const MUTANTS = {
     from: '  for (const key of state.unresolved) already.add(key);\n',
     to: '',
     mustFail: ['F'],
+  },
+  'failure-remembered': {
+    from: "    // The reason travels, for the same reason a refused hydration round keeps the module's\n",
+    to: "    for (const a of matched) state.unresolved.add(a);\n    // The reason travels, for the same reason a refused hydration round keeps the module's\n",
+    mustFail: ['G'],
   },
   'every-window': {
     from: '    if (packedBytecode[i - 5] !== SET_FF_OPCODE || packedBytecode[i - 1] !== FIELD_TAG) continue;\n',
@@ -228,6 +235,24 @@ async function offlineArms(srcDir) {
     results.D = got.length === 1 && got[0] === `0x${hex32(v)}`;
     results.Ddetail = `constants ${got.length}`;
   }
+  // G
+  {
+    const callee = address(400);
+    const served = stubNode(new Set([`0x${hex32(callee)}`]));
+    let calls = 0;
+    const flaky = { url: 'stub:', async getContract(addr, ...rest) {
+      calls += 1;
+      if (calls === 1) throw new Error('stub: the node is unreachable this round');
+      return served.client.getContract(addr, ...rest);
+    }, getContractClass: (id) => served.client.getContractClass(id) };
+    const settled = settledWith(Buffer.concat([filler, setFF(callee), filler]));
+    const seed = emptySeed();
+    const queries = await askAbout([callee]);
+    const r1 = await ex.discoverContractsFromSeed(flaky, settled, seed, queries);
+    const r2 = await ex.discoverContractsFromSeed(flaky, settled, seed, queries);
+    results.G = r1.added === 0 && r1.unreachable !== undefined && r2.added === 1;
+    results.Gdetail = `round 1 added ${r1.added} (unreachable: ${r1.unreachable !== undefined}), round 2 added ${r2.added}`;
+  }
   return results;
 }
 
@@ -260,6 +285,7 @@ if (!mutate) {
   line(a.D, 'D: only SET_FF field immediates, non-zero and below the modulus, are candidates', a.Ddetail);
   const e = armE(copy.tool);
   line(e.ok, 'E: testnet 0x0b18421d replays from its recording and discovers 0x120bf1fe', e.detail);
+  line(a.G, 'G: a node that fails on round 1 is asked again on round 2, and the callee is found', a.Gdetail);
   line(a.F, 'F: 9 asked-about but undeployed constants before a deployed callee: it is found by round 3, nothing asked twice', a.Fdetail);
 } else {
   for (const [mutation, { mustFail }] of Object.entries(MUTANTS)) {

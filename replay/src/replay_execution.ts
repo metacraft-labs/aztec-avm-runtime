@@ -1091,7 +1091,10 @@ export const MAX_DISCOVERED_PER_ROUND = 8;
  * `asked` holds every nullifier the AVM queried, present or ABSENT, so a constant naming an address
  * the code checks but nobody deployed matches every round. Without this it would take a slot of
  * the bound every round and be asked about again, and eight of them sorting before a real callee
- * would keep that callee from ever being asked about. Asked once, it is never asked again.
+ * would keep that callee from ever being asked about. Asked once, it is never asked again. That is
+ * right because a seed is one replay (`hydrate` makes it) and every resolution of a replay is at
+ * the same reference block. A resolution that THROWS (the node unreachable) is not remembered, so
+ * it is asked again the next round.
  */
 const DISCOVERY_STATE = new WeakMap<ResidentSeed, { unresolved: Set<string>; nullifiers: Map<string, string> }>();
 
