@@ -18,11 +18,11 @@ name: AVM_WASM
 #
 # No job in this workflow mints or receives the CI App's credentials any more. Each job runs on its
 # own GITHUB_TOKEN with `permissions: contents: read`, which reads this repository and the public
-# repositories it clones (aztec-packages, codetracer-trace-format, codetracer-trace-format-nim) and
-# serves the dev shell's public flake inputs. GITHUB_TOKEN lives as long as the job, so the one-hour
-# expiry the credential broker existed for does not arise. The PRIVATE codetracer-specs cannot be
-# read with it: every job that clones it carries a TODO for a deploy-side minted, short-lived,
-# read-only token, and fails at that clone until one exists.
+# repositories it clones (aztec-packages, codetracer-trace-format, codetracer-trace-format-nim).
+# `setup-dev-env` gets no token: the dev shell's flake inputs are public. GITHUB_TOKEN lives as
+# long as the job, so the one-hour expiry the credential broker existed for does not arise. The
+# PRIVATE codetracer-specs cannot be read with it: every job that clones it carries a TODO for a
+# deploy-side minted, short-lived, read-only token, and fails at that clone until one exists.
 
 # THE x86_64 BASELINE, AND WHY MOST OF THIS FILE NO LONGER RUNS ON `eph-linux-x64` — 2026-09-07
 #
@@ -211,10 +211,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       # The base commit the whole series applies to. A shallow clone does not
       # have it, and `git am` onto a missing base is the failure mode that reads
@@ -408,10 +407,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       # The pinned commit. The fidelity gate is only a gate if it runs against the tree the rest of
       # the campaign measures, so this is asserted before anything is built rather than after.
@@ -546,10 +544,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -676,10 +673,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -850,10 +846,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -1028,10 +1023,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -1233,10 +1227,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the anchor is present
         working-directory: aztec-packages
@@ -1369,10 +1362,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the publish base is present and the fork is the pinned, clean commit
         working-directory: aztec-packages
@@ -1901,10 +1893,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert both anchors are present
         working-directory: aztec-packages
@@ -2094,10 +2085,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       # WITHOUT THIS, `just version-gap` CANNOT RESOLVE ITS OWN TIP, AND THAT IS THE WHOLE OF DD-12's RED.
       # `tools/version_gap.py:85` does `git rev-parse upstream/next` in the fork. The clone above adds
@@ -2331,10 +2321,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages
@@ -2502,11 +2491,10 @@ jobs:
           path: aztec-avm-runtime
 
       - name: Setup Dev Environment
-        # Pinned by commit: metacraft-github-actions dev at 24155c68.
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        # Pinned by commit: metacraft-github-actions agents at 34504b1d.
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the gate's inputs are present
         shell: bash
@@ -2692,10 +2680,9 @@ jobs:
           gh-token: ${{ github.token }}
 
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       - name: Assert the series base commit is present
         working-directory: aztec-packages

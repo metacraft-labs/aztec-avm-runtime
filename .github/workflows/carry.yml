@@ -112,13 +112,11 @@ jobs:
           git fetch upstream next
           git rev-parse --verify 233d8e0993^{commit}
 
-      # The job's own GITHUB_TOKEN, which lives as long as the job, so setup-dev-env's credential
-      # broker is not needed (SEC-996; "THE CI TOKEN" at the top of avm-wasm.yml).
+      # No token: the dev shell's flake inputs are public ("THE CI TOKEN" at the top of avm-wasm.yml).
       - name: Setup Dev Environment
-        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@24155c68b2084a6fc60767c203e3d1d8505198ca # dev, 2026-12-18
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591 # agents, 2026-12-26
         with:
           env-flavor: nix
-          gh-token: ${{ github.token }}
 
       # `shell: bash` rather than the default `bash -e {0}`, which has no
       # pipefail: piping into `tee` would otherwise hand the step tee's exit
