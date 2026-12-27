@@ -3351,6 +3351,24 @@ verify-discovery-bytecode-constants:
     node verification/test_discovery_reads_bytecode_constants.mjs || exit $?
     node verification/test_discovery_reads_bytecode_constants.mjs --mutate
 
+# An upgraded contract (mainnet 0x054f7cc5, replay/fixtures/mainnet_upgraded_contract_class_tx.json)
+# replays: its update record in the ContractInstanceRegistry is seeded and the AVM takes the class in
+# effect from it at the block's timestamp, an upgrade taking effect exactly at the block and one
+# scheduled after it included (each with a control that refuses); a discovered upgraded contract
+# is covered as a declared one is; a contract never upgraded costs no node question. The second
+# line runs three mutants, each of which must fail its own arm. Needs a module:
+# AVM_WASM_PATH=<avm.wasm> just verify-upgraded-contract-class. Working tree.
+verify-upgraded-contract-class:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    if [ ! -d replay/node_modules/@aztec-labs ]; then
+      echo "verify-upgraded-contract-class: replay/ has no install of its own." >&2
+      echo "  Remedy: (cd replay && npm ci)" >&2
+      exit 2
+    fi
+    node verification/test_upgraded_contract_class.mjs || exit $?
+    node verification/test_upgraded_contract_class.mjs --mutate
+
 # A --body-file is recorded in the replay report (and so in captured fixtures) by its sha256 and
 # length, never by its path; the second line runs a copy of the writer that records the path, which
 # must be caught. Offline, no module.

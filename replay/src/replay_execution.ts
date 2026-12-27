@@ -678,6 +678,8 @@ async function hydrateAndReplay(
     const discovered = options.discovery === undefined
       ? { added: 0, addresses: [] as string[], unreachable: undefined as string | undefined }
       : await discoverContractsFromSeed(options.discovery, settled, seed, queries);
+    // AFTER DISCOVERY, so a contract found this round has its update record by the next one.
+    const updateRecords = await seedContractUpdateRecords(source, parent, settled, seed, view);
 
     // THE L1->L2 READS ARE DECIDED LAST, AND ONLY A ROUND THAT CHANGED NOTHING ELSE MAY REFUSE ONE.
     // The message hash an L1TOL2MSGEXISTS checks is computed by the contract, often from its own
@@ -688,7 +690,7 @@ async function hydrateAndReplay(
     // round 5 could seed the slot. So on a round that made other progress an unconfirmable read is
     // DEFERRED to the next round, which re-runs it with that state; on a round that made none, it
     // refuses by name exactly as before.
-    const otherProgress = answered.added + discovered.added + placedNoteHashes
+    const otherProgress = answered.added + discovered.added + placedNoteHashes + updateRecords
       + (round === 1 ? seedSize(seed).nullifiers + seedSize(seed).publicData : 0);
     const deferredL1ToL2: L1ToL2MessageNotConfirmed[] = [];
     const confirmedL1ToL2 = outcome === undefined || options.skipL1ToL2SeedForControl === true
@@ -1299,10 +1301,64 @@ async function seedOpeningPosition(
   }
 }
 
-// The two upstream helpers this module needs, imported at the bottom so the header above reads as
-// documentation. Both are upstream's own; nothing here derives a hash.
+/**
+ * AN UPGRADED CONTRACT'S UPDATE RECORD, read at the parent for every resolved contract — declared
+ * or discovered — whose current class is not its original one. Returns the leaves it added.
+ *
+ * WHY. The AVM does not take an instance's current class on trust: it re-derives it from the
+ * contract's update record in the ContractInstanceRegistry, a delayed public mutable of three
+ * value slots (metadata with the change's timestamp, the class before, the class after) and a hash
+ * slot (`bytecode/update_check.pil`). A zero hash means "never updated", and then the current
+ * class must be the original. The node's instance carries the class after the upgrade, so with
+ * the record unseeded every transaction touching an upgraded contract aborted with "Current class
+ * id does not match expected class id" before reporting a single query (mainnet 0x054f7cc5…, block
+ * 107418, and 13 more in December's runs).
+ *
+ * WHICH CONTRACTS. Exactly those whose current class differs from the original. When they are
+ * equal the unseeded record is already right: the AVM's zero-hash path expects the original, and
+ * a record that exists but is not in effect yet (a scheduled first upgrade) names the original
+ * too, either as its class-before or as a zero that falls back to it. So a transaction touching
+ * no upgraded contract asks the node nothing more, and an upgraded one costs four leaves, once:
+ * `answerQueries` skips a leaf the seed already holds, so calling this every round is free after
+ * the first.
+ *
+ * THE VALUES, NOT THE DECISION. Which class is in effect is the AVM's to compute from these values
+ * and the block's timestamp (before the change's timestamp the class before, from it on the class
+ * after); nothing here decides it. The leaves are read at the parent through the overlay, as the
+ * write set is, so a predecessor in the block that changed the record is seen.
+ */
+export async function seedContractUpdateRecords(
+  source: HistoricalStateSource,
+  parent: BlockNumber,
+  settled: SettledTransaction,
+  seed: ResidentSeed,
+  view: PrestateView | undefined,
+): Promise<number> {
+  const queries: WorldStateQuery[] = [];
+  for (const contract of [...settled.contracts, ...seed.contracts.values()]) {
+    const instance = contract.instance;
+    if (instance === undefined || instance.currentContractClassId.equals(instance.originalContractClassId)) continue;
+    const { delayedPublicMutableSlot, delayedPublicMutableHashSlot } =
+      await DelayedPublicMutableValuesWithHash.getContractUpdateSlots(instance.address);
+    const slots = [0, 1, 2].map((i) => delayedPublicMutableSlot.add(new FrValue(i)));
+    slots.push(delayedPublicMutableHashSlot);
+    for (const slot of slots) {
+      const leaf = await computePublicDataTreeLeafSlot(ProtocolContractAddress.ContractInstanceRegistry, slot);
+      queries.push({ treeId: MerkleTreeId.PUBLIC_DATA_TREE, value: leaf.toString().toLowerCase(), alreadyPresent: false });
+    }
+  }
+  if (queries.length === 0) return 0;
+  // An EMPTY exclusion set, as for the write set: this is the parent's state, which is input.
+  const { added } = await answerQueries(source, parent, queries, seed,
+    { nullifiers: new Set<string>(), slots: new Set<string>() }, view);
+  return added;
+}
+
+// The upstream helpers this module needs, imported at the bottom so the header above reads as
+// documentation. All are upstream's own; nothing here derives a hash.
 import { computePublicBytecodeCommitment } from '@aztec-labs/stdlib/contract';
-import { siloNullifier } from '@aztec-labs/stdlib/hash';
+import { siloNullifier, computePublicDataTreeLeafSlot } from '@aztec-labs/stdlib/hash';
+import { DelayedPublicMutableValuesWithHash } from '@aztec-labs/stdlib/delayed-public-mutable';
 import { ProtocolContractAddress } from '@aztec-labs/protocol-contracts';
 import { Fr as FrValue } from '@aztec-labs/foundation/curves/bn254';
 
