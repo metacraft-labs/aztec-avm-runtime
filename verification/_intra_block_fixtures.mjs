@@ -49,6 +49,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const { provableSource, archiveAfter } = await import(pathToFileURL(join(root, 'verification/_provable_state.mjs')).href);
 export const mod = (p) => import(pathToFileURL(join(root, p)).href);
 
 // ---------------------------------------------------------------------------------------------
@@ -187,21 +188,40 @@ export function chainModel(effects, perturb = (s) => s) {
   const states = perturb({ parent, block });
   const calls = [];
   const at = (b) => (Number(b) === N ? states.block : Number(b) === N - 1 ? states.parent : undefined);
+  // THE ANSWERS CARRY REAL PROOFS: each block's state is an indexed tree of its own
+  // (verification/_provable_state.mjs), so the replay's root check proves them against that
+  // block's header, served by `getBlockData`. A perturbed state is a consistent lie, proven
+  // against its own root: what C2 must catch, the proof cannot.
+  const trees = new Map();
+  const proofsAt = (b) => {
+    const s = at(b);
+    if (s === undefined) throw new Error(`chainModel: no state at block ${b}`);
+    if (!trees.has(Number(b))) {
+      trees.set(Number(b), provableSource({ publicData: s.publicData, nullifiers: [...s.nullifiers] }));
+    }
+    return trees.get(Number(b));
+  };
   const source = {
     async getPublicDataWitness(b, slot) {
       calls.push(['getPublicDataWitness', Number(b), slot.toString()]);
-      const s = at(b);
-      if (s === undefined) throw new Error(`chainModel: no state at block ${b}`);
-      const key = slot.toString().toLowerCase();
-      const value = s.publicData.get(key);
       // An absent slot answers with its LOW leaf, as the indexed tree does: a different slot.
-      return value === undefined
-        ? { leafPreimage: { leaf: { slot: h(1), value: h(0) } } }
-        : { leafPreimage: { leaf: { slot: key, value } } };
+      return (await proofsAt(b)).getPublicDataWitness(b, slot);
     },
     async getNullifierMembershipWitness(b, n) {
       calls.push(['getNullifierMembershipWitness', Number(b), n.toString()]);
-      return at(b).nullifiers.has(n.toString().toLowerCase()) ? { witness: true } : undefined;
+      return (await proofsAt(b)).getNullifierMembershipWitness(b, n);
+    },
+    async getLowNullifierMembershipWitness(b, n) {
+      return (await proofsAt(b)).getLowNullifierMembershipWitness(b, n);
+    },
+    // The header carries the trees' roots, the leaf counts the body produces (as `boundaryStates`
+    // gives them), its own block number, and the archive snapshots binding N-1 to N.
+    async getBlockData(b) {
+      const data = await (await proofsAt(b)).getBlockData(b);
+      const counts = boundaryStates(effects)[Number(b) === N ? 'blockState' : 'parentState'].partial;
+      const partial = Object.fromEntries(Object.entries(data.header.state.partial).map(([tree, snap]) =>
+        [tree, { ...snap, ...(counts[tree] ?? {}) }]));
+      return { ...data, header: { ...data.header, state: { ...data.header.state, partial } } };
     },
     async getNoteHashMembershipWitness(b, c) {
       calls.push(['getNoteHashMembershipWitness', Number(b), c.toString()]);
@@ -231,10 +251,14 @@ export function settledAt(k, effects = blockEffects()) {
         leafSlot: { toString: () => w.leafSlot }, value: { toString: () => w.value } })),
     } },
     contracts: [],
-    blockData: { header: { state: {
-      partial: { noteHashTree: root0, nullifierTree: root0, publicDataTree: root0 },
-      l1ToL2MessageTree: root0,
-    } } },
+    blockData: { header: {
+      globalVariables: { blockNumber: N },
+      lastArchive: archiveAfter(N - 1),
+      state: {
+        partial: { noteHashTree: root0, nullifierTree: root0, publicDataTree: root0 },
+        l1ToL2MessageTree: root0,
+      },
+    } },
   };
 }
 

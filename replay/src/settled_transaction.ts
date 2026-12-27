@@ -95,6 +95,7 @@ import {
   type TxEffectLike,
   type VerifiedIntraBlockBody,
 } from './intra_block_prestate.ts';
+import { provenBoundarySource, type HeldBlockData } from './witness_proof.ts';
 import type { ReplayNodeClient } from './node_client.ts';
 import { declarePrivateHalf, type PrivateHalfDeclaration } from './private_half.ts';
 
@@ -558,7 +559,7 @@ export const INTRA_BLOCK_BODY_METHODS = ['getBlock', 'getBlockData'] as const;
 export async function fetchIntraBlockBody(
   client: ReplayNodeClient,
   blockNumber: number,
-): Promise<{ readonly body: IntraBlockBody } | { readonly unavailable: string }> {
+): Promise<{ readonly body: IntraBlockBody; readonly headers: IntraBlockHeaders } | { readonly unavailable: string }> {
   const block = await client.getBlock(blockNumber as BlockNumber, { includeTransactions: true });
   const txEffects = (block as { body?: { txEffects?: readonly TxEffectLike[] } } | undefined)?.body?.txEffects;
   if (block === undefined || block === null || txEffects === undefined) {
@@ -578,8 +579,15 @@ export async function fetchIntraBlockBody(
       parentState: parent.header.state as unknown as StateReferenceLike,
       blockState: (block as { header: { state: unknown } }).header.state as StateReferenceLike,
     }),
+    headers: {
+      block: { header: (block as { header: unknown }).header, archive: (block as { archive?: unknown }).archive },
+      parent,
+    },
   };
 }
+
+/** The two headers a body came with: N's (from `getBlock`) and N-1's (`getBlockData`). */
+export type IntraBlockHeaders = { readonly block: HeldBlockData; readonly parent: HeldBlockData };
 
 /**
  * Everything a replay of `settled` needs beyond L1's fetch: the block body, held against the node
@@ -598,5 +606,5 @@ export async function fetchVerifiedIntraBlockBody(
     throw new IntraBlockPredecessorsUnavailable(settled.txHash, settled.l2BlockNumber,
       settled.txIndexInBlock, fetched.unavailable);
   }
-  return verifyIntraBlockBody(client, fetched.body);
+  return verifyIntraBlockBody(provenBoundarySource(client, settled.l2BlockNumber, fetched.headers), fetched.body, fetched.headers);
 }

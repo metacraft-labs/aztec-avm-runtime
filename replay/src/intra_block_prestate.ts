@@ -483,7 +483,16 @@ function publicDataLeaf(witness: unknown): { slot: string; value: string } | und
 export type VerifiedIntraBlockBody = {
   readonly body: IntraBlockBody;
   readonly report: BoundaryReport;
+  /**
+   * The headers C2's answers were proven against (N's and N-1's), when the caller had them. A
+   * replay that uses this body proves its own answers against the SAME headers: it refuses a
+   * settling header that differs from N's here, and takes N-1's from here, not from a second request.
+   */
+  readonly headers?: { readonly block: HeaderWithArchive; readonly parent: HeaderWithArchive };
 };
+
+/** A header and the archive snapshot after its block (`getBlock`, `getBlockData`). */
+export type HeaderWithArchive = { readonly header: unknown; readonly archive?: unknown };
 
 const VERIFIED = new WeakSet<VerifiedIntraBlockBody>();
 
@@ -497,12 +506,16 @@ export function isVerifiedIntraBlockBody(value: unknown): value is VerifiedIntra
  * k>0 accepts only the value this returns (`isVerifiedIntraBlockBody`), so there is no path on which
  * an outcome exists for an overlay that failed a boundary check.
  */
-export async function verifyIntraBlockBody(source: BoundarySource, body: IntraBlockBody): Promise<VerifiedIntraBlockBody> {
+export async function verifyIntraBlockBody(
+  source: BoundarySource,
+  body: IntraBlockBody,
+  headers?: VerifiedIntraBlockBody['headers'],
+): Promise<VerifiedIntraBlockBody> {
   const report = await checkBlockBoundaries(source, body);
   if (!report.consistent) {
     throw new IntraBlockOverlayInconsistent(body.blockNumber, undefined, report.failures);
   }
-  const verified: VerifiedIntraBlockBody = Object.freeze({ body, report });
+  const verified: VerifiedIntraBlockBody = Object.freeze(headers === undefined ? { body, report } : { body, report, headers });
   VERIFIED.add(verified);
   return verified;
 }

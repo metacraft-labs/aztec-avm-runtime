@@ -165,7 +165,11 @@ const deployEffects = blockEffects();
 deployEffects[0].nullifiers.push(await dn(OWN0));   // tx 0 deploys OWN0
 deployEffects[3].nullifiers.push(await dn(LATER));  // tx 3, a successor of 0 and 2, deploys LATER
 const deployBody = ib.intraBlockBodyFrom({ blockNumber: N, txEffects: deployEffects, ...boundaryStates(deployEffects) });
-const deployModel = chainModel(deployEffects);
+// OLD was deployed before the block: its deployment nullifier is in the tree at N-1 (and N), and
+// the opening seed reads it there, proven, rather than taking the resolution's word for it.
+const dnOld = await dn(OLD);
+const withOld = ({ parent, block }) => { parent.nullifiers.add(dnOld); block.nullifiers.add(dnOld); return { parent, block }; };
+const deployModel = chainModel(deployEffects, withOld);
 const deployVerified = await ib.verifyIntraBlockBody(deployModel.source, deployBody);
 const [dn0, dnLater] = [await dn(OWN0), await dn(LATER)];
 const withContracts = (k) => ({ ...settledAt(k, deployEffects), contracts: [OWN0, LATER, OLD].map(contractAt) });
@@ -181,6 +185,8 @@ await arm('opening seed, k = 0: its OWN deployment nullifier is never seeded; a 
   A.ok(outcome.seed.skipped.some((s) => s.value === dnLater && s.reason === 'absent-on-chain-at-parent'
     && /after this one/.test(s.detail)), 'the successor skip is named');
   A.notEqual(outcome.seed.nullifiers.get(await dn(OLD)) ?? null, null, 'a contract deployed before the block is seeded');
+  A.ok(outcome.seed.seeded.some((x) => x.tree === 'nullifier' && x.nullifier.toString().toLowerCase() === dnOld
+    && Number(x.fromBlock) === N - 1), 'it is seeded from the parent');
 });
 
 await arm('opening seed, k = 2: a predecessor\'s deployment is seeded with its provenance; a successor\'s is not', async () => {
@@ -207,10 +213,7 @@ const blockPassClient = (perturb) => {
   const client = {
     ...source,
     url: 'fake://block-pass',
-    async getBlockData(b) {
-      if (Number(b) !== N - 1) throw new Error(`blockPassClient: getBlockData(${b})`);
-      return { header: { state: boundaryStates(effects).parentState } };
-    },
+    // getBlockData: the chain model's, headers carrying the roots the proofs are checked against.
     async fetchSettledTx(txHash) {
       fetched.push(txHash.toString().toLowerCase());
       throw Object.assign(new Error('fake: fetch reached'), { kind: 'fake-fetch-reached' });
@@ -241,6 +244,62 @@ await arm('block pass: C2 red refuses every k > 0 by name before replay, and tra
   A.equal(pass.outcomes[0].refusalKind, 'fake-fetch-reached', 'transaction 0 was refused with the block');
   A.deepEqual(pass.outcomes.slice(1).map((o) => [o.txIndexInBlock, o.kind, o.refusalKind]),
     [1, 2, 3].map((k) => [k, 'failed', 'replay-intra-block-overlay-inconsistent']));
+});
+
+// A DECLARED CONTRACT IS NOT DEPLOYED BECAUSE IT RESOLVED. The node resolves OLD (`contracts`), but
+// the parent's nullifier tree does not hold its deployment nullifier: the opening seed asks, the
+// low leaf proves it absent, and it is seeded absent by name, as the chain had it.
+await arm('opening seed: a resolved contract whose deployment nullifier the parent lacks is seeded absent, proven', async () => {
+  const model = chainModel(deployEffects);
+  const verified = await ib.verifyIntraBlockBody(model.source, deployBody);
+  const { host } = feeHost({ subjectNullifiers: deployEffects[0].nullifiers });
+  const outcome = await exec.replaySettledTransaction(host, model.source, withContracts(0), encode,
+    { intraBlock: { verified } });
+  A.equal(outcome.seed.nullifiers.get(dnOld), null, 'a contract the parent never saw deployed must read as absent');
+  A.ok(outcome.seed.skipped.some((x) => x.value === dnOld && x.reason === 'absent-on-chain-at-parent'
+    && /proven by its low leaf/.test(x.detail)), 'the skip is named, with its proof');
+});
+
+// ONE HEADER PER BLOCK. A body verified with the headers C2 was proven against makes the replay
+// use the same ones: a settling header (`getBlockData(N)`) that is not C2's N is refused, and with
+// C2's N it replays, its parent answers proven against C2's N-1 with no second header request.
+await arm('replay: a settling header unlike the one C2 was proven against refuses, header-unbound', async () => {
+  const headers = { block: await deployModel.source.getBlockData(N), parent: await deployModel.source.getBlockData(N - 1) };
+  const verified = await ib.verifyIntraBlockBody(deployModel.source, deployBody, headers);
+  const { host } = feeHost({ subjectNullifiers: deployEffects[2].nullifiers });
+  const err = await refusal(A, () => exec.replaySettledTransaction(host, deployModel.source, withContracts(2), encode,
+    { intraBlock: { verified } }), 'WitnessNotProven');
+  A.equal(err.tree, 'header');
+  A.equal(err.reason, 'header-unbound');
+  // control: the same body with C2's own N header as the settling header replays.
+  const same = { ...withContracts(2), blockData: { header: headers.block.header } };
+  const { host: host2 } = feeHost({ subjectNullifiers: deployEffects[2].nullifiers });
+  let asked = 0;
+  const counting = { ...deployModel.source, async getBlockData(b) { asked += 1; return deployModel.source.getBlockData(b); } };
+  const outcome = await exec.replaySettledTransaction(host2, counting, same, encode, { intraBlock: { verified } });
+  A.equal(outcome.verdict.reproduced, true, JSON.stringify(outcome.verdict.comparisons?.filter((c) => !c.matches)));
+  A.equal(asked, 0, 'the parent header is C2\'s, not asked again');
+});
+
+// C2's answers are PROVEN (`provenBoundarySource`): a node whose block-N witness does not rebuild
+// N's root is refused by the proof, as a block-level refusal of every k > 0, even though the leaf
+// it names is the one C2 expects. A consistent lie (the arm above) is C2's to catch; this one the
+// proof catches before C2 looks.
+await arm('block pass: a C2 answer whose path does not rebuild N\'s root refuses every k > 0, unproven', async () => {
+  const { client, fetched } = blockPassClient();
+  const honest = client.getPublicDataWitness;
+  client.getPublicDataWitness = async (b, slot) => {
+    const w = await honest(b, slot);
+    if (Number(b) !== N || w === undefined) return w;
+    const els = w.siblingPath.toBufferArray().map((e) => Buffer.from(e));
+    els[3][31] ^= 1;
+    return { index: w.index, leafPreimage: w.leafPreimage, siblingPath: { toBufferArray: () => els } };
+  };
+  const pass = await runPass(client);
+  A.equal(pass.block.boundary.status, 'inconsistent');
+  A.equal(pass.block.boundary.refusalKind, 'replay-witness-not-proven');
+  A.match(pass.block.boundary.detail, /public-data answer .* at block \d+ is not proven: its sibling path does not rebuild/);
+  A.deepEqual(fetched, [h(0xa0)], 'only transaction 0 may reach its replay');
 });
 
 await arm('the controls are exported, and one with nothing to perturb is named, not counted', async () => {

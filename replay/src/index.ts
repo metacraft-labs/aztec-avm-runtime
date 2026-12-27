@@ -113,6 +113,15 @@ export {
   type SkippedQuery,
   type WorldStateQuery,
 } from './historical_state.ts';
+export {
+  PROVEN_SOURCE_METHODS,
+  WITNESS_NOT_PROVEN_REASONS,
+  WitnessNotProven,
+  provenStateSource,
+  type ProvableNodeSource,
+  type ProvenStateSource,
+  type WitnessNotProvenReason,
+} from './witness_proof.ts';
 
 export { LeafIndexMalformed, exactLeafIndex } from './leaf_index.ts';
 export { NODE_RPC_MAX_BYTES, NODE_RPC_TIMEOUT_MS, boundedJsonRpcFetch } from './bounded_rpc_fetch.ts';

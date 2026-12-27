@@ -60,6 +60,7 @@ const CLASS_ID_REFUSAL = /Current class id(?:: 0x[0-9a-f]+)? does not match expe
 
 // Resolved from replay/, whose install it is; verification/ has none of its own.
 const replayRequire = createRequire(join(root, 'replay/package.json'));
+const { setPublicDataConsistently } = await import(pathToFileURL(join(root, 'verification/_provable_state.mjs')).href);
 const upstream = (m) => import(pathToFileURL(replayRequire.resolve(m)).href);
 const { DelayedPublicMutableValuesWithHash, ScheduledValueChange, ScheduledDelayChange } =
   await upstream('@aztec-labs/stdlib/delayed-public-mutable');
@@ -150,19 +151,23 @@ async function rewrittenRecording(dir, label, pre, post, timestampOfChange, only
   );
   const written = new Map();
   await record.writeToTree(storage[0], async (slot, value) => { written.set(slot.toString(), value.toString()); });
-  // Each leaf is answered at the parent and at the settling block (the intra-block check compares
-  // the two); both are rewritten, so no transaction earlier in the block changed the record, unless
-  // `onlyBlock` names the one block whose answers are rewritten.
+  // Each leaf is answered at the parent and at the settling block (the wrong-block control asks at
+  // the second); both are rewritten, so no transaction earlier in the block changed the record,
+  // unless `onlyBlock` names the one block whose answers are rewritten. CONSISTENTLY: the replay
+  // proves every answer against its block's header root, so each rewrite also moves that root and
+  // the other witnesses' paths (verification/_provable_state.mjs), as a chain holding this record
+  // would have them.
   const atParent = new Set();
   for (const [i, leaf] of leaves.entries()) {
     const value = written.get(storage[i].toString());
     if (value === undefined) throw new Error(`upstream wrote no value at storage slot ${i}`);
     for (const call of fixture.calls) {
-      if (call.method !== 'aztec_getPublicDataWitness') continue;
-      if (String(call.params[1]).toLowerCase() !== leaf) continue;
-      if (Number(call.params[0]) === 107417) atParent.add(leaf);
-      if (onlyBlock !== undefined && Number(call.params[0]) !== onlyBlock) continue;
-      call.result.leafPreimage.leaf.value = value;
+      if (call.method === 'aztec_getPublicDataWitness' && String(call.params[1]).toLowerCase() === leaf
+        && Number(call.params[0]) === 107417) atParent.add(leaf);
+    }
+    for (const block of [107417, 107418]) {
+      if (onlyBlock !== undefined && block !== onlyBlock) continue;
+      await setPublicDataConsistently(fixture.calls, block, leaf, value);
     }
   }
   if (atParent.size !== 4) throw new Error(`expected the recording to answer the 4 update leaves at the parent, found ${atParent.size}`);

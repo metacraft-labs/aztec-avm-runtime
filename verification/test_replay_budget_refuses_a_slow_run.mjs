@@ -52,21 +52,22 @@ const fakeClock = { now: () => clock, cpuNowMs: () => null };
 
 const NULLIFIER_TREE = 0;
 const nullifier = (k) => `0x${(k + 1).toString(16).padStart(64, '0')}`;
-const root0 = { root: { toString: () => '0x01' } };
+const { provableSource } = await import(pathToFileURL(join(root, 'verification/_provable_state.mjs')).href);
+const proofs = await provableSource({ nullifiers: Array.from({ length: 80 }, (_, k) => nullifier(k)) });
 const settled = {
   txHash: '0x2b99566fce27af628a3a4c36dcae70a27533cfc3ff441abc119ca49ab1ebb87f', l2BlockNumber: 89256,
   txIndexInBlock: 0, revertCode: 0,
   txEffect: { data: { nullifiers: [], publicDataWrites: [], transactionFee: 0n } },
   contracts: [],
-  blockData: { header: { state: {
-    partial: { noteHashTree: root0, nullifierTree: root0, publicDataTree: root0 },
-    l1ToL2MessageTree: root0,
-  } } },
+  blockData: { header: proofs.headerAt(89256) },
 };
-/** Every nullifier the run asks for is present at the parent; each answer costs `queryMs`. */
+/**
+ * Every nullifier the run asks for is present at the parent; each answer costs `queryMs`. The
+ * answers carry real proofs (verification/_provable_state.mjs), as the replay requires.
+ */
 const sourceTaking = (queryMs) => ({
-  getPublicDataWitness: async () => undefined,
-  getNullifierMembershipWitness: async () => { clock += queryMs; return { index: 0n }; },
+  ...proofs,
+  getNullifierMembershipWitness: async (block, n) => { clock += queryMs; return proofs.getNullifierMembershipWitness(block, n); },
 });
 /** A module that, given `held` seeded nullifiers, reads one more until it has `needed`. Creating
  *  an instance costs `roundMs` of the fake clock: a fresh instance plus its simulation. */

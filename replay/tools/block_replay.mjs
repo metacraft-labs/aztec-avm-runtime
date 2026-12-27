@@ -65,6 +65,8 @@ export async function replayBlocks({
       blockNumber: n,
       effects: full.body.txEffects,
       blockState: full.header.state,
+      // C2's answers at n are proven against this header (no second request for it).
+      blockHeader: { header: full.header, archive: full.archive },
       // With the store joined, the archive answers every state read below the finalized tip, so
       // the cut-off is not applied; without it, every row of such a block is `below-finalized`.
       ...(bodies === undefined ? { finalized: window.finalized } : {}),

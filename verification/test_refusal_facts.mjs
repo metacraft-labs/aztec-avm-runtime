@@ -46,9 +46,12 @@ const N2 = (fx) => {
   if (c.length !== 1) throw new Error(`expected one confirmed witness, found ${c.length}`);
   c[0].result = [String(BigInt(c[0].result[0]) + 1n), ...c[0].result.slice(1)];
 };
+// The SETTLING block's header, which the fetch stage reads; the parent's (added for the root check,
+// listed in provenance.supplementedCalls) is left as it is.
 const NO_BLOCK = (fx) => {
-  const c = fx.calls.filter((x) => x.method === 'aztec_getBlockData');
-  if (c.length !== 1) throw new Error(`expected one getBlockData call, found ${c.length}`);
+  const added = new Set((fx.provenance.supplementedCalls ?? []).map((x) => `${x.method}${JSON.stringify(x.params)}`));
+  const c = fx.calls.filter((x) => x.method === 'aztec_getBlockData' && !added.has(`${x.method}${JSON.stringify(x.params)}`));
+  if (c.length !== 1) throw new Error(`expected one settling-block getBlockData call, found ${c.length}`);
   c[0].result = null;
 };
 

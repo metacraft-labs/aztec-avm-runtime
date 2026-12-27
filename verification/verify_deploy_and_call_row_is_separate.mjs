@@ -71,10 +71,7 @@ async function pass(effects, perturb, { unserved = new Set() } = {}) {
   const client = {
     ...source,
     url: 'fake://deploy-and-call',
-    async getBlockData(b) {
-      if (Number(b) !== N - 1) throw new Error(`stub: getBlockData(${b})`);
-      return { header: { state: boundaryStates(effects).parentState } };
-    },
+    // getBlockData: the chain model's, headers carrying the roots the proofs are checked against.
     async fetchSettledTx(txHash) {
       const tx = byHash.get(txHash.toString().toLowerCase());
       if (tx === undefined) throw Object.assign(new Error('fake: no body'), { kind: 'fake-no-body' });

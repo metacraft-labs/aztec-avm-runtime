@@ -185,7 +185,28 @@
       "onBatchPost": {},
       "onSingleObjectPost": {},
       "note": "onBatchPost is what upstream's client SAW. This capture does not take the un-batched reconstruction L1's does — see pins.json live_chain: the proxy strips the headers on the batch POST upstream always sends, which is measured there and not re-measured here."
-    }
+    },
+    "supplementedCalls": [
+      {
+        "method": "aztec_getBlockData",
+        "params": [
+          107417
+        ],
+        "fetchedAt": "2026-12-27T19:16:48.772Z",
+        "endpoint": "https://aztec-mainnet.drpc.org",
+        "why": "the root check asks it; the recording predates the check"
+      },
+      {
+        "method": "aztec_getNullifierMembershipWitness",
+        "params": [
+          107417,
+          "0x04d46150eeee3b59aa9c4757186e318402559502cd7d92d0b2510968bc905928"
+        ],
+        "fetchedAt": "2026-12-27T19:48:28.305Z",
+        "endpoint": "https://aztec-mainnet.drpc.org",
+        "why": "the root check asks it; the recording predates the check"
+      }
+    ]
   },
   "calls": [
     {
@@ -1863,6 +1884,82 @@
       "method": "aztec_getBlockNumber",
       "params": [],
       "result": 108451
+    },
+    {
+      "method": "aztec_getBlockData",
+      "params": [
+        107417
+      ],
+      "result": {
+        "header": {
+          "lastArchive": {
+            "root": "0x2d1c4e70562ec3d69d4496bbf44f7324979199b10fdd8e5ab647ea01609be9d2",
+            "nextAvailableLeafIndex": 107417
+          },
+          "state": {
+            "l1ToL2MessageTree": {
+              "root": "0x104e32190b1c8b218cdaf34d6afb6055aa6cc3159e5bb739d26ded8d334e81e8",
+              "nextAvailableLeafIndex": 2954
+            },
+            "partial": {
+              "noteHashTree": {
+                "root": "0x03dc5b5de9406db3406739057f45561515e65efe18a4b3bc4709bf95c01eb764",
+                "nextAvailableLeafIndex": 7244352
+              },
+              "nullifierTree": {
+                "root": "0x2cbc782731ece6f9974edcd542ee755dd1016eb6ec70aae50651edd947f9210f",
+                "nextAvailableLeafIndex": 7244480
+              },
+              "publicDataTree": {
+                "root": "0x2f5fe16de877215f6b29d5d9c747419915e0d9c378284f4a1ab4b9a04aa87f16",
+                "nextAvailableLeafIndex": 155443
+              }
+            }
+          },
+          "spongeBlobHash": "0x256ae16783fd27b27bb5610dcc1bbe006843b38dd7ea6e95940792ac96ab763b",
+          "txEffectsTreeRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "globalVariables": {
+            "chainId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+            "version": "0x000000000000000000000000000000000000000000000000000000007b6ed298",
+            "blockNumber": 107417,
+            "slotNumber": "0x0000000000000000000000000000000000000000000000000000000000016bce",
+            "timestamp": "1798317707",
+            "coinbase": "0x78636fac8808c5248c0f0c31bcb183e14a248426",
+            "feeRecipient": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "gasFees": {
+              "feePerDaGas": "0",
+              "feePerL2Gas": "2471828744321"
+            }
+          },
+          "totalFees": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "totalManaUsed": "0x0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "archive": {
+          "root": "0x054569ba1b7ff60cc328cd62eba541cec76fbd0553d9b5c23fb86a991ca84db8",
+          "nextAvailableLeafIndex": 107418
+        },
+        "blockHash": "0x2d78461a794ef5037c81dc6d90dc7547642b7ee6469311927c30595afb740e31",
+        "checkpointNumber": 70958,
+        "indexWithinCheckpoint": 0
+      }
+    },
+    {
+      "method": "aztec_getNullifierMembershipWitness",
+      "params": [
+        107417,
+        "0x04d46150eeee3b59aa9c4757186e318402559502cd7d92d0b2510968bc905928"
+      ],
+      "result": {
+        "index": "2315203",
+        "leafPreimage": {
+          "leaf": {
+            "nullifier": "0x04d46150eeee3b59aa9c4757186e318402559502cd7d92d0b2510968bc905928"
+          },
+          "nextKey": "0x04d463ab6699872b340c893c2f3e68ec38e12589cc7f2ee40142f2d845e42fbc",
+          "nextIndex": "6347712"
+        },
+        "siblingPath": "AAAAKiuqfZbBRiV7hMZZQrw0gbpJiQonBCiWnY44RhtR/h9vH+/7T0DCis1bK1tSl94cXYiH2zTA5uuq2mrCnlU+jWsmqhaumV7Cy1Wzf9viZsTVDFDXixYaMFMptWItuSVk2iGNa5GzohDoeNE1qrJWD7KAHbRC29Q5/y79H9/f7qrQC5Jqo4/IVPCU0CwLcZp15Qp9Sg7xFoUhfGVoCVtB/MwJwY1Emge9BysesrBC5Gb94fgvdA1Xqw7LP/Nos4aKvQEcVXpdojyuh7tyL462rBLHW6gc6Ud2KjnMOo7iRjdEFXO6oWD93BaRKtXJj02QtAesYQqguXIyNWCUPpgKhegVcsk6yZgprmovvpcZ+1gfKLfruseSZbSiZoSJL0roRgZ7SBUHqw6fatybZymOUNGkG/vCpWCwYn+Xeds0tV6jDC80+7VGhFk9jHD9TLR+cNXtx6iCc2jdD2SG2q12kAwDVuq3QeMwE00EnLs7BYtKNpPhh94PUEjdhQ2vZnZ3kCOvkqEDtAoBbcJSxyrpMUZdATMWKl+vJxtxDvzmvsy6ECG0OhTL3CzIK0zC4KzgShFFxLbH0GZ0VyenxPrZe1wQB3TKDGog0TFsQFoWDglva+mo0sbO6A876auPDrXJexEHULfDRHzyVmZ4M9Z2F70u1kK7IA7W4oeUrsLsFykSH77eZji2sXbPq4EqOwlYYnU672ZaxR9gYJ41XgWja5AbZKxFOOmTHwUGaS2/wwQ7R7fhBLY37647uSNxCN+5SBHEF4jX2woss01CP8HlCjGiwE++Fv1LArsWccV37LGgDNq0sqWU4v7NTI9MW04lImFIPBqRbBMwU/b9mnhwMU0cy3K+G9q+mmFHoNDO/aHDoCT/3E65r4WmYAal0E3SfR6FXQbGX8Ixgw2C1vY7LnOgt6eDiskgxutIhKEruLIoJLUKKr1qyZjeQ9+HuDbanvDi6sUdVRNnUaiWu62eMBQlVN8kHEPy9216hQRqZ39tlCeiasDNRqwLUMTtg4pnSy8ZVwh1DUQJgEnlK2rf3jk2WPae/qWmZ//uc/bMgKpQC3ptNNyup/CTrAuXcgUUGPSNqum/hM8X9wopau9i7NwbZTvTzC388/Ozr7LSF6m4h4ACdpbXdo79RIxJoZ+CJC3x3P65t69dy5aotTTdce89VSpBN75WFBeMwUlff3X1DwMx+FNuaLJ49d54AcEyxBR/36+HMV1SfRUa45A4Hs4vLWAcQfQpiC66iF7+TOZFKCo2N8vQ7nkuGsc5A5Mwtg1RbQs5lx7xn+It1Ox1xGZx9FZb+wWNJoCCK5VTdE3uLys1lNXBIeYg0cZzlY1ZKXIpRgLA8+T+NJK0n8jumwsW2aX0Ui378//Y+qI4VReLVIkfpSHPZNyLLOmHBEPLCCSKb1Tk3FvXZxN4KmtluXIRDxiS74yVy/IBBbbxLyB+CLI9BQRyTLqVG8xnumGB2aT9OoshQJXtr/sNfI2xbdkSZguitM7mKonL92mRXr3t7R+bbm67hDlE7INmWclSiw61+cfKZCBySw/JsBo2YuP+b1HFTTl4phFxMmvz7pLjD76nm3pdi16dEXfbJDHLeIKZXV71m7+X4OILWuMojEAFtxnPK8IzlGrIBmZjxoyf4Aj3/mwicRlGhh3b1hq1rAX+jVZa7eWXCBuA9Yysh3Y/bJ7kOnqwpfK2uqOpeALSL8pBjyUPQibZDpxGuGp/3iuIUy/YF4EaXei5xbyscpgGxSorTQUqsj/VEG0eixmPsTyTS9Wif34GvOSW4cbCBQ=="
+      }
     }
   ]
 }

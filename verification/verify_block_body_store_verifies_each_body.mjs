@@ -83,7 +83,6 @@ const txs = [];
 for (let seed = 1; seed <= 4; seed += 1) txs.push(await mockTx(seed));
 const hashOf = (tx) => tx.txHash.toString().toLowerCase();
 const effects = blockEffects().map((e, i) => ({ ...e, txHash: hashOf(txs[i]) }));
-const { parentState, blockState } = boundaryStates(effects);
 const goodBytes = new Map(txs.map((tx) => [hashOf(tx), tx.toBuffer()]));
 
 const NODE_INFO = { l1ChainId: 11155111, rollupVersion: 7,
@@ -127,13 +126,16 @@ function stubNode(blockEffects = effects) {
     ...source,
     url: 'fake://node',
     async getNodeInfo() { return NODE_INFO; },
+    // N's header and N-1's are the chain model's: they carry the roots C2's proven answers are
+    // checked against, and the leaf counts the body produces.
     async getBlock(n, opts) {
       if (Number(n) !== N || opts?.includeTransactions !== true) throw new Error(`stubNode: getBlock(${n})`);
-      return { header: { state: blockState }, body: { txEffects: blockEffects } };
+      const data = await source.getBlockData(N);
+      return { header: data.header, archive: data.archive, body: { txEffects: blockEffects } };
     },
     async getBlockData(b) {
       if (Number(b) !== N - 1) throw new Error(`stubNode: getBlockData(${b})`);
-      return { header: { state: parentState } };
+      return source.getBlockData(b);
     },
     async fetchSettledTx() { throw new Error('stubNode: fetchSettledTx must come from the store-joined client'); },
     async fetchSettledTxEffect(txHash) {

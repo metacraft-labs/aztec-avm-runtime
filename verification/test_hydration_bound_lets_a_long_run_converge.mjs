@@ -29,21 +29,16 @@ const { replaySettledTransaction, DEFAULT_MAX_ROUNDS } = exec;
 
 const NULLIFIER_TREE = 0;
 const nullifier = (k) => `0x${(k + 1).toString(16).padStart(64, '0')}`;
-const root0 = { root: { toString: () => '0x01' } };
+// Every nullifier the run asks for is present on chain at the parent, so each one is seeded. The
+// stand-in's answers carry real proofs (verification/_provable_state.mjs), as the replay requires.
+const { provableSource } = await import(pathToFileURL(join(root, 'verification/_provable_state.mjs')).href);
+const source = await provableSource({ nullifiers: Array.from({ length: 80 }, (_, k) => nullifier(k)) });
 const settled = {
   txHash: '0x2b99566fce27af628a3a4c36dcae70a27533cfc3ff441abc119ca49ab1ebb87f', l2BlockNumber: 89256,
   txIndexInBlock: 0, revertCode: 0,
   txEffect: { data: { nullifiers: [], publicDataWrites: [], transactionFee: 0n } },
   contracts: [],
-  blockData: { header: { state: {
-    partial: { noteHashTree: root0, nullifierTree: root0, publicDataTree: root0 },
-    l1ToL2MessageTree: root0,
-  } } },
-};
-// Every nullifier the run asks for is present on chain at the parent, so each one is seeded.
-const source = {
-  getPublicDataWitness: async () => undefined,
-  getNullifierMembershipWitness: async () => ({ index: 0n }),
+  blockData: { header: source.headerAt(89256) },
 };
 /** A module that, given `held` seeded nullifiers, reads one more — until it has `needed`. */
 const hostNeeding = (needed) => ({

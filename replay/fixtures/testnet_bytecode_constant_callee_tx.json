@@ -1029,7 +1029,38 @@
       "onBatchPost": {},
       "onSingleObjectPost": {},
       "note": "onBatchPost is what upstream's client SAW. This capture does not take the un-batched reconstruction L1's does — see pins.json live_chain: the proxy strips the headers on the batch POST upstream always sends, which is measured there and not re-measured here."
-    }
+    },
+    "supplementedCalls": [
+      {
+        "method": "aztec_getBlockData",
+        "params": [
+          111413
+        ],
+        "fetchedAt": "2026-12-27T19:16:55.843Z",
+        "endpoint": "https://aztec-testnet.drpc.org",
+        "why": "the root check asks it; the recording predates the check"
+      },
+      {
+        "method": "aztec_getLowNullifierMembershipWitness",
+        "params": [
+          111413,
+          "0x2ae125624303b051d580e89493e8db62efe7bcb2bfa96b3dbffc4c3cf044dfa1"
+        ],
+        "fetchedAt": "2026-12-27T19:16:59.320Z",
+        "endpoint": "https://aztec-testnet.drpc.org",
+        "why": "the root check asks it; the recording predates the check"
+      },
+      {
+        "method": "aztec_getNullifierMembershipWitness",
+        "params": [
+          111413,
+          "0x24aeccd9cd5e2d977d5a73c1bb521089d108e2a7566f0bcba730f5337d817736"
+        ],
+        "fetchedAt": "2026-12-27T19:48:46.257Z",
+        "endpoint": "https://aztec-testnet.drpc.org",
+        "why": "the root check asks it; the recording predates the check"
+      }
+    ]
   },
   "calls": [
     {
@@ -2872,6 +2903,100 @@
       "method": "aztec_getBlockNumber",
       "params": [],
       "result": 131639
+    },
+    {
+      "method": "aztec_getBlockData",
+      "params": [
+        111413
+      ],
+      "result": {
+        "header": {
+          "lastArchive": {
+            "root": "0x15dfc16349fdf4eb41f932e60799988e19438cc4dc3a36545d6d4aefd58fe1aa",
+            "nextAvailableLeafIndex": 111413
+          },
+          "state": {
+            "l1ToL2MessageTree": {
+              "root": "0x14ba5976551b76ea10124bf327db4da8d919c81d76ff3c79a5b693273e77011f",
+              "nextAvailableLeafIndex": 11484
+            },
+            "partial": {
+              "noteHashTree": {
+                "root": "0x00118d5b3637326645d36f4a69261d972d34505a38da95db70ab78eb345c35ba",
+                "nextAvailableLeafIndex": 4633216
+              },
+              "nullifierTree": {
+                "root": "0x1e26c89931a9e576761def0bed39ff8235c58ea8c87bfcfc07364b6f724edfc0",
+                "nextAvailableLeafIndex": 4633344
+              },
+              "publicDataTree": {
+                "root": "0x079f76a958d79ae0449f47080ec87dcc0e2141689a6fdff61d1c7212c015f507",
+                "nextAvailableLeafIndex": 276954
+              }
+            }
+          },
+          "spongeBlobHash": "0x28f566f1040d5b817f28411dbe522efbf1a6695163314646c50976d9dfd89124",
+          "txEffectsTreeRoot": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "globalVariables": {
+            "chainId": "0x0000000000000000000000000000000000000000000000000000000000aa36a7",
+            "version": "0x00000000000000000000000000000000000000000000000000000000287cb646",
+            "blockNumber": 111413,
+            "slotNumber": "0x000000000000000000000000000000000000000000000000000000000000f1ec",
+            "timestamp": "1797127356",
+            "coinbase": "0x36502a83735ed62671b55858809703898cde4f95",
+            "feeRecipient": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "gasFees": {
+              "feePerDaGas": "0",
+              "feePerL2Gas": "1250233100000"
+            }
+          },
+          "totalFees": "0x0000000000000000000000000000000000000000000000000000000000000000",
+          "totalManaUsed": "0x0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "archive": {
+          "root": "0x19f78b08b7a07ea440dfec116dce50955607ec8d0b96b9b302da269b628b9545",
+          "nextAvailableLeafIndex": 111414
+        },
+        "blockHash": "0x0d9470946de28f2fa858d2dab454962fc0b1c160de850a046dd394295dfcf1a1",
+        "checkpointNumber": 61576,
+        "indexWithinCheckpoint": 0
+      }
+    },
+    {
+      "method": "aztec_getLowNullifierMembershipWitness",
+      "params": [
+        111413,
+        "0x2ae125624303b051d580e89493e8db62efe7bcb2bfa96b3dbffc4c3cf044dfa1"
+      ],
+      "result": {
+        "index": "511810",
+        "leafPreimage": {
+          "leaf": {
+            "nullifier": "0x2ae11bb84969faed5b2c690c2148cc0a3f5b9e97b09962e65484ecbcf05842ac"
+          },
+          "nextKey": "0x2ae1265dfede5d2f15ae7e14fdff19c40162e88107831f3d277b63d46b6f13a5",
+          "nextIndex": "4371845"
+        },
+        "siblingPath": "AAAAKgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACjLj6OQ/fN3CQWpvvye8jNE3E0ES7r2C0R8gkxFKH+Ufyo5dSLjhpwyzM6T1yiijNV7He1gqz5JqShfULDH3diGNa5GzohDoeNE1qrJWD7KAHbRC29Q5/y79H9/f7qrQC5Jqo4/IVPCU0CwLcZp15Qp9Sg7xFoUhfGVoCVtB/MwJwY1Emge9BysesrBC5Gb94fgvdA1Xqw7LP/Nos4aKvQW0vrT/9xSQepTN772PtnHwpLn0JbJPy+SOZ3/leicdIkNDmVG1QFbw+xqSmwZci9y4jS9h8hA5E2LSffatr04J5ypT9/ee+BRCAIftXojHbFf+9x4KtVmQbCE6yZ5PNBX2MrPT8UxBMTegnR/2xRMvuXXda+qEH4Da8ZjdSOLpAaro9zn5HqfSpL697oNEaW0p5/PZVyBwu28bUn1ykuYg4nfIPuzq/fjmeaEyf//jvBLYoLz6IoguvdVu4ry51iH2tFwQfL7b7hZJ0FQbPtVpMIxNQK7bE1tRH1qn3N0LLpv43H+HfwRUOV39KHCSXk04yS81zVAbO472ZXLnRxkXNezTkTuAIjptuzkze6CHRDtrIlEj0dNsBgLRuLOgVANCb1mBfpR8n+NkuoMsarHb0uO8j3LACcy/s16iLuHWAlsbTRAuSiN12TxN2wZb/xV9JvyTzoM54lPpFSo2oIodG4ORm2Y17zbAVYQNAbriz5GQ65Q2LfAb7KUesd+7aRdWaNSUwi03QK+vrRWsOOkQFTCwMD4BG5XVWAQKLsQ/BLWnWXpg4qkGNDgdd5NgjBEE2nwvO7s8848HmGlWeFAf0QzcivWIJPdKD7eFFjWet4eWJW0eMvfaP+PIn3DtshGfcqRcqschhEyDUiqyPPnBAyD0+n8hGzfknZ9cppinLMLhoOKQt4L1FAx5ut92LkawcoNGwXfN4TZkYccWHwAlVN8kHEPy9216hQRqZ39tlCeiasDNRqwLUMTtg4pnSy8ZVwh1DUQJgEnlK2rf3jk2WPae/qWmZ//uc/bMgKpQC3ptNNyup/CTrAuXcgUUGPSNqum/hM8X9wopau9i7NwbZTvTzC388/Ozr7LSF6m4h4ACdpbXdo79RIxJoZ+CJC3x3P65t69dy5aotTTdce89VSpBN75WFBeMwUlff3X1DwMx+FNuaLJ49d54AcEyxBR/36+HMV1SfRUa45A4Hs4vLWAcQfQpiC66iF7+TOZFKCo2N8vQ7nkuGsc5A5Mwtg1RbQs5lx7xn+It1Ox1xGZx9FZb+wWNJoCCK5VTdE3uLys1lNXBIeYg0cZzlY1ZKXIpRgLA8+T+NJK0n8jumwsW2aX0Ui378//Y+qI4VReLVIkfpSHPZNyLLOmHBEPLCCSKb1Tk3FvXZxN4KmtluXIRDxiS74yVy/IBBbbxLyB+CLI9BQRyTLqVG8xnumGB2aT9OoshQJXtr/sNfI2xbdkSZguitM7mKonL92mRXr3t7R+bbm67hDlE7INmWclSiw61+cfKZCBySw/JsBo2YuP+b1HFTTl4phFxMmvz7pLjD76nm3pdi16dEXfbJDHLeIKZXV71m7+X4OILWuMojEAFtxnPK8IzlGrIBmZjxoyf4Aj3/mwicRlGhh3b1hq1rAX+jVZa7eWXCBuA9Yysh3Y/bJ7kOnqwpfK2uqOpeALSL8pBjyUPQibZDpxGuGp/3iuIUy/YF4EaXei5xbyscpgGxSorTQUqsj/VEG0eixmPsTyTS9Wif34GvOSW4cbCBQ=="
+      }
+    },
+    {
+      "method": "aztec_getNullifierMembershipWitness",
+      "params": [
+        111413,
+        "0x24aeccd9cd5e2d977d5a73c1bb521089d108e2a7566f0bcba730f5337d817736"
+      ],
+      "result": {
+        "index": "4481730",
+        "leafPreimage": {
+          "leaf": {
+            "nullifier": "0x24aeccd9cd5e2d977d5a73c1bb521089d108e2a7566f0bcba730f5337d817736"
+          },
+          "nextKey": "0x24aecd74c8f419420e25d674c1049aba5f04031d8d77cc829c9c98c539dcedda",
+          "nextIndex": "965315"
+        },
+        "siblingPath": "AAAAKiuYhDS8RDa6HqneA3GJdkaPwTKiY+E+seShvd1m0yZACAUbzCCqWKFFIn3DMEHlzIbhBpT1Ek/dP3zE4miMFxAX2RqhVcREOaU/pbBAXI6vD5Fvjr+5Nv6b/9fhb1mmhiGNa5GzohDoeNE1qrJWD7KAHbRC29Q5/y79H9/f7qrQC5Jqo4/IVPCU0CwLcZp15Qp9Sg7xFoUhfGVoCVtB/MwJwY1Emge9BysesrBC5Gb94fgvdA1Xqw7LP/Nos4aKvQJ6YpwMYTWQTtlYXNeGXuf7tVde8Hi+RZGEheRIWLhqLZf4iMRED4lXtK4BjF8Sj8aKLVW80Nd5iHUcuQlStp0BBVGMs0Ti+lVwmB/FDsnaGxbvHOgcuDbrYThm+MUh5x0MhBNhUoUBK9eo4182j0spLnEtq3tPvwQalbwglv+aJTrM93ygrT7ZILMRhhKdX6myYTyULTvClNvNlECT80kRn5/g28jl5nHpapLDtCRqYqs1p51qpgOq21Yo3aEocRZrlWkZnZqIGU2WqNb/U2e09TwVHKUaangrMv4CYA3WISxQHwIwmRT+JG6xETDBR3VIygT8dkfsXPc/hpmXGl0cvACMRyUWNfVvHtAworVeBg56KjrJg6wUGD9RKYCzzSEmL7LzNV1ay2j58j3PLC/F9z1FF6D43DomJ2lfhHyZEVrgdaZi/oYnG685NIU5dwMgL4CVUO6ZxoN0IqNXtq0vHYWbBE5i6xmv5sBVto+TdQ8P/e6wNjyj+fRT20CnFBO353qpDs2t8OJEqFypSHEmYbkFCKe2tJYFgEWZiMZNGuDTDwUqoHivjbGhnFspIh7t5iVNhFbUz+4yx6G2VHgQgXB92Kf1waUwCDEE0T/qmvAp2k0uYSRTYsHz7PSBlhXhyYyCqgoyWbsisFZS0J/QAqaL8OHXZTv0PjYv2bofChL9v1WMoTVjFI+XZWBK3KAY50lOeEYHZrgX/CPA+AIlVN8kHEPy9216hQRqZ39tlCeiasDNRqwLUMTtg4pnSy8ZVwh1DUQJgEnlK2rf3jk2WPae/qWmZ//uc/bMgKpQC3ptNNyup/CTrAuXcgUUGPSNqum/hM8X9wopau9i7NwbZTvTzC388/Ozr7LSF6m4h4ACdpbXdo79RIxJoZ+CJC3x3P65t69dy5aotTTdce89VSpBN75WFBeMwUlff3X1DwMx+FNuaLJ49d54AcEyxBR/36+HMV1SfRUa45A4Hs4vLWAcQfQpiC66iF7+TOZFKCo2N8vQ7nkuGsc5A5Mwtg1RbQs5lx7xn+It1Ox1xGZx9FZb+wWNJoCCK5VTdE3uLys1lNXBIeYg0cZzlY1ZKXIpRgLA8+T+NJK0n8jumwsW2aX0Ui378//Y+qI4VReLVIkfpSHPZNyLLOmHBEPLCCSKb1Tk3FvXZxN4KmtluXIRDxiS74yVy/IBBbbxLyB+CLI9BQRyTLqVG8xnumGB2aT9OoshQJXtr/sNfI2xbdkSZguitM7mKonL92mRXr3t7R+bbm67hDlE7INmWclSiw61+cfKZCBySw/JsBo2YuP+b1HFTTl4phFxMmvz7pLjD76nm3pdi16dEXfbJDHLeIKZXV71m7+X4OILWuMojEAFtxnPK8IzlGrIBmZjxoyf4Aj3/mwicRlGhh3b1hq1rAX+jVZa7eWXCBuA9Yysh3Y/bJ7kOnqwpfK2uqOpeALSL8pBjyUPQibZDpxGuGp/3iuIUy/YF4EaXei5xbyscpgGxSorTQUqsj/VEG0eixmPsTyTS9Wif34GvOSW4cbCBQ=="
+      }
     }
   ]
 }

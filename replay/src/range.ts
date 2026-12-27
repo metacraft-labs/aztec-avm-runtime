@@ -61,7 +61,8 @@ import {
   type ReplayAvmHost,
   type ReplayOutcome,
 } from './replay_execution.ts';
-import { IntraBlockPredecessorsUnavailable, ReplayBudgetExceeded, type HistoricalStateSource } from './historical_state.ts';
+import { IntraBlockPredecessorsUnavailable, ReplayBudgetExceeded } from './historical_state.ts';
+import { provenBoundarySource, WitnessNotProven, type HeldBlockData, type ProvableNodeSource } from './witness_proof.ts';
 import { DEFAULT_BLOCK_BUDGET_MS, DEFAULT_REPLAY_BUDGET_MS, replayBudgetElapsedMs, startReplayBudget } from './replay_budget.ts';
 import {
   buildIntraBlockOverlay,
@@ -69,6 +70,7 @@ import {
   perturbBodyForControls,
   readsPredecessorEffects,
   verifyIntraBlockBody,
+  type BoundarySource,
   type BoundaryReport,
   type IntraBlockBody,
   type IntraBlockControl,
@@ -258,7 +260,7 @@ export type RangeOptions = {
 export async function replayReplayableWindow(
   client: ReplayNodeClient,
   host: ReplayAvmHost,
-  source: HistoricalStateSource,
+  source: ProvableNodeSource,
   encodeInputs: (settled: SettledTransaction) => Uint8Array,
   options: RangeOptions = {},
 ): Promise<RangeReport> {
@@ -306,6 +308,7 @@ export async function replayReplayableWindow(
       blockNumber: n,
       effects,
       blockState: (full as { header: { state: unknown } }).header.state as StateReferenceLike,
+      blockHeader: { header: (full as { header: unknown }).header, archive: (full as { archive?: unknown }).archive },
       finalized: window.finalized,
       maxTransactions: limit - outcomes.length,
       ...(options.onOutcome === undefined ? {} : { onOutcome: options.onOutcome }),
@@ -344,6 +347,11 @@ export type BlockPassOptions = {
   readonly effects: readonly TxEffectLike[];
   /** `header.state` of block n, from the same response. */
   readonly blockState: StateReferenceLike;
+  /**
+   * Block n's header and the archive after it, from the same response: what C2's answers at n are
+   * proven against. Omitted, it is fetched (`getBlockData(n)`, one request).
+   */
+  readonly blockHeader?: HeldBlockData;
   /** The finalized tip, when known: rows at or below it are `below-finalized`. */
   readonly finalized?: number;
   readonly maxTransactions?: number;
@@ -389,7 +397,7 @@ export type BlockPassOptions = {
 export async function replayBlockPass(
   client: ReplayNodeClient,
   host: ReplayAvmHost,
-  source: HistoricalStateSource,
+  source: ProvableNodeSource,
   encodeInputs: (settled: SettledTransaction) => Uint8Array,
   options: BlockPassOptions,
 ): Promise<{ readonly outcomes: readonly TransactionOutcome[]; readonly block: BlockPassReport }> {
@@ -399,6 +407,7 @@ export async function replayBlockPass(
   // ---- the body, and C2 once for the block -----------------------------------------------------
   let body: IntraBlockBody | undefined;
   let verified: VerifiedIntraBlockBody | undefined;
+  let boundarySource: BoundarySource | undefined;
   let boundary: BlockPassReport['boundary'];
   let blockRefusal: unknown;
   const parent = n < 1 ? undefined : await client.getBlockData((n - 1) as unknown as BlockNumber);
@@ -425,7 +434,12 @@ export async function replayBlockPass(
       // `boundary` was set in the catch above; restated for the type checker's flow analysis.
       boundary ??= { status: 'body-malformed', refusalKind: 'unknown', detail: 'no body was built' };
     } else try {
-      verified = await verifyIntraBlockBody(client, body);
+      // C2's answers PROVEN against N's and N-1's headers (`provenBoundarySource`): C2 is what the
+      // overlay's body-seeded values stand on.
+      // A header fetched here must carry the leaf counts `blockState` gave (one block, one state).
+      const blockHeader = options.blockHeader ?? await headerMatching(client, n, options.blockState);
+      boundarySource = provenBoundarySource(client, n, { block: blockHeader, parent });
+      verified = await verifyIntraBlockBody(boundarySource, body, { block: blockHeader, parent });
       boundary = { status: 'consistent', report: verified.report };
     } catch (err) {
       blockRefusal = err;
@@ -516,7 +530,7 @@ export async function replayBlockPass(
     let intraBlock: IntraBlockReplayInput | undefined;
     try {
       intraBlock = verified === undefined ? undefined
-        : await controlledInput(client, verified, body!, index, index === 0 ? undefined : options.control);
+        : await controlledInput(boundarySource!, verified, body!, index, index === 0 ? undefined : options.control);
     } catch (err) { refusedAfterFetch(err); continue; }
 
     let outcome: ReplayOutcome;
@@ -562,8 +576,24 @@ export async function replayBlockPass(
  * The replay input for transaction k, with the requested control applied. The three body controls
  * go back through `verifyIntraBlockBody`, so their refusal is C2's own and not a second code path.
  */
+/**
+ * Block n's `getBlockData`, for a caller that passed no header: refused (header-unbound) unless its
+ * leaf counts are those of `blockState`, the response the body came with.
+ */
+async function headerMatching(client: ReplayNodeClient, n: number, blockState: StateReferenceLike): Promise<HeldBlockData> {
+  const data = await client.getBlockData(n as unknown as BlockNumber);
+  if (data === undefined || data === null) throw new WitnessNotProven('header', n, `block ${n}'s header`, 'no-header');
+  const counts = (s: unknown) => ['noteHashTree', 'nullifierTree', 'publicDataTree']
+    .map((t) => String((s as { partial?: Record<string, { nextAvailableLeafIndex?: unknown }> })?.partial?.[t]?.nextAvailableLeafIndex))
+    .join('/');
+  if (counts(data.header.state) !== counts(blockState)) {
+    throw new WitnessNotProven('header', n, `block ${n}'s header`, 'header-unbound');
+  }
+  return data;
+}
+
 async function controlledInput(
-  client: ReplayNodeClient,
+  client: BoundarySource,
   verified: VerifiedIntraBlockBody,
   body: IntraBlockBody,
   index: number,
@@ -577,7 +607,7 @@ async function controlledInput(
     case 'leak-own':
       return { verified, includeOwnEffectsForControls: true };
     default:
-      return { verified: await verifyIntraBlockBody(client, perturbBodyForControls(body, index, control)) };
+      return { verified: await verifyIntraBlockBody(client, perturbBodyForControls(body, index, control), verified.headers) };
   }
 }
 

@@ -62,6 +62,7 @@ import {
   type WorldStateQuery,
 } from './historical_state.ts';
 import { checkReplayBudget, startReplayBudget, type ReplayBudget } from './replay_budget.ts';
+import { provenStateSource, sameBlockHeader, WitnessNotProven, type ProvableNodeSource } from './witness_proof.ts';
 import { exactLeafIndex } from './leaf_index.ts';
 import { resolvePublicContracts, type SettledTransaction } from './settled_transaction.ts';
 import {
@@ -518,13 +519,27 @@ export const DEFAULT_MAX_ROUNDS = 64;
  */
 export async function replaySettledTransaction(
   host: ReplayAvmHost,
-  source: HistoricalStateSource,
+  source: ProvableNodeSource,
   settled: SettledTransaction,
   encodeInputs: (settled: SettledTransaction) => Uint8Array,
   options: ReplayOptions = {},
 ): Promise<ReplayOutcome> {
   const prestate = intraBlockPrestateFor(settled, options.intraBlock);
-  const outcome = await hydrateAndReplay(host, source, settled, encodeInputs, options, prestate.view,
+  // EVERY public-data and nullifier answer the loop takes is proven against the header root of the
+  // block it was asked at (`witness_proof.ts`): the parent's for the subject, fetched once; the
+  // settling block's, already held, for the wrong-block control. Nothing below reads the node
+  // around it.
+  //
+  // ONE HEADER PER BLOCK. When a verified body came with the headers C2 was proven against, the
+  // settling header must be the same as C2's N (else refused, header-unbound), and the parent's is
+  // C2's N-1, not a second request.
+  const c2 = options.intraBlock?.verified.headers;
+  if (c2 !== undefined && !sameBlockHeader(c2.block.header, settled.blockData.header)) {
+    throw new WitnessNotProven('header', settled.l2BlockNumber, `block ${settled.l2BlockNumber}'s header`, 'header-unbound');
+  }
+  const proven = provenStateSource(source, { l2BlockNumber: settled.l2BlockNumber, header: settled.blockData.header },
+    c2 === undefined ? undefined : new Map([[settled.l2BlockNumber - 1, c2.parent]]));
+  const outcome = await hydrateAndReplay(host, proven, settled, encodeInputs, options, prestate.view,
     ownNoteHashStartOf(prestate, settled));
   return { ...outcome, intraBlock: provenanceOf(prestate, settled, outcome.seed) };
 }
@@ -1272,6 +1287,12 @@ export async function discoverContractsFromSeed(
  * deployed is seeded with that provenance, one only a SUCCESSOR deployed reads as absent (as it did
  * on chain, though `getContract` at the settling block resolves it), and one the transaction itself
  * deployed is never seeded — its own nullifiers are excluded, as everywhere else.
+ *
+ * ASKED AT THE PARENT, PROVEN. A declared contract the overlay does not place is not taken as
+ * deployed because the node resolved it: its deployment nullifier is asked at the parent through
+ * the proven source (present: its leaf and path; absent: the low leaf that brackets it), so the
+ * seed says what the parent's nullifier tree says. One request per such contract, and one more
+ * when it is absent. Absent, it is seeded absent, as the chain had it when the transaction ran.
  */
 async function seedOpeningPosition(
   source: HistoricalStateSource,
@@ -1301,10 +1322,21 @@ async function seedOpeningPosition(
           + `block ${settled.l2BlockNumber}, after this one, so it did not exist when this transaction ran.` });
       continue;
     }
+    if (inBlock?.from === 'overlay') {
+      seed.nullifiers.set(key, nullifier);
+      seed.seeded.push({ tree: 'nullifier', nullifier, fromBlock: BlockNumber(settled.l2BlockNumber), fromTxIndex: inBlock.fromTxIndex });
+      continue;
+    }
+    const atParent = await source.getNullifierMembershipWitness(parent, nullifier);
+    if (atParent === undefined || atParent === null) {
+      seed.nullifiers.set(key, null);
+      seed.skipped.push({ treeId: MerkleTreeId.NULLIFIER_TREE, value: key, reason: 'absent-on-chain-at-parent',
+        detail: `contract ${contract.address}'s deployment nullifier is not in the nullifier tree at block `
+          + `${parent} (proven by its low leaf), so it was not deployed when this transaction ran.` });
+      continue;
+    }
     seed.nullifiers.set(key, nullifier);
-    seed.seeded.push(inBlock?.from === 'overlay'
-      ? { tree: 'nullifier', nullifier, fromBlock: BlockNumber(settled.l2BlockNumber), fromTxIndex: inBlock.fromTxIndex }
-      : { tree: 'nullifier', nullifier, fromBlock: parent });
+    seed.seeded.push({ tree: 'nullifier', nullifier, fromBlock: parent });
   }
 }
 
