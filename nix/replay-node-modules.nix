@@ -47,7 +47,7 @@ stdenvNoCC.mkDerivation {
     src = lockSrc;
     # From the fetcher run over replay/package-lock.json (`nix build .#replay-node-modules.npmDeps`,
     # "got:"). Moves with the lock.
-    hash = "sha256-GXdTNVX+GXfnCgrYGu1Sq2n4/8DJU/mOShau5UO64t0=";
+    hash = "sha256-6LQZtyz5PGnLASDt2iEkvB/xzSCb1bGqi39tv94sVck=";
   };
 
   nativeBuildInputs = [ nodejs npmHooks.npmConfigHook ];
