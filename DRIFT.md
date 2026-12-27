@@ -1996,6 +1996,78 @@ were absorbed silently.
   assertion; `verification/test_ct_container_roundtrip_ct_print.sh` (the entry step, the clamp and
   the `line - 1` index, measured over the same writer).
 
+## D38 — `spike/src` and `drift/src` call `getIpcPath`, which the `@aztec/*` packages they install do not have
+
+- id: D38
+- status: accepted
+- opened: 2026-12-27
+- milestone: — (not opened by a milestone: opened by a full run of both trees)
+- design-question: —
+- sides: `spike/src` and `drift/src`, at anchor `ts`, versus the published `@aztec/world-state` and
+  `@aztec/native` their lockfiles install: `npm.deletion_era` for `spike/`, `npm.current` for `drift/`
+- what: The source at anchor `ts` asks the world state for an IPC path (`merkleTree.getIpcPath()`)
+  and hands that path to the C++ simulator. The published packages at both pins have no `getIpcPath`,
+  and their `avmSimulate` takes a world-state handle, so the C++ simulator throws before it
+  simulates anything.
+
+  A plain `npm test` fails the same 128 tests, by name, in each tree (629 pass, 153 are skipped), in
+  11 suites under `src/public/`:
+
+  | suite | failing tests |
+  |---|---|
+  | `public_processor/apps_tests/deployments.test.ts` | 6 |
+  | `public_processor/apps_tests/timeout_race.test.ts` | 2 |
+  | `public_processor/apps_tests/token.test.ts` | 2 |
+  | `public_tx_simulator/apps_tests/amm.test.ts` | 2 |
+  | `public_tx_simulator/apps_tests/avm_gadgets.test.ts` | 54 |
+  | `public_tx_simulator/apps_tests/avm_minimal.test.ts` | 1 |
+  | `public_tx_simulator/apps_tests/avm_test.test.ts` | 2 |
+  | `public_tx_simulator/apps_tests/bench.test.ts` | 30 |
+  | `public_tx_simulator/apps_tests/cpp_exception_handling.test.ts` | 1 |
+  | `public_tx_simulator/apps_tests/custom_bc.test.ts` | 26 |
+  | `public_tx_simulator/apps_tests/token.test.ts` | 2 |
+
+  Suites labelled `(TS Simulator)` are among them because they run the differential harness, which
+  needs the C++ side too. The ten in `public_processor/` do not print the error themselves: they
+  report too few processed transactions, or a race that was never observed.
+
+  With `SPIKE_PURE_TS=1` the suites labelled `(TS Simulator)` run the TypeScript simulator alone,
+  and their 47 failures go away: measured in `drift/`, 81 tests fail in the same 11 suites and 676
+  pass.
+- why it matters: 128 red tests look like a broken simulator, and they are not one: the C++ side
+  never returns a result to compare. A test that fails outside this list, or a different count, is a
+  new finding and not this entry.
+- decision: **Accepted; neither tree is changed.** Both are evidence of the source at anchor `ts`
+  (`PROVENANCE.md`, "Why two anchors"), and `diffsim/` is the tree that runs both simulators. The cost
+  is that the C++ half of `spike/` and `drift/` does not run.
+
+  What would make it run is known, and was measured in a scratch checkout. The seven files that
+  `diffsim/src/public` carries as `npm-restore` and `npm-restore-plus-oracle` were put in place of
+  the tree's own, together with `public_tx_simulator/differential_counters.ts`, which the last of
+  them imports:
+
+  - `hinting_db_sources.ts`
+  - `fixtures/public_tx_simulation_tester.ts`
+  - `fixtures/utils.ts`
+  - `public_processor/guarded_merkle_tree.ts`
+  - `public_processor/public_processor.ts`
+  - `public_tx_simulator/cpp_public_tx_simulator.ts`
+  - `public_tx_simulator/cpp_vs_ts_public_tx_simulator.ts`
+
+  | tree | as committed | with the seven files | and with `fromNumberUnsafe` |
+  |---|---|---|---|
+  | `spike/` | 128 fail | 1 fails | not applicable |
+  | `drift/` | 128 fail | 7 fail | 1 fails |
+
+  - Six of `drift/`'s seven are the `deployments.test.ts` tests: the restored `fixtures/utils.ts`
+    calls `AztecAddress.fromNumber`, which `npm.current` names `fromNumberUnsafe`. That is the rename
+    `render-drift` already applies, so a `drift/src` regenerated from such a `spike/src` would carry it.
+  - The one left in both trees is `avm_minimal.test.ts`, "Minimal TX avm inputs serialized for cpp
+    tests". It looks for a fixture by its path in the upstream repository layout, which this
+    repository does not have, and is unrelated to `getIpcPath`.
+- evidence: `npm ci && npm test` in `spike/` and in `drift/`; `SPIKE_PURE_TS=1 npm test` in `drift/`;
+  `PROVENANCE.md`, "Local edit classes" (`npm-restore`) and "Recorded local edits" (the seven files).
+
 <!-- END:drift -->
 
 ---
